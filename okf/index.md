@@ -25,6 +25,7 @@ entries:
   - automatic-crossfade-and-boundary-stitching.md
   - snapshot-driven-pipeline-and-stateless-control-api.md
   - api-reference.md
+  - tensorrt-rtx-and-cuda-graph-evaluation.md
 ---
 
 # VCClient Forge Knowledge Base
@@ -94,4 +95,7 @@ For recommended implementation order, dependencies, and conditional experiments,
 
 19. **[HTTP & WebSocket API Reference](./api-reference.md)**
     Complete specification of the implemented Domain HTTP REST, multipart model/icon, native WebSocket (`/api/ws/status`, `/api/ws/audio`), and SPA/docs endpoints, including unified JSON error envelopes (`ApiErrorResponse`), `ETag`/`If-Match` concurrency, and removed legacy routes.
+
+20. **[Evaluation: TensorRT-RTX EP, CUDA Graph, and Windows EP Alternatives](./tensorrt-rtx-and-cuda-graph-evaluation.md)**
+    Pre-implementation benchmark and packaging evaluation of `onnxruntime-ep-nv-tensorrt-rtx-cu13` (`0.5.0`) alongside `onnxruntime-gpu`, explaining why Forge plans to keep `CUDAExecutionProvider` without CUDA Graph while enabling CUDA Graph via `NvTensorRTRTXExecutionProvider`, plus constraints observed for Windows WebGPU EP and Windows ML.
 
