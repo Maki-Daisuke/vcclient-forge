@@ -127,6 +127,7 @@ def test_device_catalog_includes_webgpu_on_linux() -> None:
     ]
 
     with (
+        patch("vcclient.device.device_manager.is_tensorrt_rtx_available", return_value=False),
         patch("vcclient.device.device_manager.is_cuda_available", return_value=False),
         patch("platform.system", return_value="Linux"),
         patch("vcclient.device.device_manager.is_openvino_available", return_value=False),

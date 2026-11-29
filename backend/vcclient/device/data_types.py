@@ -12,6 +12,7 @@ if TYPE_CHECKING:
 ExecutionProviderType = Literal[
     "cpu",
     "cuda",
+    "tensorrt_rtx",
     "directml",
     "openvino",
     "coreml",
@@ -117,6 +118,14 @@ class DeviceConfig(BaseModel):
                 )
             return self._fallback_to_cpu("CoreMLExecutionProvider")
 
+        if self.provider == "tensorrt_rtx":
+            from .providers.tensorrt_rtx import is_tensorrt_rtx_available
+
+            if not is_tensorrt_rtx_available():
+                return self._fallback_to_cpu("NvTensorRTRTXExecutionProvider")
+            # Options are bound via add_provider_for_devices in configure_tensorrt_rtx_session_options.
+            return ["NvTensorRTRTXExecutionProvider", "CPUExecutionProvider"], [{}, {}]
+
         if self.provider == "webgpu":
             from .providers.webgpu import is_webgpu_available
 
@@ -132,6 +141,8 @@ class DeviceConfig(BaseModel):
     def _configure_session_options(
         self,
         so: onnxruntime.SessionOptions | None = None,
+        *,
+        patch_type: str | None = None,
     ) -> onnxruntime.SessionOptions:
         """Configure SessionOptions with hardware/EP-specific performance and stability flags."""
         import onnxruntime as ort
@@ -144,6 +155,10 @@ class DeviceConfig(BaseModel):
             from .providers.openvino import configure_openvino_session_options
 
             configure_openvino_session_options(so, device=self)
+        elif self.provider == "tensorrt_rtx":
+            from .providers.tensorrt_rtx import configure_tensorrt_rtx_session_options
+
+            configure_tensorrt_rtx_session_options(so, device=self, patch_type=patch_type)
         elif self.provider == "webgpu":
             from .providers.webgpu import configure_webgpu_session_options
 
@@ -191,7 +206,7 @@ class DeviceConfig(BaseModel):
 
         # 2. Resolve provider options and configure session options
         providers_list, provider_options = target_device._resolve_provider(**extra_resolve_kwargs)
-        so = target_device._configure_session_options(so)
+        so = target_device._configure_session_options(so, patch_type=patch_type)
 
         # 3. Instantiate InferenceSession
         path_or_bytes = str(model_payload) if isinstance(model_payload, Path) else model_payload

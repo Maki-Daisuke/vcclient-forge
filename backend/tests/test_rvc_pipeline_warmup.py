@@ -25,7 +25,6 @@ def mock_rvc_pipeline():
     pipeline.pitch_estimator_type = "rmvpe"
     pipeline.embedder = MagicMock()
     pipeline.rvc = MagicMock()
-    pipeline.onnx_upscaler = MagicMock()
     pipeline.pitch_estimator = MagicMock()
     pipeline.index_data = None
     pipeline.reset_buffers()

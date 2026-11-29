@@ -32,10 +32,12 @@ def _initial_device_candidates(devices: list[DeviceConfig]) -> list[DeviceConfig
     gpu_rank = {"openvino": 0, "directml": 1, "webgpu": 2}
 
     def priority(device: DeviceConfig) -> tuple[int, int, int]:
-        if device.provider == "cuda" and device.device_type == "GPU":
+        if device.provider == "tensorrt_rtx" and device.device_type == "GPU":
             return (0, 0, -device.device_index)
-        if device.provider == "coreml" and device.metadata.get("compute_units") == "ALL":
+        if device.provider == "cuda" and device.device_type == "GPU":
             return (1, 0, -device.device_index)
+        if device.provider == "coreml" and device.metadata.get("compute_units") == "ALL":
+            return (2, 0, -device.device_index)
         if device.provider in gpu_rank and device.device_type == "GPU":
             index = -device.device_index
             if device.provider == "openvino":
@@ -43,18 +45,19 @@ def _initial_device_candidates(devices: list[DeviceConfig]) -> list[DeviceConfig
                 index = -int(match.group(1)) if match else index
             elif device.provider == "webgpu":
                 index = device.device_index
-            return (2 if device.metadata.get("discrete") else 3, gpu_rank[device.provider], index)
+            return (3 if device.metadata.get("discrete") else 4, gpu_rank[device.provider], index)
         if device.provider == "cpu":
-            return (4, 0, 0)
-        return (5, 0, 0)
+            return (5, 0, 0)
+        return (6, 0, 0)
 
-    return sorted((device for device in devices if priority(device)[0] < 5), key=priority)
+    return sorted((device for device in devices if priority(device)[0] < 6), key=priority)
 
 
 def _verify_device_sessions(pipeline: RVCPipeline, device: DeviceConfig) -> None:
     expected_provider = {
         "cpu": "CPUExecutionProvider",
         "cuda": "CUDAExecutionProvider",
+        "tensorrt_rtx": "NvTensorRTRTXExecutionProvider",
         "coreml": "CoreMLExecutionProvider",
         "openvino": "OpenVINOExecutionProvider",
         "directml": "DmlExecutionProvider",
@@ -63,7 +66,6 @@ def _verify_device_sessions(pipeline: RVCPipeline, device: DeviceConfig) -> None
     sessions = [
         getattr(component, "onnx_session") for component in (pipeline.pitch_estimator, pipeline.embedder, pipeline.rvc)
     ]
-    sessions.append(pipeline.onnx_upscaler)
     for session in sessions:
         providers = session.get_providers()
         if expected_provider not in providers:

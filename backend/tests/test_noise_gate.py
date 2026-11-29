@@ -34,8 +34,6 @@ def _create_mock_pipeline() -> RVCPipeline:
     pipeline.pitch_estimator.estimate.return_value = (None, None)
     pipeline.embedder = MagicMock()
     pipeline.embedder.extract_features.return_value = np.zeros((1, 10, 768), dtype=np.float32)
-    pipeline.onnx_upscaler = MagicMock()
-    pipeline.onnx_upscaler.run.return_value = [np.zeros((1, 768, 20), dtype=np.float32)]
     pipeline.rvc = MagicMock()
     pipeline.rvc.infer.return_value = np.ones(4000, dtype=np.float32)
 

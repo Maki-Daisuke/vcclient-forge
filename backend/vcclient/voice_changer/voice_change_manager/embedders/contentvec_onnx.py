@@ -42,7 +42,7 @@ class ContentvecOnnx(Embedder):
         self.layer = layer
 
         self.onnx_session, self.candidate_onnx_providers, self.candidate_onnx_provider_options = (
-            self.device.create_session(model_file)
+            self.device.create_session(model_file, patch_type="embedder")
         )
 
         first_input_type = self.onnx_session.get_inputs()[0].type

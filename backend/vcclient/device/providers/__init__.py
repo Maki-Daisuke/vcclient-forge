@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from . import coreml, cpu, cuda, directml, openvino, webgpu
+from . import coreml, cpu, cuda, directml, openvino, tensorrt_rtx, webgpu
 
 __all__ = [
     "coreml",
@@ -8,5 +8,6 @@ __all__ = [
     "cuda",
     "directml",
     "openvino",
+    "tensorrt_rtx",
     "webgpu",
 ]

@@ -31,7 +31,13 @@ def reload_device_catalog() -> list[DeviceConfig]:
         )
     )
 
-    # 2. NVIDIA GPUs (CUDA)
+    # 2. NVIDIA GPUs (TensorRT-RTX: RTX 30 series+ / Ampere and newer)
+    if is_tensorrt_rtx_available():
+        for dev in providers.tensorrt_rtx.detect_tensorrt_rtx_devices():
+            dev.id = len(catalog)
+            catalog.append(dev)
+
+    # 3. NVIDIA GPUs (CUDA)
     if is_cuda_available():
         nvidia_gpus = providers.cuda.detect_nvidia_gpus()
         for g in nvidia_gpus:
@@ -140,6 +146,16 @@ def get_device(device_id: int) -> DeviceConfig:
 def is_cuda_available() -> bool:
     """Check if CUDAExecutionProvider is available in the current runtime environment."""
     return providers.cuda.is_cuda_available()
+
+
+def is_tensorrt_rtx_available() -> bool:
+    """Check if NvTensorRTRTXExecutionProvider is available in the current runtime environment."""
+    return providers.tensorrt_rtx.is_tensorrt_rtx_available()
+
+
+def find_tensorrt_rtx_ep_device(device_index: int = 0) -> Any | None:
+    """Return the registered NvTensorRTRTXExecutionProvider EP device if available."""
+    return providers.tensorrt_rtx.find_tensorrt_rtx_ep_device(device_index=device_index)
 
 
 # --- ONNX Runtime Execution Provider & Session Management ---

@@ -969,6 +969,17 @@ wheels = [
 ]
 
 [[package]]
+name = "onnxruntime-ep-nv-tensorrt-rtx-cu13"
+version = "0.5.0"
+source = { registry = "https://pypi.org/simple" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/6b/ea/033a6d73b74a443cbf67247e3700b2a2f5076b37af4b00e433fbbd46fa6d/onnxruntime_ep_nv_tensorrt_rtx_cu13-0.5.0-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:32f575c633d171b4edf4b53d3bb22b72a6c9c0a850d2982ce9a788a5d40d3298", size = 146476965, upload-time = "2026-10-22T07:01:42.784Z" },
+    { url = "https://files.pythonhosted.org/packages/9c/5e/9b63610651a0f5d2c8712b84f64c8cee3b3b83564cc20be207d00272d982/onnxruntime_ep_nv_tensorrt_rtx_cu13-0.5.0-py3-none-manylinux_2_35_aarch64.whl", hash = "sha256:1f0bb2b89bb3dfd43096fccb8ec1f581c266c5852c4e6ba672b7bf790c8c96c2", size = 134855549, upload-time = "2026-10-22T07:04:15.44Z" },
+    { url = "https://files.pythonhosted.org/packages/ef/64/6a704b972f2c6806b3a13abce3e0d827deb0e4192e7f4240ffdafa8d099c/onnxruntime_ep_nv_tensorrt_rtx_cu13-0.5.0-py3-none-win_amd64.whl", hash = "sha256:609b19f7236c8522ef005a9f763003a78f492e5d871afad39fe1b247760eb3c7", size = 110875664, upload-time = "2026-10-21T10:27:18.148Z" },
+    { url = "https://files.pythonhosted.org/packages/bc/ce/466b4bf509bea2fc3e21fb72edb0233d02fdad4d1a362c591ba25bb7029d/onnxruntime_ep_nv_tensorrt_rtx_cu13-0.5.0-py3-none-win_arm64.whl", hash = "sha256:b60932e1acd243722915953e3dc6714327038d4f1db6b728de20cead0bc7c4ac", size = 98491796, upload-time = "2026-10-21T10:29:51.611Z" },
+]
+
+[[package]]
 name = "onnxruntime-ep-openvino"
 version = "1.8.1"
 source = { registry = "https://pypi.org/simple" }
@@ -1780,6 +1791,7 @@ cuda = [
     { name = "nvidia-cudnn-cu13", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "nvidia-cufft", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "nvidia-curand", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
+    { name = "onnxruntime-ep-nv-tensorrt-rtx-cu13", marker = "(platform_machine == 'AMD64' and sys_platform == 'win32') or sys_platform == 'linux'" },
     { name = "onnxruntime-ep-openvino", marker = "(platform_machine == 'AMD64' or platform_machine == 'x86_64') and (sys_platform == 'linux' or sys_platform == 'win32')" },
     { name = "onnxruntime-ep-webgpu", marker = "sys_platform == 'linux'" },
     { name = "onnxruntime-gpu", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
@@ -1827,6 +1839,7 @@ requires-dist = [
     { name = "onnx", specifier = ">=1.16.0" },
     { name = "onnxruntime", marker = "sys_platform != 'win32' and extra == 'standard'", specifier = ">=1.24.4" },
     { name = "onnxruntime-directml", marker = "sys_platform == 'win32' and extra == 'standard'", specifier = ">=1.20.0" },
+    { name = "onnxruntime-ep-nv-tensorrt-rtx-cu13", marker = "(platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'cuda') or (sys_platform == 'linux' and extra == 'cuda')", specifier = ">=0.5.0" },
     { name = "onnxruntime-ep-openvino", marker = "(platform_machine == 'AMD64' or platform_machine == 'x86_64') and ((sys_platform == 'linux' and extra == 'cuda') or (sys_platform == 'win32' and extra == 'cuda'))", specifier = ">=1.8.0" },
     { name = "onnxruntime-ep-openvino", marker = "(platform_machine == 'AMD64' or platform_machine == 'x86_64') and ((sys_platform == 'linux' and extra == 'standard') or (sys_platform == 'win32' and extra == 'standard'))", specifier = ">=1.8.0" },
     { name = "onnxruntime-ep-webgpu", marker = "sys_platform == 'linux' and extra == 'cuda'", specifier = ">=0.6.0" },

@@ -105,6 +105,7 @@ def test_catalog_enumeration_with_mock_hardware() -> None:
     ]
 
     with (
+        patch("vcclient.device.device_manager.is_tensorrt_rtx_available", return_value=False),
         patch("vcclient.device.device_manager.is_cuda_available", return_value=True),
         patch("vcclient.device.providers.cuda.detect_nvidia_gpus", return_value=mock_nvidia),
         patch("platform.system", return_value="Windows"),

@@ -35,8 +35,23 @@ def test_initial_candidate_order_and_unsupported_devices():
         device(9, "cuda", 1),
         device(10, "webgpu", 1),
         device(11, "webgpu", 0),
+        device(12, "tensorrt_rtx", 0),
+        device(13, "tensorrt_rtx", 1),
     ]
-    assert [item.id for item in device_selector._initial_device_candidates(devices)] == [9, 8, 7, 4, 3, 2, 1, 11, 10, 0]
+    assert [item.id for item in device_selector._initial_device_candidates(devices)] == [
+        13,
+        12,
+        9,
+        8,
+        7,
+        4,
+        3,
+        2,
+        1,
+        11,
+        10,
+        0,
+    ]
 
 
 def test_discrete_gpus_outrank_integrated_gpus_across_providers():
@@ -171,7 +186,6 @@ def test_pipeline_verification_rejects_provider_fallback():
     pipeline.pitch_estimator = MagicMock(onnx_session=session)
     pipeline.embedder = MagicMock(onnx_session=session)
     pipeline.rvc = MagicMock(onnx_session=session)
-    pipeline.onnx_upscaler = session
     with pytest.raises(RuntimeError, match="CUDAExecutionProvider"):
         device_selector._verify_device_sessions(pipeline, pipeline.device)
 
@@ -184,9 +198,8 @@ def test_pipeline_verification_disables_runtime_provider_fallback():
     pipeline.pitch_estimator = MagicMock(onnx_session=session)
     pipeline.embedder = MagicMock(onnx_session=session)
     pipeline.rvc = MagicMock(onnx_session=session)
-    pipeline.onnx_upscaler = session
     device_selector._verify_device_sessions(pipeline, pipeline.device)
-    assert session.disable_fallback.call_count == 4
+    assert session.disable_fallback.call_count == 3
 
 
 def test_pipeline_verification_accepts_webgpu_provider():
@@ -197,6 +210,5 @@ def test_pipeline_verification_accepts_webgpu_provider():
     pipeline.pitch_estimator = MagicMock(onnx_session=session)
     pipeline.embedder = MagicMock(onnx_session=session)
     pipeline.rvc = MagicMock(onnx_session=session)
-    pipeline.onnx_upscaler = session
     device_selector._verify_device_sessions(pipeline, pipeline.device)
-    assert session.disable_fallback.call_count == 4
+    assert session.disable_fallback.call_count == 3

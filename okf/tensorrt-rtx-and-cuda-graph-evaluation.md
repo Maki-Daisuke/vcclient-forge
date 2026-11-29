@@ -9,7 +9,7 @@ timestamp: 2026-11-28T00:00:00Z
 # Evaluation: TensorRT-RTX Execution Provider, CUDA Graph, and Windows EP Alternatives
 
 > **Implementation Status Notice**:
-> This document records pre-implementation research and scratch benchmarks conducted on **2026-11-28**. None of `onnxruntime-ep-nv-tensorrt-rtx`, `enable_cuda_graph`, Windows WebGPU EP, or Windows ML integration are currently enabled in VCClient Forge (`backend/pyproject.toml`, `backend/vcclient/device/providers/cuda.py` as of `v2.0.78-forge.0.4.0`).
+> **Implemented for `cuda` editions**: `NvTensorRTRTXExecutionProvider` (`onnxruntime-ep-nv-tensorrt-rtx-cu13>=0.5.0`) is now integrated in `backend/pyproject.toml`, `backend/vcclient/device/providers/tensorrt_rtx.py`, `backend/vcclient/device/device_manager.py`, `backend/vcclient/device/device_selector.py`, and `scripts/build_package.py` (§8 records the final pipeline fixes and live `RVCPipeline` verification). `CUDAExecutionProvider` stays unchanged without CUDA Graph, and Windows WebGPU EP / Windows ML remain excluded. §§1–7 below are retained as the 2026-11-28 pre-implementation research record.
 
 ---
 
@@ -147,3 +147,19 @@ Evaluated alongside the TRT-RTX check while reviewing the `v2.0.78-forge.0.4.0` 
 - **Broader model coverage**: Benchmark additional RVC variants (`fp16` ONNX exports, `v1`, `rinna_hubert`, non-F0 models) and measure inference without `CUDAExecutionProvider` / `nvidia-*` installed (`onnxruntime` + `onnxruntime-ep-nv-tensorrt-rtx-cu13`).
 - **Low-VRAM Ampere hardware (e.g., RTX 3050 4GB/6GB/8GB)**: Confirm engine build/runtime VRAM overhead and `nv_max_workspace_size` / `nv_weight_streaming_budget` behavior alongside games.
 - **Cold/Warm UX & caching**: Even with `nv_runtime_cache_path`, `session_create + first_run` took `~5.0 s` for RVC (and `~10.6 s` cold) vs. `~0.72 s` on CUDA EP. Decide cache directory placement and startup/progress feedback.
+
+---
+
+## 8. Implementation Summary & Full-Pipeline Verification (`2026-11-29`)
+
+1. **Provider & Device Ranking (`backend/vcclient/device/`)**:
+   - Added `onnxruntime-ep-nv-tensorrt-rtx-cu13>=0.5.0` exclusively to the `cuda` optional dependency group on Windows x64 and Linux (`backend/pyproject.toml` + `backend/uv.lock`), keeping `standard` distributions untouched, and wired `--collect-all onnxruntime_ep_nv_tensorrt_rtx` into `scripts/build_package.py`.
+   - `providers/tensorrt_rtx.py` registers the EP plugin via `register_execution_provider_library`, enumerates supported RTX GPUs into `reload_device_catalog()` as `tensorrt_rtx:<idx>` (`[TensorRT-RTX] <GPU>`), enables `"enable_cuda_graph": "1"`, and persists compiled caches under `<tempdir>/vcclient/tensorrt_rtx_cache`.
+   - `device_selector.py` ranks `tensorrt_rtx` (`0`) ahead of `cuda` (`1`), preserving **Auto-Select-only fallback**: Turing (`RTX 20` / `GTX 16`) GPUs return zero TRT-RTX EP devices (`is_tensorrt_rtx_available() == False`) and fall back to `[CUDA]`, whereas normal **Start** and post-model-switch pipeline builds keep using the configured device directly.
+2. **Resolved Runtime Shape Limits (`RMVPE`, `FCPE`, `ContentVec`) & Replaced `onnx_upscaler`**:
+   - Replaced `RVCPipeline.make_onnx_upscaler()` (`Resize` ONNX session + pre/post `transpose(0, 2, 1)`) with direct `np.repeat(feats, 2, axis=1)` in `rvc_pipeline.py`, reducing an `RVCPipeline` from 4 ONNX sessions to 3 (`pitch_estimator`, `embedder`, `rvc`). Re-benchmarking on RTX 4090 / Ryzen 9 7950X showed `np.repeat(feats, 2, axis=1)` without transposes (`3.7 us` @ 28 frames, `7.4 us` @ 60, `284.3 us` @ 200, `436.6 us` @ 400) outperforms full-roundtrip `transpose + ONNX Resize + transpose` across every tested size (`160.5 us` / `291.4 us` / `437.0 us` / `862.7 us` on `TRT-RTX`, and `92.7–1,127.4 us` on `CPU`), while eliminating extra session compile/cache cost and `Resize` EP compatibility risk on other backends (`OpenVINO`, `CoreML`, `DirectML`, `WebGPU`).
+   - Live full-pipeline testing revealed that omitting `nv_profile_*_shapes` on sample-rate models causes TensorRT-RTX's auto-inferred optimization profile to cap dynamic axes at **`32767`** (~2.05 s @ 16 kHz), failing (`EP_FAIL: setInputShape`) at `[1, 45920]` (`RMVPE`) and `[1, 116800, 1]` (`FCPE`) under larger `chunk_sec` + `extra_frame_sec`. Explicit `nv_profile_min/opt/max_shapes` are now applied via `patch_type` for `embedder` (`audio:1x1600`..`1x160000`), `rmvpe` (`waveform:1x1600`..`1x163680,threshold:1`), and `fcpe` (`audio:1x3200x1`..`1x160000x1`).
+3. **End-to-End `RVCPipeline` Verification on RTX 4090**:
+   - Tested against real RVC models (`chunk_sec=0.2`, `extra_frame_sec=0.25`, `crossfade=0.05`, plus dynamic resize to `extra_frame_sec=1.0` and `chunk=1.0, extra=2.0`) with `session.disable_fallback()` across all active sessions:
+     - Final 3-session `RVCPipeline` with `np.repeat(feats, 2, axis=1)` (`V2-AISO-SARASARA.onnx`): `recommend_compute_device()` selected `[TensorRT-RTX] NVIDIA GeForce RTX 4090`; **`RMVPE` pipeline** `27.983 ms` (`CUDA`) -> **`4.873 ms`** (`TRT-RTX`, p95 `19.271 ms`, **5.74x**); **`FCPE` pipeline** `26.860 ms` (`CUDA`) -> **`4.905 ms`** (`TRT-RTX`, p95 `5.447 ms`, **5.48x**).
+     - Earlier 4-session `RVCPipeline` check prior to removing `onnx_upscaler` (`tsukuyomi_v2_40k_e100_float.onnx`): **`RMVPE` pipeline** `27.228 ms` -> **`12.098 ms`** (**2.25x**); **`FCPE` pipeline** `20.301 ms` -> **`5.771 ms`** (**3.52x**).

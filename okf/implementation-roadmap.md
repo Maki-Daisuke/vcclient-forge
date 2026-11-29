@@ -33,7 +33,7 @@ After validating both audio paths, evaluate independent native or browser inputs
 - Prototype overlapping preparation for one chunk with vocoder synthesis for the preceding chunk. Measure throughput and end-to-end latency separately, and retain serial execution if overlap adds delay without a sustained benefit.
 - Evaluate single-graph inference separately. Prototype ONNX top-1 retrieval before integrating components, and compare retrieval behavior against FAISS, including model-specific index changes.
 - Compare the candidates under the same audio, model, index, and chunk settings on integrated and discrete hardware. Record output quality, latency including tail latency, queue delay, throughput, provider placement, memory, startup time, and power where practical.
-- Investigate CUDA Graph capture, TensorRT-RTX EP, NPU offload, and lightweight vocoders where measurements justify them. See [Hybrid CPU-GPU pipelining](./hybrid-cpu-gpu-pipeline-architecture.md), [Stable runtime shapes](./server-first-architecture-and-static-pipeline-roadmap.md#phase-2-stable-runtime-shapes--gpu-io-binding), and [TensorRT-RTX & CUDA Graph Evaluation](./tensorrt-rtx-and-cuda-graph-evaluation.md).
+- Investigate NPU offload and lightweight vocoders (plus remaining `CUDA` / `TRT-RTX` evaluation items such as model variants and cold-cache UX) where measurements justify them; `NvTensorRTRTXExecutionProvider` with CUDA Graph is now implemented in `cuda` editions. See [Hybrid CPU-GPU pipelining](./hybrid-cpu-gpu-pipeline-architecture.md), [Stable runtime shapes](./server-first-architecture-and-static-pipeline-roadmap.md#phase-2-stable-runtime-shapes--gpu-io-binding), and [TensorRT-RTX & CUDA Graph Evaluation](./tensorrt-rtx-and-cuda-graph-evaluation.md).
 
 ## Conditional work
 

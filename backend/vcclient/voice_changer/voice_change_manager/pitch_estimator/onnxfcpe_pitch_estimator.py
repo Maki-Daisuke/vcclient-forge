@@ -39,7 +39,7 @@ class FCPEOnnxPitchEstimator(PitchEstimator):
         self.f0_mel_max = 1127 * np.log(1 + self.f0_max / 700)
 
         self.onnx_session, self.candidate_onnx_providers, self.candidate_onnx_provider_options = (
-            self.device.create_session(self.file)
+            self.device.create_session(self.file, patch_type="fcpe")
         )
 
     def estimate(

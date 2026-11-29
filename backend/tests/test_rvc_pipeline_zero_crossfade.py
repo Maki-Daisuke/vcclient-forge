@@ -34,7 +34,6 @@ def _create_mock_pipeline(is_f0: bool = False, sample_rate: int = 16000) -> RVCP
     pipeline.pitch_estimator = MagicMock()
     pipeline.pitch_estimator.estimate.return_value = (None, None)
     pipeline.embedder = MagicMock()
-    pipeline.onnx_upscaler = MagicMock()
     pipeline.rvc = MagicMock()
 
     return pipeline
@@ -88,9 +87,6 @@ def test_pipeline_run_zero_crossfade_returns_finite_audio_4000_samples():
     T = 50
     mock_feats = np.zeros((1, T, 768), dtype=np.float32)
     pipeline.embedder.extract_features.return_value = mock_feats
-
-    # Mock onnx upscaler
-    pipeline.onnx_upscaler.run.return_value = [np.zeros((1, 768, 2 * T), dtype=np.float32)]
 
     # Mock rvc inferencer to return normal non-zero converted samples
     def mock_infer(feats, feats_len, pitch_coarse, pitch, sid, convert_length):

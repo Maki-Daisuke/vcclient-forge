@@ -5,9 +5,6 @@ from typing import Any, cast
 
 import faiss
 import numpy as np
-import onnxruntime
-from onnx import TensorProto
-from onnx.helper import make_graph, make_model, make_node, make_opsetid, make_tensor_value_info
 
 from vcclient.device import (
     DeviceConfig,
@@ -108,11 +105,6 @@ class RVCPipeline(VCPipeline):
             self.index_data = self._load_index(index_path)
         else:
             self.index_data = None
-        if slot_info.embedder == "hubert_base_japanese_l9fp" or slot_info.embedder == "hubert_base_l9fp":
-            embedder_dim_size = 256
-        else:
-            embedder_dim_size = 768
-        self.onnx_upscaler = self.make_onnx_upscaler(embedder_dim_size, self.device)
         self.reset_buffers()
 
     def reset_buffers(self) -> None:
@@ -129,12 +121,7 @@ class RVCPipeline(VCPipeline):
 
     def warmup(self) -> None:
         """Warm up ONNX sessions with a realistic audio chunk to trigger AOT/JIT compilation."""
-        if not (
-            hasattr(self, "embedder")
-            and hasattr(self, "rvc")
-            and hasattr(self, "onnx_upscaler")
-            and hasattr(self, "pitch_estimator")
-        ):
+        if not (hasattr(self, "embedder") and hasattr(self, "rvc") and hasattr(self, "pitch_estimator")):
             return
 
         try:
@@ -205,24 +192,6 @@ class RVCPipeline(VCPipeline):
             raise RuntimeError(f"Failed to load index '{index_file}': {e}") from e
         big_npy = index.reconstruct_n(0, index.ntotal)
         return index, big_npy
-
-    def make_onnx_upscaler(
-        self, dim_size: int, device: DeviceConfig | int, ir_version: int = 9
-    ) -> onnxruntime.InferenceSession:
-        try:
-            input = make_tensor_value_info("in", TensorProto.FLOAT, [1, dim_size, None])
-            scales = make_tensor_value_info("scales", TensorProto.FLOAT, [None])
-            output = make_tensor_value_info("out", TensorProto.FLOAT, [1, dim_size, None])
-            resize_node = make_node("Resize", inputs=["in", "", "scales"], outputs=["out"], mode="nearest", axes=[2])
-            graph = make_graph([resize_node], "upscaler", [input, scales], [output])
-            onnx_model = make_model(graph, ir_version=ir_version, opset_imports=[make_opsetid("", 20)])
-            target_device = get_device(device) if isinstance(device, int) else device
-            session, _, _ = target_device.create_session(onnx_model.SerializeToString())
-            return session
-        except Exception as e:
-            logger.error("make_onnx_upscaler failed. %s", e)
-            print("make_onnx_upscaler failed.", e)
-            raise e
 
     def get_input_sample_rate(self) -> int:
         return 16000
@@ -417,9 +386,8 @@ class RVCPipeline(VCPipeline):
             )[-1 * feats_length :]
             feats = new_feats_retrieved[np.newaxis, :] * index_ratio + (1 - index_ratio) * feats
 
-        feats = feats.transpose(0, 2, 1)
-        feats = self.onnx_upscaler.run(["out"], {"in": feats, "scales": np.array([2], dtype=np.float32)})
-        feats = feats[0].transpose(0, 2, 1)
+        # Upsample 50fps embedder features 2x along time to match the 100fps RVC vocoder input.
+        feats = np.repeat(feats, 2, axis=1)
 
         npy_offset = math.floor(extra_frame_sec * 16000) // 360
         feats = feats[:, npy_offset * 2 :, :]

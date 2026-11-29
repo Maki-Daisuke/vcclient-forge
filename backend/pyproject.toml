@@ -39,6 +39,7 @@ cuda = [
     "nvidia-curand>=10.3.0; sys_platform == 'win32' or sys_platform == 'linux'",
     "onnxruntime-ep-openvino>=1.8.0; (sys_platform == 'win32' or sys_platform == 'linux') and (platform_machine == 'AMD64' or platform_machine == 'x86_64')",
     "onnxruntime-ep-webgpu>=0.6.0; sys_platform == 'linux'",
+    "onnxruntime-ep-nv-tensorrt-rtx-cu13>=0.5.0; (sys_platform == 'win32' and platform_machine == 'AMD64') or sys_platform == 'linux'",
 ]
 standard = [
     "onnxruntime-directml>=1.20.0; sys_platform == 'win32'",

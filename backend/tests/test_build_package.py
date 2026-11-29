@@ -116,6 +116,32 @@ def test_linux_webgpu_plugin_is_collected_when_present(tmp_path: Path, monkeypat
     assert "onnxruntime_ep_webgpu" in freeze
 
 
+def test_cuda_tensorrt_rtx_plugin_is_collected_when_present(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    builder = load_builder()
+    monkeypatch.setattr(builder, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(builder.platform, "system", lambda: "Windows")
+
+    plugin_dir = builder.get_build_dir("cuda", "3.14") / ".venv/Lib/site-packages/onnxruntime_ep_nv_tensorrt_rtx"
+    plugin_dir.mkdir(parents=True, exist_ok=True)
+    commands: list[list[str]] = []
+
+    def fake_run(cmd: list[str], cwd: Path | None = None, env: dict[str, str] | None = None) -> None:
+        commands.append(cmd)
+        if "PyInstaller" in cmd:
+            frozen = Path(cmd[cmd.index("--distpath") + 1]) / "main"
+            (frozen / "_internal").mkdir(parents=True)
+            (frozen / "_internal/onnxruntime_providers_nv_tensorrt_rtx.dll").write_bytes(b"dll")
+            (frozen / "main.exe").write_bytes(b"backend")
+
+    monkeypatch.setattr(builder, "run_cmd", fake_run)
+    builder.freeze_backend("cuda")
+    freeze = next(cmd for cmd in commands if "PyInstaller" in cmd)
+    assert "onnxruntime_ep_nv_tensorrt_rtx" in freeze
+
+
 def test_linux_cuda_bundles_nvidia_wheel_binaries(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     builder = load_builder()
     for arch in ("x86_64", "aarch64"):

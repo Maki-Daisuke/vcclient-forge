@@ -32,7 +32,6 @@ def _create_mock_pipeline() -> RVCPipeline:
     pipeline.pitch_estimator = MagicMock()
     pipeline.pitch_estimator.estimate.return_value = (None, None)
     pipeline.embedder = MagicMock()
-    pipeline.onnx_upscaler = MagicMock()
     pipeline.rvc = MagicMock()
 
     return pipeline
@@ -47,7 +46,6 @@ def test_volume_sqrt_scaling_zero_converted_does_not_produce_nan():
 
     T = 50
     pipeline.embedder.extract_features.return_value = np.zeros((1, T, 768), dtype=np.float32)
-    pipeline.onnx_upscaler.run.return_value = [np.zeros((1, 768, 2 * T), dtype=np.float32)]
 
     # Simulate model returning silence / all zeros (e.g. 22,480 samples as in code review)
     output_len = 22480
@@ -75,7 +73,6 @@ def test_volume_sqrt_scaling_normal_positive_scaling():
 
     T = 50
     pipeline.embedder.extract_features.return_value = np.zeros((1, T, 768), dtype=np.float32)
-    pipeline.onnx_upscaler.run.return_value = [np.zeros((1, 768, 2 * T), dtype=np.float32)]
 
     # Model outputs a constant 0.2
     model_output_amplitude = 0.2
@@ -102,7 +99,6 @@ def test_output_finite_check_cleans_model_nan_and_infinities():
 
     T = 50
     pipeline.embedder.extract_features.return_value = np.zeros((1, T, 768), dtype=np.float32)
-    pipeline.onnx_upscaler.run.return_value = [np.zeros((1, 768, 2 * T), dtype=np.float32)]
 
     # Model returns NaN, +Inf, and -Inf values
     def mock_infer(feats, feats_len, pitch_coarse, pitch, sid, convert_length):

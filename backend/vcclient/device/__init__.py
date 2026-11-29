@@ -9,11 +9,13 @@ from .coreml_patch import (
 from .data_types import DeviceConfig
 from .device_manager import (
     find_openvino_ep_device,
+    find_tensorrt_rtx_ep_device,
     find_webgpu_ep_device,
     get_device,
     get_device_catalog,
     is_cuda_available,
     is_openvino_available,
+    is_tensorrt_rtx_available,
     is_webgpu_available,
     reload_device_catalog,
 )
@@ -29,11 +31,13 @@ __all__ = [
     "DeviceConfig",
     "calculate_target_feats_length",
     "find_openvino_ep_device",
+    "find_tensorrt_rtx_ep_device",
     "find_webgpu_ep_device",
     "get_device",
     "get_device_catalog",
     "is_cuda_available",
     "is_openvino_available",
+    "is_tensorrt_rtx_available",
     "is_webgpu_available",
     "patch_rmvpe_model_for_openvino",
     "patch_rvc_model_for_coreml",

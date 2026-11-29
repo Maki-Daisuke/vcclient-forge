@@ -17,15 +17,15 @@ This project is a modernized **spiritual successor** to [`w-okada/voice-changer`
 
 Download the standalone package matching your operating system and hardware from **[GitHub Releases](https://github.com/Maki-Daisuke/vcclient-forge/releases)**:
 
-| Platform        | Your Hardware                  | Download Package                         | CUDA | OpenVINO | DirectML | WebGPU\* | CoreML |
-| :-------------- | :----------------------------- | :--------------------------------------- | :--: | :------: | :------: | :------: | :----: |
-| **Windows x64** | NVIDIA (Turing or newer)       | **`vcclient-win-x64-cuda-*.7z`**         |  ✓   |    ✓     |          |          |        |
-|                 | AMD / Intel / NVIDIA / CPU     | **`vcclient-win-x64-standard-*.7z`**     |      |    ✓     |    ✓     |          |        |
-| **Linux x64**   | NVIDIA (Turing or newer)       | **`vcclient-linux-x64-cuda-*.7z`**       |  ✓   |    ✓     |          |    ✓     |        |
-|                 | AMD / Intel / NVIDIA / CPU     | **`vcclient-linux-x64-standard-*.7z`**   |      |    ✓     |          |    ✓     |        |
-| **Linux ARM64** | NVIDIA (e.g. DGX Spark / GB10) | **`vcclient-linux-arm64-cuda-*.7z`**     |  ✓   |          |          |    ✓     |        |
-|                 | Non-NVIDIA / CPU               | **`vcclient-linux-arm64-standard-*.7z`** |      |          |          |    ✓     |        |
-| **macOS ARM64** | Apple Silicon (M-series)       | **`vcclient-mac-arm64-standard-*.7z`**   |      |          |          |          |   ✓    |
+| Platform        | Your Hardware                  | Download Package                         | TensorRT-RTX | CUDA | OpenVINO | DirectML | WebGPU\* | CoreML |
+| :-------------- | :----------------------------- | :--------------------------------------- | :----------: | :--: | :------: | :------: | :------: | :----: |
+| **Windows x64** | NVIDIA (Turing or newer)       | **`vcclient-win-x64-cuda-*.7z`**         |      ✓       |  ✓   |    ✓     |          |          |        |
+|                 | AMD / Intel / NVIDIA / CPU     | **`vcclient-win-x64-standard-*.7z`**     |              |      |    ✓     |    ✓     |          |        |
+| **Linux x64**   | NVIDIA (Turing or newer)       | **`vcclient-linux-x64-cuda-*.7z`**       |      ✓       |  ✓   |    ✓     |          |    ✓     |        |
+|                 | AMD / Intel / NVIDIA / CPU     | **`vcclient-linux-x64-standard-*.7z`**   |              |      |    ✓     |          |    ✓     |        |
+| **Linux ARM64** | NVIDIA (e.g. DGX Spark / GB10) | **`vcclient-linux-arm64-cuda-*.7z`**     |      ✓       |  ✓   |          |          |    ✓     |        |
+|                 | Non-NVIDIA / CPU               | **`vcclient-linux-arm64-standard-*.7z`** |              |      |          |          |    ✓     |        |
+| **macOS ARM64** | Apple Silicon (M-series)       | **`vcclient-mac-arm64-standard-*.7z`**   |              |      |          |          |          |   ✓    |
 
 ✓ indicates that the package supports the execution provider. Availability depends on compatible hardware and drivers. \* WebGPU support is experimental.
 
@@ -33,7 +33,7 @@ Windows ARM64 and Intel Mac do not have standalone packages.
 
 > [!TIP]
 >
-> - **CUDA edition**: Requires a Turing-generation or newer NVIDIA GPU (including GeForce RTX 20 series and GTX 16 series) and a CUDA 13-compatible NVIDIA driver (R580 or newer). The required CUDA 13.x libraries and cuDNN 9 are bundled, so you can skip installing the CUDA Toolkit separately.
+> - **CUDA edition**: Requires a Turing-generation or newer NVIDIA GPU (including GeForce RTX 20 series and GTX 16 series) and a CUDA 13-compatible NVIDIA driver (R580 or newer). RTX 30 series (Ampere) and newer GPUs automatically prefer `[TensorRT-RTX]` with CUDA Graph acceleration (first-time engine compilation on a model takes several seconds and is cached locally), while RTX 20 / GTX 16 GPUs use `[CUDA]`. The required CUDA 13.x libraries and cuDNN 9 are bundled, so you can skip installing the CUDA Toolkit separately.
 > - **Older NVIDIA GPUs on Windows**: The `win-x64-standard` edition can use DirectML on compatible devices.
 > - **Intel Arc / AMD Radeon / Apple Silicon Mac**: Download the `standard` package for your platform. Use OpenVINO for Intel Arc on Windows or x64 Linux, DirectML for AMD Radeon on Windows, or CoreML on Apple Silicon.
 > - **CoreML on Apple Silicon**: Can use the Apple Neural Engine or Metal GPU. Forge uses MLProgram or NeuralNetwork depending on the model and inference shape.
