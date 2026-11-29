@@ -21,7 +21,6 @@ if (terminalContainer) {
     cursorBlink: false,
     disableStdin: true,
     convertEol: true,
-    windowsMode: true,
     scrollback: 1000,
     theme: {
       background: "#1a1e1d",
