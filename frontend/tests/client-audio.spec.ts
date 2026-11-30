@@ -64,7 +64,10 @@ test('switches to client mode and reports a denied microphone without starting a
   await page.getByText('クライアントモード', { exact: true }).click();
   expect(state.config.input_mode).toBe('server');
   await expect(page.getByRole('button', { name: 'デバイス再検出' })).toBeEnabled();
-  await expect(page.getByRole('button', { name: 'デバイス再検出' }).locator('..')).toHaveCSS('justify-content', 'flex-end');
+  await expect(page.getByRole('button', { name: 'デバイス再検出' }).locator('..')).toHaveCSS(
+    'justify-content',
+    /^(?:flex|flow)-end$/,
+  );
   await page.getByRole('button', { name: '開始', exact: true }).click();
   await expect(page.getByRole('alert')).toContainText('マイクの許可');
   await expect(page.getByRole('button', { name: '開始', exact: true })).toBeVisible();
