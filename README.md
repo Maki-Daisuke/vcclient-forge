@@ -33,7 +33,7 @@ Windows ARM64 and Intel Mac do not have standalone packages.
 
 > [!TIP]
 >
-> - **NVIDIA edition**: Requires a Turing-generation or newer NVIDIA GPU (including GeForce RTX 20 series and GTX 16 series) and a CUDA 13-compatible NVIDIA driver (R580 or newer). RTX 30 series (Ampere) and newer GPUs automatically prefer `[TensorRT-RTX]` with CUDA Graph acceleration (first-time engine compilation on a model takes several seconds and is cached locally), while RTX 20 / GTX 16 GPUs use `[CUDA]`. The required CUDA 13.x libraries and cuDNN 9 are bundled, so you can skip installing the CUDA Toolkit separately.
+> - **NVIDIA edition**: Requires a Turing-generation or newer NVIDIA GPU (including GeForce RTX 20 series and GTX 16 series) and a CUDA 13-compatible NVIDIA driver (R580 or newer). RTX 30 series (Ampere) and newer GPUs automatically prefer `[TensorRT-RTX]` with CUDA Graph acceleration (the first model load takes longer to warm up than `[CUDA]`, but the result is cached locally so later starts warm up much faster), while RTX 20 / GTX 16 GPUs use `[CUDA]`. The required CUDA 13.x libraries and cuDNN 9 are bundled, so you can skip installing the CUDA Toolkit separately.
 > - **Older NVIDIA GPUs on Windows**: The `win-x64-standard` edition can use DirectML on compatible devices.
 > - **Intel Arc / AMD Radeon / Apple Silicon Mac**: Download the `standard` package for your platform. Use OpenVINO for Intel Arc on Windows or x64 Linux, DirectML for AMD Radeon on Windows, or CoreML on Apple Silicon.
 > - **CoreML on Apple Silicon**: Can use the Apple Neural Engine or Metal GPU. Forge uses MLProgram or NeuralNetwork depending on the model and inference shape.
