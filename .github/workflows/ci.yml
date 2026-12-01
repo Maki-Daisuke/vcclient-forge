@@ -99,8 +99,8 @@ jobs:
       - name: Build desktop host
         run: npm run build:desktop
 
-  test-cuda-arm64:
-    name: self-hosted-linux-arm64 / cuda / py3.14
+  test-nvidia-arm64:
+    name: self-hosted-linux-arm64 / nvidia / py3.14
     runs-on: [self-hosted, linux, ARM64, gpu]
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     steps:
@@ -129,8 +129,8 @@ jobs:
       - name: Install system audio dependencies (Linux)
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libportaudio2
 
-      - name: Install dependencies (CUDA + Dev)
-        run: uv sync --project backend --extra cuda --extra dev --python 3.14
+      - name: Install dependencies (NVIDIA + Dev)
+        run: uv sync --project backend --extra nvidia --extra dev --python 3.14
 
       - name: Run test suite (mypy & pytest with CUDA)
         run: npm run test:backend

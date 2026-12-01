@@ -9,7 +9,7 @@ Thank you for downloading VCClient Forge!
 1. How to Launch
 ----------------------------------------------------------------------
 
-* Note for CUDA edition (Windows / Linux):
+* Note for NVIDIA edition (Windows / Linux):
   Please update your NVIDIA GPU driver to the latest version before use
   (CUDA 13-compatible, R580 or newer). CUDA Toolkit and cuDNN are bundled,
   so separate installation is not required.

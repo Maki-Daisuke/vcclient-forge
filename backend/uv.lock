@@ -2,13 +2,13 @@ version = 1
 revision = 5
 requires-python = "==3.14.*"
 resolution-markers = [
-    "(sys_platform == 'linux' or sys_platform == 'win32') and extra != 'extra-13-voice-changer-cuda' and extra == 'extra-13-voice-changer-standard'",
-    "sys_platform != 'linux' and sys_platform != 'win32' and extra != 'extra-13-voice-changer-cuda' and extra == 'extra-13-voice-changer-standard'",
-    "sys_platform == 'linux' and extra == 'extra-13-voice-changer-cuda' and extra != 'extra-13-voice-changer-standard'",
-    "sys_platform == 'win32' and extra == 'extra-13-voice-changer-cuda' and extra != 'extra-13-voice-changer-standard'",
-    "sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-13-voice-changer-cuda' and extra != 'extra-13-voice-changer-standard'",
-    "(sys_platform == 'linux' or sys_platform == 'win32') and extra != 'extra-13-voice-changer-cuda' and extra != 'extra-13-voice-changer-standard'",
-    "sys_platform != 'linux' and sys_platform != 'win32' and extra != 'extra-13-voice-changer-cuda' and extra != 'extra-13-voice-changer-standard'",
+    "(sys_platform == 'linux' or sys_platform == 'win32') and extra != 'extra-13-voice-changer-nvidia' and extra == 'extra-13-voice-changer-standard'",
+    "sys_platform != 'linux' and sys_platform != 'win32' and extra != 'extra-13-voice-changer-nvidia' and extra == 'extra-13-voice-changer-standard'",
+    "sys_platform == 'linux' and extra == 'extra-13-voice-changer-nvidia' and extra != 'extra-13-voice-changer-standard'",
+    "sys_platform == 'win32' and extra == 'extra-13-voice-changer-nvidia' and extra != 'extra-13-voice-changer-standard'",
+    "sys_platform != 'linux' and sys_platform != 'win32' and extra == 'extra-13-voice-changer-nvidia' and extra != 'extra-13-voice-changer-standard'",
+    "(sys_platform == 'linux' or sys_platform == 'win32') and extra != 'extra-13-voice-changer-nvidia' and extra != 'extra-13-voice-changer-standard'",
+    "sys_platform != 'linux' and sys_platform != 'win32' and extra != 'extra-13-voice-changer-nvidia' and extra != 'extra-13-voice-changer-standard'",
 ]
 required-markers = [
     "platform_machine == 'AMD64' and sys_platform == 'win32'",
@@ -17,7 +17,7 @@ required-markers = [
     "platform_machine == 'arm64' and sys_platform == 'darwin'",
 ]
 conflicts = [[
-    { package = "voice-changer", extra = "cuda" },
+    { package = "voice-changer", extra = "nvidia" },
     { package = "voice-changer", extra = "standard" },
 ]]
 
@@ -871,8 +871,8 @@ name = "nvidia-cudnn-cu13"
 version = "9.28.1.4"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
-    { name = "nvidia-cublas", version = "13.10.0.20", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform == 'win32' and extra == 'extra-13-voice-changer-cuda') or (extra == 'extra-13-voice-changer-cuda' and extra == 'extra-13-voice-changer-standard')" },
-    { name = "nvidia-cublas", version = "13.10.1.6", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform != 'win32' and extra == 'extra-13-voice-changer-cuda') or (extra == 'extra-13-voice-changer-cuda' and extra == 'extra-13-voice-changer-standard')" },
+    { name = "nvidia-cublas", version = "13.10.0.20", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform == 'win32' and extra == 'extra-13-voice-changer-nvidia') or (extra == 'extra-13-voice-changer-nvidia' and extra == 'extra-13-voice-changer-standard')" },
+    { name = "nvidia-cublas", version = "13.10.1.6", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform != 'win32' and extra == 'extra-13-voice-changer-nvidia') or (extra == 'extra-13-voice-changer-nvidia' and extra == 'extra-13-voice-changer-standard')" },
 ]
 wheels = [
     { url = "https://files.pythonhosted.org/packages/08/b2/e50ec98e7d746d194aafab84dfb5a49b29ba1934441ddc613833ea0bdac7/nvidia_cudnn_cu13-9.28.1.4-py3-none-manylinux_2_27_aarch64.whl", hash = "sha256:759b6a4919951ed8ec603dec97b96f6a6396c8269b95b3d345526e2471fb433d", size = 597008823, upload-time = "2026-11-06T21:49:26.555Z" },
@@ -1661,10 +1661,10 @@ name = "torch"
 version = "2.15.0+cpu"
 source = { registry = "https://download.pytorch.org/whl/cpu" }
 resolution-markers = [
-    "(sys_platform == 'linux' or sys_platform == 'win32') and extra != 'extra-13-voice-changer-cuda' and extra == 'extra-13-voice-changer-standard'",
-    "sys_platform == 'linux' and extra == 'extra-13-voice-changer-cuda' and extra != 'extra-13-voice-changer-standard'",
-    "sys_platform == 'win32' and extra == 'extra-13-voice-changer-cuda' and extra != 'extra-13-voice-changer-standard'",
-    "(sys_platform == 'linux' or sys_platform == 'win32') and extra != 'extra-13-voice-changer-cuda' and extra != 'extra-13-voice-changer-standard'",
+    "(sys_platform == 'linux' or sys_platform == 'win32') and extra != 'extra-13-voice-changer-nvidia' and extra == 'extra-13-voice-changer-standard'",
+    "sys_platform == 'linux' and extra == 'extra-13-voice-changer-nvidia' and extra != 'extra-13-voice-changer-standard'",
+    "sys_platform == 'win32' and extra == 'extra-13-voice-changer-nvidia' and extra != 'extra-13-voice-changer-standard'",
+    "(sys_platform == 'linux' or sys_platform == 'win32') and extra != 'extra-13-voice-changer-nvidia' and extra != 'extra-13-voice-changer-standard'",
 ]
 dependencies = [
     { name = "filelock" },
@@ -1811,9 +1811,16 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
-cuda = [
-    { name = "nvidia-cublas", version = "13.10.0.20", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform == 'win32' and extra == 'extra-13-voice-changer-cuda') or (extra == 'extra-13-voice-changer-cuda' and extra == 'extra-13-voice-changer-standard')" },
-    { name = "nvidia-cublas", version = "13.10.1.6", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform == 'linux' and extra == 'extra-13-voice-changer-cuda') or (extra == 'extra-13-voice-changer-cuda' and extra == 'extra-13-voice-changer-standard')" },
+dev = [
+    { name = "httpx2" },
+    { name = "mypy" },
+    { name = "pytest" },
+    { name = "pytest-asyncio" },
+    { name = "ruff" },
+]
+nvidia = [
+    { name = "nvidia-cublas", version = "13.10.0.20", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform == 'win32' and extra == 'extra-13-voice-changer-nvidia') or (extra == 'extra-13-voice-changer-nvidia' and extra == 'extra-13-voice-changer-standard')" },
+    { name = "nvidia-cublas", version = "13.10.1.6", source = { registry = "https://pypi.org/simple" }, marker = "(sys_platform == 'linux' and extra == 'extra-13-voice-changer-nvidia') or (extra == 'extra-13-voice-changer-nvidia' and extra == 'extra-13-voice-changer-standard')" },
     { name = "nvidia-cuda-runtime", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "nvidia-cudnn-cu13", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
     { name = "nvidia-cufft", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
@@ -1822,13 +1829,6 @@ cuda = [
     { name = "onnxruntime-ep-openvino", marker = "(platform_machine == 'AMD64' or platform_machine == 'x86_64') and (sys_platform == 'linux' or sys_platform == 'win32')" },
     { name = "onnxruntime-ep-webgpu", marker = "sys_platform == 'linux'" },
     { name = "onnxruntime-gpu", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
-]
-dev = [
-    { name = "httpx2" },
-    { name = "mypy" },
-    { name = "pytest" },
-    { name = "pytest-asyncio" },
-    { name = "ruff" },
 ]
 standard = [
     { name = "onnxruntime", marker = "sys_platform != 'win32'" },
@@ -1858,20 +1858,20 @@ requires-dist = [
     { name = "librosa", specifier = ">=0.10.0" },
     { name = "mypy", marker = "extra == 'dev'", specifier = ">=1.15.0" },
     { name = "numpy", specifier = ">=2.0.0" },
-    { name = "nvidia-cublas", marker = "(sys_platform == 'linux' or sys_platform == 'win32') and extra == 'cuda'", specifier = ">=13.0.0,<14" },
-    { name = "nvidia-cuda-runtime", marker = "(sys_platform == 'linux' or sys_platform == 'win32') and extra == 'cuda'", specifier = ">=13.0.0,<14" },
-    { name = "nvidia-cudnn-cu13", marker = "(sys_platform == 'linux' or sys_platform == 'win32') and extra == 'cuda'", specifier = ">=9.1.0" },
-    { name = "nvidia-cufft", marker = "(sys_platform == 'linux' or sys_platform == 'win32') and extra == 'cuda'", specifier = ">=12.0.0" },
-    { name = "nvidia-curand", marker = "(sys_platform == 'linux' or sys_platform == 'win32') and extra == 'cuda'", specifier = ">=10.3.0" },
+    { name = "nvidia-cublas", marker = "(sys_platform == 'linux' or sys_platform == 'win32') and extra == 'nvidia'", specifier = ">=13.0.0,<14" },
+    { name = "nvidia-cuda-runtime", marker = "(sys_platform == 'linux' or sys_platform == 'win32') and extra == 'nvidia'", specifier = ">=13.0.0,<14" },
+    { name = "nvidia-cudnn-cu13", marker = "(sys_platform == 'linux' or sys_platform == 'win32') and extra == 'nvidia'", specifier = ">=9.1.0" },
+    { name = "nvidia-cufft", marker = "(sys_platform == 'linux' or sys_platform == 'win32') and extra == 'nvidia'", specifier = ">=12.0.0" },
+    { name = "nvidia-curand", marker = "(sys_platform == 'linux' or sys_platform == 'win32') and extra == 'nvidia'", specifier = ">=10.3.0" },
     { name = "onnx", specifier = ">=1.16.0" },
     { name = "onnxruntime", marker = "sys_platform != 'win32' and extra == 'standard'", specifier = ">=1.24.4" },
     { name = "onnxruntime-directml", marker = "sys_platform == 'win32' and extra == 'standard'", specifier = ">=1.20.0" },
-    { name = "onnxruntime-ep-nv-tensorrt-rtx-cu13", marker = "(platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'cuda') or (sys_platform == 'linux' and extra == 'cuda')", specifier = ">=0.5.0" },
-    { name = "onnxruntime-ep-openvino", marker = "(platform_machine == 'AMD64' or platform_machine == 'x86_64') and ((sys_platform == 'linux' and extra == 'cuda') or (sys_platform == 'win32' and extra == 'cuda'))", specifier = ">=1.8.0" },
+    { name = "onnxruntime-ep-nv-tensorrt-rtx-cu13", marker = "(platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'nvidia') or (sys_platform == 'linux' and extra == 'nvidia')", specifier = ">=0.5.0" },
+    { name = "onnxruntime-ep-openvino", marker = "(platform_machine == 'AMD64' or platform_machine == 'x86_64') and ((sys_platform == 'linux' and extra == 'nvidia') or (sys_platform == 'win32' and extra == 'nvidia'))", specifier = ">=1.8.0" },
     { name = "onnxruntime-ep-openvino", marker = "(platform_machine == 'AMD64' or platform_machine == 'x86_64') and ((sys_platform == 'linux' and extra == 'standard') or (sys_platform == 'win32' and extra == 'standard'))", specifier = ">=1.8.0" },
-    { name = "onnxruntime-ep-webgpu", marker = "sys_platform == 'linux' and extra == 'cuda'", specifier = ">=0.6.0" },
+    { name = "onnxruntime-ep-webgpu", marker = "sys_platform == 'linux' and extra == 'nvidia'", specifier = ">=0.6.0" },
     { name = "onnxruntime-ep-webgpu", marker = "sys_platform == 'linux' and extra == 'standard'", specifier = ">=0.6.0" },
-    { name = "onnxruntime-gpu", marker = "(sys_platform == 'linux' or sys_platform == 'win32') and extra == 'cuda'", specifier = ">=1.27.0,<1.32.0" },
+    { name = "onnxruntime-gpu", marker = "(sys_platform == 'linux' or sys_platform == 'win32') and extra == 'nvidia'", specifier = ">=1.27.0,<1.32.0" },
     { name = "onnxscript", specifier = ">=0.1.0" },
     { name = "portpicker", specifier = ">=1.6.0" },
     { name = "pydantic", specifier = ">=2.6.0" },
@@ -1892,7 +1892,7 @@ requires-dist = [
     { name = "tqdm", specifier = ">=4.66.0" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.28.0" },
 ]
-provides-extras = ["cuda", "standard", "dev"]
+provides-extras = ["nvidia", "standard", "dev"]
 
 [package.metadata.requires-dev]
 build = [{ name = "pyinstaller", specifier = ">=6.19.0,<7" }]

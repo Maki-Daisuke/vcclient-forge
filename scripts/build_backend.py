@@ -36,9 +36,9 @@ def main() -> None:
     )
     parser.add_argument(
         "--edition",
-        choices=["standard", "cuda"],
+        choices=["standard", "nvidia"],
         default="standard",
-        help="Target edition (standard, cuda, default: standard)",
+        help="Target edition (standard, nvidia, default: standard)",
     )
     parser.add_argument(
         "--python-version",

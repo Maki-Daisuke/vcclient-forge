@@ -58,7 +58,7 @@ npm run test:frontend
 
 - `npm run build:frontend` ensures `frontend/dist` embeds the new `__APP_VERSION__`.
 - `npm run test:frontend` uses Playwright (`PLAYWRIGHT_CHANNEL=msedge` or `chrome` if Chromium is not installed).
-- _(Optional local package check)_: Run `npm run build -- --edition <standard|cuda>` and `npm run package -- --edition <standard|cuda> --output-dir <new_dir>` to verify the `< 2 GiB` archive cap (`scripts/build_package.py`) and `main(.exe) --help` without reusing an existing output directory.
+- _(Optional local package check)_: Run `npm run build -- --edition <standard|nvidia>` and `npm run package -- --edition <standard|nvidia> --output-dir <new_dir>` to verify the `< 2 GiB` archive cap (`scripts/build_package.py`) and `main(.exe) --help` without reusing an existing output directory.
 
 ## 4. Commit, Push & Confirm CI
 
@@ -82,9 +82,9 @@ git push origin v<version>
 
 Pushing a `v*` tag triggers `.github/workflows/release.yml`, which builds, runs `main(.exe) --help` smoke checks, uploads 7-day workflow artifacts, and creates the GitHub Release via `softprops/action-gh-release@v3` with 7 `.7z` packages:
 
-- `win-x64-standard`, `win-x64-cuda`
-- `linux-x64-standard`, `linux-x64-cuda`
-- `linux-arm64-standard`, `linux-arm64-cuda`
+- `win-x64-standard`, `win-x64-nvidia`
+- `linux-x64-standard`, `linux-x64-nvidia`
+- `linux-arm64-standard`, `linux-arm64-nvidia`
 - `mac-arm64-standard`
 
 **While the release workflow runs**, draft the release notes and present them to the user for review and wordsmithing so copy edits happen concurrently with the build:

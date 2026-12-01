@@ -26,7 +26,7 @@ NVIDIA_BINARY_PATTERNS = ("*.dll", "*.dylib", "lib*.so", "lib*.so.*")
 
 
 def requires_nvidia_wheel_binaries(edition: str) -> bool:
-    return edition == "cuda"
+    return edition == "nvidia"
 
 
 def has_openvino_plugin(runtime_dir: Path) -> bool:
@@ -403,8 +403,8 @@ def main():
         "--edition",
         type=str,
         default="standard",
-        choices=["standard", "cuda"],
-        help="Target edition (standard, cuda, default: standard)",
+        choices=["standard", "nvidia"],
+        help="Target edition (standard, nvidia, default: standard)",
     )
     parser.add_argument(
         "--python-version",

@@ -9,7 +9,7 @@ timestamp: 2026-11-28T00:00:00Z
 # Evaluation: TensorRT-RTX Execution Provider, CUDA Graph, and Windows EP Alternatives
 
 > **Implementation Status Notice**:
-> **Implemented for `cuda` editions**: `NvTensorRTRTXExecutionProvider` (`onnxruntime-ep-nv-tensorrt-rtx-cu13>=0.5.0`) is now integrated in `backend/pyproject.toml`, `backend/vcclient/device/providers/tensorrt_rtx.py`, `backend/vcclient/device/device_manager.py`, `backend/vcclient/device/device_selector.py`, and `scripts/build_package.py` (§8 records the final pipeline fixes and live `RVCPipeline` verification). `CUDAExecutionProvider` stays unchanged without CUDA Graph, and Windows WebGPU EP / Windows ML remain excluded. §§1–7 below are retained as the 2026-11-28 pre-implementation research record.
+> **Implemented for `nvidia` editions** (named `cuda` before `v2.0.78-forge.0.5.0`): `NvTensorRTRTXExecutionProvider` (`onnxruntime-ep-nv-tensorrt-rtx-cu13>=0.5.0`) is now integrated in `backend/pyproject.toml`, `backend/vcclient/device/providers/tensorrt_rtx.py`, `backend/vcclient/device/device_manager.py`, `backend/vcclient/device/device_selector.py`, and `scripts/build_package.py` (§8 records the final pipeline fixes and live `RVCPipeline` verification). `CUDAExecutionProvider` stays unchanged without CUDA Graph, and Windows WebGPU EP / Windows ML remain excluded. §§1–7 below are retained as the 2026-11-28 pre-implementation research record.
 
 ---
 

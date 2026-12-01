@@ -30,7 +30,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-cuda = [
+nvidia = [
     "onnxruntime-gpu>=1.27.0,<1.32.0; sys_platform == 'win32' or sys_platform == 'linux'",
     "nvidia-cublas>=13.0.0,<14; sys_platform == 'win32' or sys_platform == 'linux'",
     "nvidia-cudnn-cu13>=9.1.0; sys_platform == 'win32' or sys_platform == 'linux'",
@@ -75,7 +75,7 @@ required-environments = [
 ]
 conflicts = [
     [
-        { extra = "cuda" },
+        { extra = "nvidia" },
         { extra = "standard" },
     ],
 ]

@@ -105,9 +105,9 @@ Previously, the inherited control surface mirrored internal Python classes (`/ap
 
 ## 3. Hardware Acceleration, Distribution & UX
 
-### Why Forge consolidates releases into `standard` and `cuda` editions
+### Why Forge consolidates releases into `standard` and `nvidia` editions
 
-Maintaining separate builds for every vendor fragments distribution, yet ONNX Runtime's CUDA and DirectML Python packages occupy the same namespace and cannot coexist in one install without custom C++ builds. Consolidating into a universal `standard` edition (composable across vendor runtimes) and a `cuda` edition (for NVIDIA) prevents package collisions, relies on maintainable upstream wheels, and keeps release downloads easy to choose.
+Maintaining separate builds for every vendor fragments distribution, yet ONNX Runtime's CUDA and DirectML Python packages occupy the same namespace and cannot coexist in one install without custom C++ builds. Consolidating into a universal `standard` edition (composable across vendor runtimes) and an `nvidia` edition (for NVIDIA, bundling CUDA and TensorRT-RTX) prevents package collisions, relies on maintainable upstream wheels, and keeps release downloads easy to choose. The edition was named `cuda` until `v2.0.78-forge.0.5.0`, when it was renamed to `nvidia` because the packages now bundle both CUDA and TensorRT-RTX acceleration.
 
 - Details:
   - [Wheel Namespace & Two-Tier Matrix](./npu-cpu-hardware-acceleration-and-universal-distribution.md#52-the-determinant-constraint-python-wheel-namespace-and-plugin-coexistence)

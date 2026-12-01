@@ -50,16 +50,16 @@ Clone the repository and build the workspace for your target hardware accelerato
 ```bash
 git clone https://github.com/Maki-Daisuke/vcclient-forge.git
 cd vcclient-forge
-npm run setup:dev -- --edition cuda  # Or --edition standard (the default)
+npm run setup:dev -- --edition nvidia  # Or --edition standard (the default)
 
 # Choose ONE edition matching your development/testing target:
 npm run build -- --edition standard  # See README.md for the platform-specific providers
-npm run build -- --edition cuda      # NVIDIA Turing or newer (CUDA 13.x / cuDNN 9)
+npm run build -- --edition nvidia     # NVIDIA Turing or newer (CUDA 13.x / cuDNN 9)
 ```
 
 * `npm run build` builds all supported components (`standard` by default): the Svelte UI in `frontend/dist`, the Wails v3 desktop executable in `desktop/bin/`, and synchronizes backend dependencies.
 * `npm run setup:dev` installs the locked root, Svelte frontend, and desktop frontend npm dependencies, downloads Go modules, and synchronizes backend dependencies for the selected edition. It does not install system prerequisites such as Node.js, uv, Go, Wails, or Linux system libraries.
-* `npm run build -- --edition <edition>` selects the hardware edition (`standard` or `cuda`). `npm run build:frontend`, `npm run build:desktop`, and `npm run build:backend -- --edition <edition>` build individual components; `build:backend` synchronizes backend dependencies for the specified edition.
+* `npm run build -- --edition <edition>` selects the hardware edition (`standard` or `nvidia`). `npm run build:frontend`, `npm run build:desktop`, and `npm run build:backend -- --edition <edition>` build individual components; `build:backend` synchronizes backend dependencies for the specified edition.
 * Python 3.14 is automatically downloaded, isolated, and pinned via `.python-version`.
 * The lockfile (`backend/uv.lock`) records dependency versions for supported platforms and editions.
 * Advanced: You can also synchronize the Python backend directly using `uv sync --project backend --extra <edition>`.
@@ -99,7 +99,7 @@ and audio features, start the backend in another terminal. If its dependencies
 have not been installed, synchronize the edition for your hardware first:
 
 ```bash
-uv sync --project backend --extra standard  # Or cuda
+uv sync --project backend --extra standard  # Or nvidia
 npm start
 ```
 
@@ -133,7 +133,7 @@ Playwright builds the UI and starts Vite preview on port 5174 by default. Set
 checks start `backend/main.py` with real RVC modules and models and use
 Chromium's fake media device for browser capture. They skip when backend
 dependencies are missing. Run `npm run build:backend -- --edition standard`
-(or `cuda`) to install them. The native audio case also requires suitable
+(or `nvidia`) to install them. The native audio case also requires suitable
 PortAudio input and output devices.
 
 See the [frontend architecture](okf/frontend-architecture-and-roadmap.md) for the source layout and API integration.
@@ -146,7 +146,7 @@ The desktop host lives in `desktop/`. Complete the Wails v3 toolchain setup unde
 npm ci
 npm --prefix frontend ci
 npm --prefix desktop/frontend ci
-uv sync --project backend --extra standard   # Or cuda; choose one hardware edition
+uv sync --project backend --extra standard   # Or nvidia; choose one hardware edition
 npm run dev:desktop
 ```
 
@@ -166,16 +166,16 @@ Build commands are defined once in `package.json`. `npm run build` uses `scripts
 npm run build -- --edition standard
 npm run package -- --edition standard
 
-# CUDA example:
-npm run build -- --edition cuda
-npm run package -- --edition cuda
+# NVIDIA example:
+npm run build -- --edition nvidia
+npm run package -- --edition nvidia
 
 # Standalone packaging CLI:
 uv run --no-project --python 3.14 python scripts/build_package.py --edition standard
-uv run --no-project --python 3.14 python scripts/build_package.py --edition cuda
+uv run --no-project --python 3.14 python scripts/build_package.py --edition nvidia
 ```
 
-* `--edition <edition>`: Target edition (`standard`, `cuda`, default: `standard`).
+* `--edition <edition>`: Target edition (`standard`, `nvidia`, default: `standard`).
 * `--output-dir <path>`: Destination directory for artifacts (default: `dist/`).
 * `--skip-archive`: Create the uncompressed package folder without archiving to `.7z`.
 * `--python-version <version>`: Build-environment version (default: `3.14`). Use the same value when building and packaging.
@@ -279,7 +279,7 @@ gofmt -l desktop
 
 Continuous integration and automated release workflows are configured in `.github/workflows/`:
 
-* **`ci.yml`**: Runs Ruff linting, Ruff/Go formatting checks, the unified `npm test` suite (frontend checks, Playwright Chromium browser tests, backend `mypy`/`pytest`, and desktop Go tests), and the desktop build on pushes and pull requests. The main matrix covers Ubuntu 24.04, Ubuntu 26.04, Windows, and macOS; the CUDA job runs `npm run test:backend` on a self-hosted Linux ARM64 runner.
+* **`ci.yml`**: Runs Ruff linting, Ruff/Go formatting checks, the unified `npm test` suite (frontend checks, Playwright Chromium browser tests, backend `mypy`/`pytest`, and desktop Go tests), and the desktop build on pushes and pull requests. The main matrix covers Ubuntu 24.04, Ubuntu 26.04, Windows, and macOS; the NVIDIA job runs `npm run test:backend` on a self-hosted Linux ARM64 runner.
 * **`release.yml`**: Builds portable packages for all matrix editions when a version tag (`v*`) is pushed, attaching the archives to GitHub Releases. It can also be started manually from the GitHub Actions **Release Builds** page by selecting a branch, or with `gh workflow run release.yml --ref forge`. A branch run uploads the packages as workflow artifacts without publishing a release; artifacts are retained for seven days.
 
 ---

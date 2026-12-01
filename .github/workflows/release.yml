@@ -17,21 +17,21 @@ jobs:
           - name: win-x64-standard
             os: windows-latest
             edition: standard
-          - name: win-x64-cuda
+          - name: win-x64-nvidia
             os: windows-latest
-            edition: cuda
+            edition: nvidia
           - name: linux-x64-standard
             os: ubuntu-24.04
             edition: standard
-          - name: linux-x64-cuda
+          - name: linux-x64-nvidia
             os: ubuntu-24.04
-            edition: cuda
+            edition: nvidia
           - name: linux-arm64-standard
             os: ubuntu-24.04-arm
             edition: standard
-          - name: linux-arm64-cuda
+          - name: linux-arm64-nvidia
             os: ubuntu-24.04-arm
-            edition: cuda
+            edition: nvidia
           - name: mac-arm64-standard
             os: macos-latest
             edition: standard

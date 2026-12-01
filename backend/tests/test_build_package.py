@@ -55,7 +55,7 @@ def test_find_modern_7zip_binary(monkeypatch: pytest.MonkeyPatch) -> None:
     assert builder.find_7z_binary() == "/usr/bin/7zz"
 
 
-@pytest.mark.parametrize("edition", ["standard", "cuda"])
+@pytest.mark.parametrize("edition", ["standard", "nvidia"])
 def test_backend_freezes_isolated_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, edition: str) -> None:
     builder = load_builder()
     monkeypatch.setattr(builder, "PROJECT_ROOT", tmp_path)
@@ -89,8 +89,8 @@ def test_backend_freezes_isolated_environment(tmp_path: Path, monkeypatch: pytes
     assert "vcclient.server.vcserver_websocket" in freeze
     assert "vcclient.voice_changer.slot_manager.onnx_exporter" in freeze
     assert "engineio.async_drivers.asgi" not in freeze
-    assert ("nvidia.cudnn" in freeze) == (edition == "cuda")
-    assert ("nvidia.cu13" in freeze) == (edition == "cuda")
+    assert ("nvidia.cudnn" in freeze) == (edition == "nvidia")
+    assert ("nvidia.cu13" in freeze) == (edition == "nvidia")
 
 
 def test_linux_webgpu_plugin_is_collected_when_present(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -116,7 +116,7 @@ def test_linux_webgpu_plugin_is_collected_when_present(tmp_path: Path, monkeypat
     assert "onnxruntime_ep_webgpu" in freeze
 
 
-def test_cuda_tensorrt_rtx_plugin_is_collected_when_present(
+def test_nvidia_tensorrt_rtx_plugin_is_collected_when_present(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -124,7 +124,7 @@ def test_cuda_tensorrt_rtx_plugin_is_collected_when_present(
     monkeypatch.setattr(builder, "PROJECT_ROOT", tmp_path)
     monkeypatch.setattr(builder.platform, "system", lambda: "Windows")
 
-    plugin_dir = builder.get_build_dir("cuda", "3.14") / ".venv/Lib/site-packages/onnxruntime_ep_nv_tensorrt_rtx"
+    plugin_dir = builder.get_build_dir("nvidia", "3.14") / ".venv/Lib/site-packages/onnxruntime_ep_nv_tensorrt_rtx"
     plugin_dir.mkdir(parents=True, exist_ok=True)
     commands: list[list[str]] = []
 
@@ -137,17 +137,17 @@ def test_cuda_tensorrt_rtx_plugin_is_collected_when_present(
             (frozen / "main.exe").write_bytes(b"backend")
 
     monkeypatch.setattr(builder, "run_cmd", fake_run)
-    builder.freeze_backend("cuda")
+    builder.freeze_backend("nvidia")
     freeze = next(cmd for cmd in commands if "PyInstaller" in cmd)
     assert "onnxruntime_ep_nv_tensorrt_rtx" in freeze
 
 
-def test_linux_cuda_bundles_nvidia_wheel_binaries(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_linux_nvidia_bundles_nvidia_wheel_binaries(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     builder = load_builder()
     for arch in ("x86_64", "aarch64"):
         monkeypatch.setattr(builder.platform, "system", lambda: "Linux")
         monkeypatch.setattr(builder.platform, "machine", lambda a=arch: a)
-        assert builder.requires_nvidia_wheel_binaries("cuda")
+        assert builder.requires_nvidia_wheel_binaries("nvidia")
         assert not builder.requires_nvidia_wheel_binaries("standard")
 
     cudnn_lib = tmp_path / ".venv/lib/python3.14/site-packages/nvidia/cudnn/lib/libcudnn.so.9"
@@ -290,10 +290,10 @@ def test_backend_cli_syncs_dependencies(monkeypatch: pytest.MonkeyPatch) -> None
     backend_builder = load_builder("build_backend")
     commands = Mock(return_value=Mock(returncode=0))
     monkeypatch.setattr(backend_builder.subprocess, "run", commands)
-    monkeypatch.setattr("sys.argv", ["build_backend.py", "--edition", "cuda", "--python-version", "3.14"])
+    monkeypatch.setattr("sys.argv", ["build_backend.py", "--edition", "nvidia", "--python-version", "3.14"])
     backend_builder.main()
     commands.assert_called_once_with(
-        ["uv", "sync", "--project", "backend", "--extra", "cuda", "--python", "3.14"],
+        ["uv", "sync", "--project", "backend", "--extra", "nvidia", "--python", "3.14"],
         cwd=backend_builder.PROJECT_ROOT,
         check=False,
     )
