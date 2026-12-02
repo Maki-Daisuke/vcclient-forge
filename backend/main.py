@@ -9,6 +9,9 @@ from pathlib import Path
 if __name__ == "__main__":
     mp.freeze_support()
 
+# Let OpenMP workers sleep between audio chunks. Set this before importing native runtimes.
+os.environ.setdefault("OMP_WAIT_POLICY", "PASSIVE")
+
 # Ensure standard I/O is unbuffered so supervisor processes (like Tauri) receive lines immediately
 os.environ["PYTHONUNBUFFERED"] = "1"
 if sys.stdout and hasattr(sys.stdout, "reconfigure"):
