@@ -32,6 +32,7 @@ from ..pitch_estimator.pitch_estimator_manager import PitchEstimatorManager
 from .vc_pipeline import VCPipeline
 
 NOISE_GATE_HOLD_SEC = 0.2
+NOISE_GATE_ATTACK_WINDOW_SEC = 0.01
 EMBEDDER_HOP_SAMPLES = 320
 FAISS_TUNING_REPETITIONS = 3
 
@@ -365,6 +366,20 @@ class RVCPipeline(VCPipeline):
         else:
             self.noise_gate_below_threshold_samples = 0
 
+    def _has_input_onset(self, samples: np.ndarray, threshold_db: float) -> bool:
+        """Check short RMS windows through the newest input, including the crossfade region."""
+        window = round(NOISE_GATE_ATTACK_WINDOW_SEC * self.get_input_sample_rate())
+        full_size = samples.size // window * window
+        threshold_power = 10 ** (threshold_db / 10)
+        if full_size:
+            blocks = samples[:full_size].reshape(-1, window)
+            if np.any(np.mean(np.square(blocks), axis=1) >= threshold_power):
+                return True
+        if full_size < samples.size:
+            # Overlap the last window so a short remainder cannot trigger on a single sample.
+            return bool(np.mean(np.square(samples[-window:])) >= threshold_power)
+        return False
+
     def run(self, audio: np.ndarray, real_crossfade_sec: float) -> np.ndarray:
         if not isinstance(audio, np.ndarray):
             raise TypeError(f"audio must be a numpy array, got {type(audio).__name__}")
@@ -392,6 +407,7 @@ class RVCPipeline(VCPipeline):
         crossfacde_overlap_sec = real_crossfade_sec
         index_data = self.index_data
 
+        new_audio = audio
         data = self._generate_inputs(audio, crossfacde_overlap_sec, extra_frame_sec)
         audio, prev_pitch, prev_feature, convert_size, vol, real_output_size = data
 
@@ -402,6 +418,9 @@ class RVCPipeline(VCPipeline):
             vol_db = 20 * np.log10(vol / reference_volume)
 
         self._update_noise_gate(vol_db, noise_gate, input_sample_num)
+        if not self.is_gate_open and self._has_input_onset(new_audio, noise_gate):
+            self.is_gate_open = True
+            self.noise_gate_below_threshold_samples = 0
 
         if not self.is_gate_open:
             logger.debug(

@@ -1,6 +1,7 @@
 from unittest.mock import MagicMock
 
 import numpy as np
+import pytest
 
 from vcclient.voice_changer.configuration_manager.configuration_manager import ConfigurationManager
 from vcclient.voice_changer.data_types.slot_manager_data_types import RVCSlotInfo
@@ -138,6 +139,23 @@ def test_noise_gate_zero_volume_closes_gate():
         assert np.all(out == 0.0)
     finally:
         conf.noise_gate = original_gate
+
+
+@pytest.mark.parametrize(("size", "burst_start"), [(1600, 160), (1600, 1440), (1664, 1504)])
+def test_gate_reopens_for_a_short_onset_in_current_chunk(monkeypatch, size, burst_start):
+    conf = ConfigurationManager.get_instance().get_voice_changer_configuration()
+    monkeypatch.setattr(conf, "noise_gate", -35.0)
+    pipeline = _create_mock_pipeline()
+    pipeline.is_gate_open = False
+    background = np.full(size, 0.001, dtype=np.float32)
+    pipeline.run(background, real_crossfade_sec=0.05)
+    pipeline.embedder.extract_features.assert_not_called()
+
+    audio = background.copy()
+    audio[burst_start : burst_start + 160] = 0.02
+    pipeline.run(audio, real_crossfade_sec=0.05)
+    assert pipeline.is_gate_open
+    pipeline.rvc.infer.assert_called_once()
 
 
 def test_noise_gate_hold_resets_when_level_recovers():
