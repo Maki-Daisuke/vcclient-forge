@@ -564,6 +564,8 @@ class VoiceChanger(EventEmitter):
             raise e
 
     def convert_chunk_bulk_internal(self) -> None:
+        if isinstance(self.vc_pipeline, RVCPipeline):
+            self.vc_pipeline.apply_faiss_thread_count()
         silent_input_samples = 0
         monitor_silent_input_samples = 0
         while True:

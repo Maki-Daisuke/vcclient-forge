@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from vcclient.voice_changer.data_types.slot_manager_data_types import RVCSlotInfo
-from vcclient.voice_changer.voice_change_manager.vc_pipelines import pipeline_manager
+from vcclient.voice_changer.voice_change_manager.vc_pipelines import pipeline_manager, rvc_pipeline
 from vcclient.voice_changer.voice_change_manager.vc_pipelines.rvc_pipeline import RVCPipeline
 
 
@@ -21,6 +21,7 @@ def mock_rvc_pipeline():
     )
     pipeline._slot_info = slot_info
     pipeline.slot_index = 9999
+    pipeline.model_id = None
     pipeline.gpu_device_id = 0
     pipeline.pitch_estimator_type = "rmvpe"
     pipeline.embedder = MagicMock()
@@ -82,6 +83,51 @@ def test_warmup_skips_when_pipeline_incomplete():
     pipeline = RVCPipeline.__new__(RVCPipeline)
     # Does not have embedder, rvc, etc.
     pipeline.warmup()  # Must not crash
+
+
+@pytest.mark.parametrize("search_fails", [False, True])
+def test_warmup_tunes_faiss_with_index_ratio_zero(mock_rvc_pipeline, monkeypatch, search_fails):
+    pipeline = mock_rvc_pipeline
+    assert pipeline.slot_info.index_ratio == 0
+    pipeline.run = MagicMock()
+    index = MagicMock(d=768)
+    pipeline.index_data = index, np.ones((32, 768), dtype=np.float32)
+
+    active_threads = 8
+    clock_ns = 0
+    measurements = []
+
+    def set_threads(count):
+        nonlocal active_threads
+        active_threads = count
+
+    def search(vectors, top_k):
+        nonlocal clock_ns
+        assert vectors.shape == (10, 768)
+        assert vectors.dtype == np.float32
+        assert top_k == 1
+        measurements.append(active_threads)
+        if search_fails and active_threads == 2:
+            raise RuntimeError("FAISS search failed")
+        clock_ns += {1: 1_000_000, 2: 350_000, 4: 300_000, 6: 400_000}[active_threads]
+
+    index.search.side_effect = search
+    monkeypatch.setattr(rvc_pipeline.os, "process_cpu_count", lambda: 6)
+    monkeypatch.setattr(rvc_pipeline.faiss, "omp_get_max_threads", lambda: active_threads)
+    monkeypatch.setattr(rvc_pipeline.faiss, "omp_set_num_threads", set_threads)
+    monkeypatch.setattr(rvc_pipeline, "perf_counter_ns", lambda: clock_ns)
+
+    pipeline.warmup()
+
+    assert active_threads == 8
+    if search_fails:
+        assert pipeline._faiss_thread_count is None
+        assert measurements == [1, 1, 1, 1, 2]
+    else:
+        assert pipeline._faiss_thread_count == 2
+        pipeline.reset_buffers()
+        pipeline.warmup()
+        assert measurements == [1] * 4 + [2] * 4 + [4] * 4 + [6] * 4
 
 
 @pytest.mark.parametrize("warmup_error", [False, True])

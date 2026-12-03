@@ -1,9 +1,12 @@
 from queue import Queue
+from threading import get_ident
 from types import SimpleNamespace
 
+import faiss
 import numpy as np
 import pytest
 
+from vcclient.voice_changer.voice_change_manager.vc_pipelines.rvc_pipeline import RVCPipeline
 from vcclient.voice_changer.voice_change_manager.voice_changer import VoiceChanger
 
 
@@ -26,6 +29,7 @@ def test_worker_delays_silence_skipping(
     voice_changer = VoiceChanger.__new__(VoiceChanger)
     voice_changer.bulk_process = None
     voice_changer.vc_info = SimpleNamespace(bulk_process_start_flag=True)
+    voice_changer.vc_pipeline = None
     voice_changer.input_sample_rate = input_rate
     voice_changer.convert_chunk_bulk_queue_in = Queue()
     voice_changer.convert_chunk_bulk_queue_out = Queue()
@@ -56,3 +60,36 @@ def test_worker_delays_silence_skipping(
         audio = monitor_queue.get_nowait()
         np.testing.assert_array_equal(audio, [monitor_values[index]])
     assert monitor_queue.empty()
+
+
+def test_worker_applies_faiss_threads_once_before_conversion(monkeypatch):
+    voice_changer = VoiceChanger()
+    pipeline = RVCPipeline.__new__(RVCPipeline)
+    pipeline._faiss_thread_count = 4
+    voice_changer.vc_pipeline = pipeline
+    voice_changer.input_sample_rate = 16000
+    voice_changer.convert_chunk_bulk_queue_in = Queue()
+    voice_changer.convert_chunk_bulk_queue_out = Queue()
+    voice_changer.convert_chunk_bulk_queue_monitor = Queue()
+    output_queue = voice_changer.convert_chunk_bulk_queue_out
+    events = []
+
+    def convert(waveform):
+        events.append(("convert", get_ident()))
+        return waveform, None
+
+    monkeypatch.setattr(faiss, "omp_set_num_threads", lambda count: events.append((count, get_ident())))
+    monkeypatch.setattr(voice_changer, "check_and_update_pipeline", lambda: None)
+    monkeypatch.setattr(voice_changer, "convert_chunk", convert)
+    for _ in range(2):
+        voice_changer.convert_chunk_bulk_queue_in.put(np.ones(1600))
+
+    voice_changer.start_convert_chunk_bulk()
+    try:
+        worker_id = voice_changer.bulk_process.ident
+        assert worker_id != get_ident()
+        for _ in range(2):
+            output_queue.get(timeout=5)
+        assert events == [(4, worker_id), ("convert", worker_id), ("convert", worker_id)]
+    finally:
+        voice_changer.stop_convert_chunk_bulk()

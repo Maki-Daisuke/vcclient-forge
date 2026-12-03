@@ -1,6 +1,9 @@
 import math
+import os
 from collections.abc import Callable
 from pathlib import Path
+from statistics import median
+from time import perf_counter_ns
 from typing import Any, cast
 
 import faiss
@@ -29,6 +32,8 @@ from ..pitch_estimator.pitch_estimator_manager import PitchEstimatorManager
 from .vc_pipeline import VCPipeline
 
 NOISE_GATE_HOLD_SEC = 0.2
+EMBEDDER_HOP_SAMPLES = 320
+FAISS_TUNING_REPETITIONS = 3
 
 
 class RVCPipeline(VCPipeline):
@@ -40,6 +45,7 @@ class RVCPipeline(VCPipeline):
     device: DeviceConfig
     pitch_estimator_type: PitchEstimatorType
     index_data: tuple[faiss.Index, np.ndarray] | None
+    _faiss_thread_count: int | None = None
     pitchf_buffer: np.ndarray | None
     feature_buffer: np.ndarray
     is_gate_open: bool = True
@@ -144,9 +150,62 @@ class RVCPipeline(VCPipeline):
                 sample_count,
             )
             self.run(dummy_audio, real_crossfade_sec=real_crossfade_sec)
+            self._tune_faiss_threads(sample_count)
             logger.info("RVCPipeline warmup complete.")
         finally:
             self.reset_buffers()
+
+    def _tune_faiss_threads(self, sample_count: int) -> None:
+        if self.index_data is None or self._faiss_thread_count is not None:
+            return
+        index, vectors = self.index_data
+        if len(vectors) == 0:
+            return
+
+        original_threads = faiss.omp_get_max_threads()
+        max_threads = min(original_threads, os.process_cpu_count() or 1)
+        if max_threads == 1:
+            self._faiss_thread_count = 1
+            return
+        candidates = [1 << exponent for exponent in range(max_threads.bit_length())]
+        if candidates[-1] != max_threads:
+            candidates.append(max_threads)
+
+        # Sample the reconstructed vectors to exercise the index without another embedder run.
+        query_count = max(1, round(sample_count / EMBEDDER_HOP_SAMPLES))
+        positions = np.linspace(0, len(vectors) - 1, FAISS_TUNING_REPETITIONS * query_count, dtype=np.intp)
+        batches = vectors[positions].reshape(FAISS_TUNING_REPETITIONS, query_count, index.d)
+        median_times: dict[int, float] = {}
+        try:
+            for thread_count in candidates:
+                faiss.omp_set_num_threads(thread_count)
+                index.search(batches[0], 1)
+                elapsed_ns = []
+                for batch in batches:
+                    started_ns = perf_counter_ns()
+                    index.search(batch, 1)
+                    elapsed_ns.append(perf_counter_ns() - started_ns)
+                median_times[thread_count] = median(elapsed_ns)
+        except RuntimeError, ValueError:
+            logger.warning(
+                "Failed to tune FAISS threads for model %s. Using the OpenMP default.", self.model_id, exc_info=True
+            )
+            return
+        finally:
+            faiss.omp_set_num_threads(original_threads)
+
+        fastest_ns = min(median_times.values())
+        # Prefer fewer threads when the time saved is within 0.1 ms or 5% of the fastest median.
+        tolerance_ns = max(100_000, fastest_ns * 0.05)
+        self._faiss_thread_count = next(
+            thread_count for thread_count in candidates if median_times[thread_count] <= fastest_ns + tolerance_ns
+        )
+        logger.info("Selected %d FAISS search threads for model %s.", self._faiss_thread_count, self.model_id)
+
+    def apply_faiss_thread_count(self) -> None:
+        """Apply the selected OpenMP limit on the thread that runs conversion."""
+        if self._faiss_thread_count is not None:
+            faiss.omp_set_num_threads(self._faiss_thread_count)
 
     @property
     def slot_info(self) -> RVCSlotInfo:
@@ -371,7 +430,7 @@ class RVCPipeline(VCPipeline):
             new_feats = feats[0]
             feats_length = new_feats.shape[0]
             feats_channels = new_feats.shape[1]
-            latest_audio_feats_length = int(round(input_sample_num / 320))
+            latest_audio_feats_length = round(input_sample_num / EMBEDDER_HOP_SAMPLES)
             new_feats = new_feats[-1 * latest_audio_feats_length :, :]
             if new_feats.dtype != np.float32:
                 new_feats = new_feats.astype("float32")
