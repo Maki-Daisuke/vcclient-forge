@@ -26,6 +26,7 @@ entries:
   - snapshot-driven-pipeline-and-stateless-control-api.md
   - api-reference.md
   - tensorrt-rtx-and-cuda-graph-evaluation.md
+  - per-device-onnx-optimization-and-cache-architecture.md
 ---
 
 # VCClient Forge Knowledge Base
@@ -98,4 +99,7 @@ For recommended implementation order, dependencies, and conditional experiments,
 
 20. **[Evaluation & Implementation Notes: TensorRT-RTX EP, CUDA Graph, and Windows EP Alternatives](./tensorrt-rtx-and-cuda-graph-evaluation.md)**
     Benchmark, packaging evaluation, and implemented integration notes for `onnxruntime-ep-nv-tensorrt-rtx-cu13` (`>=0.5.0`) alongside `onnxruntime-gpu`, explaining why Forge keeps `CUDAExecutionProvider` without CUDA Graph while enabling CUDA Graph via `NvTensorRTRTXExecutionProvider`, plus constraints observed for Windows WebGPU EP and Windows ML.
+
+21. **[Per-Device ONNX Optimization & Cache Architecture](./per-device-onnx-optimization-and-cache-architecture.md)**
+    Design rationale for keeping canonical FP32 ONNX models device-agnostic (including export-time `onnxscript.optimizer` graph simplification), avoiding cross-EP regressions from precision/op-fusion tools, and a proposed content-addressed per-EP / per-device derived ONNX cache keyed on model hash and physical device identity.
 

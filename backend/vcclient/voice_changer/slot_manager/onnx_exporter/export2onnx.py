@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import onnx
+import onnxscript.optimizer
 import torch
 
 from vcclient.exception import (
@@ -250,19 +251,15 @@ def export_pth_to_onnx(
             except TypeError:
                 torch.onnx.export(net_g, inputs, str(staged_out), **export_kwargs)
 
-            # Write ONNX metadata
+            # Optimize exported ONNX graph (device-agnostic cleanup & constant folding)
             model_onnx = onnx.load(str(staged_out))
-
-            # Simplify ONNX graph with onnxsim when available
-            try:
-                import onnxsim
-
-                model_simp, check = onnxsim.simplify(model_onnx)
-                if check:
-                    model_onnx = model_simp
-                    logger.debug("ONNX model successfully simplified with onnxsim.")
-            except Exception as e:
-                logger.debug("onnxsim simplification skipped: %s", e)
+            raw_node_count = len(model_onnx.graph.node)
+            model_onnx = onnxscript.optimizer.optimize(model_onnx)
+            logger.debug(
+                "Optimized exported ONNX graph with onnxscript.optimizer (%d -> %d nodes).",
+                raw_node_count,
+                len(model_onnx.graph.node),
+            )
 
             meta = model_onnx.metadata_props.add()
             meta.key = "metadata"

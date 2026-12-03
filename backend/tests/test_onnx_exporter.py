@@ -6,9 +6,13 @@ from pathlib import Path
 from textwrap import dedent
 
 import numpy as np
+import onnx
 import onnxruntime
+import onnxscript.optimizer
 import pytest
 
+from vcclient.device.coreml_patch import patch_rvc_model_for_coreml
+from vcclient.device.openvino_patch import patch_rvc_model_for_openvino
 from vcclient.voice_changer.slot_manager.model_importer.rvc_model_estimator.rvc_model_estimator import (
     estimate_rvc_model,
 )
@@ -507,3 +511,73 @@ def test_cli_non_server_commands_preserve_server_log(tmp_path: Path, cli_args: l
         assert result.returncode == 2, result.stderr
         assert "Unknown command: unknown-subcommand" in result.stderr
     assert log_file.read_text(encoding="utf-8") == "server log\n"
+
+
+@pytest.mark.parametrize(
+    ("label", "checkpoint_fixture", "is_f0", "emb_channels"),
+    [
+        ("v2_f0", "dummy_rvc_v2_f0_checkpoint", True, 768),
+        ("v1_nof0", "dummy_rvc_v1_nof0_checkpoint", False, 256),
+    ],
+)
+def test_exported_onnx_is_optimized_and_ep_patch_compatible(
+    request: pytest.FixtureRequest,
+    tmp_path: Path,
+    label: str,
+    checkpoint_fixture: str,
+    is_f0: bool,
+    emb_channels: int,
+) -> None:
+    """Exported ONNX graphs reach an onnxscript optimization fixed point and remain compatible with EP patches."""
+    checkpoint_path: Path = request.getfixturevalue(checkpoint_fixture)
+    onnx_path = tmp_path / f"{label}_optimized.onnx"
+
+    result = subprocess.run(
+        [sys.executable, str(MAIN_PY), "export-onnx", str(checkpoint_path), str(onnx_path)],
+        cwd=BACKEND_DIR.parent,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+
+    exported = onnx.load(str(onnx_path))
+    onnx.checker.check_model(exported)
+
+    reoptimized = onnxscript.optimizer.optimize(exported)
+    assert "torch" not in sys.modules
+    assert len(reoptimized.graph.node) == len(exported.graph.node)
+
+    # Dynamic frame lengths other than the export tracing length (64) must remain valid.
+    session = onnxruntime.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    for frame_len in (32, 96):
+        feeds = {
+            "feats": np.random.randn(1, frame_len, emb_channels).astype(np.float32),
+            "p_len": np.array([frame_len], dtype=np.int64),
+            "sid": np.array([0], dtype=np.int64),
+        }
+        if is_f0:
+            feeds["pitch"] = np.zeros((1, frame_len), dtype=np.int64)
+            feeds["pitchf"] = np.full((1, frame_len), 220.0, dtype=np.float32)
+        outputs = session.run(["audio"], feeds)
+        assert len(outputs) == 1
+        assert outputs[0].size > 0
+        assert not np.isnan(outputs[0]).any()
+
+    if is_f0:
+        ov_bytes = patch_rvc_model_for_openvino(onnx_path)
+        ov_model = onnx.load_model_from_string(ov_bytes)
+        onnx.checker.check_model(ov_model)
+        assert len(ov_model.graph.node) > len(exported.graph.node)
+
+    target_frames = 32
+    coreml_bytes = patch_rvc_model_for_coreml(onnx_path, target_frames=target_frames)
+    coreml_model = onnx.load_model_from_string(coreml_bytes)
+    inputs_by_name = {inp.name: inp for inp in coreml_model.graph.input}
+    feats_dims = [d.dim_value for d in inputs_by_name["feats"].type.tensor_type.shape.dim]
+    assert feats_dims == [1, target_frames, emb_channels]
+    if is_f0:
+        for name in ("pitch", "pitchf"):
+            dims = [d.dim_value for d in inputs_by_name[name].type.tensor_type.shape.dim]
+            assert dims == [1, target_frames]
