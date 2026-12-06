@@ -48,6 +48,9 @@ export const LOCKED_SESSION_FIELDS = [
   'audio_output_device_sample_rate',
   'audio_monitor_device_sample_rate',
   'wasapi_exclusive_enabled',
+  'audio_input_wasapi_exclusive',
+  'audio_output_wasapi_exclusive',
+  'audio_monitor_wasapi_exclusive',
 ];
 
 export const configuration = {
@@ -61,7 +64,10 @@ export const configuration = {
   audio_input_device_sample_rate: 44100,
   audio_output_device_sample_rate: 48000,
   audio_monitor_device_sample_rate: -1,
-  wasapi_exclusive_enabled: true,
+  wasapi_exclusive_enabled: false,
+  audio_input_wasapi_exclusive: false,
+  audio_output_wasapi_exclusive: false,
+  audio_monitor_wasapi_exclusive: false,
   input_gain: 2.7,
   output_gain: 0.65,
   enable_high_pass_filter: true,

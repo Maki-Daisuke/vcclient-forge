@@ -2,34 +2,71 @@ import { expect, test } from './test-fixtures';
 import { openControlSections } from './catalog-fixtures';
 import { mockSession } from './session-fixtures';
 
-test('disables a saved exclusive setting before starting native audio', async ({ page }) => {
+test('preserves legacy WASAPI settings when updating a running session', async ({ page }) => {
   const state = await mockSession(page);
-  await page.goto('/');
-  await openControlSections(page);
-  await expect(page.getByText('保存設定では排他モードが有効です。音声を開始する前に無効にします。')).toBeVisible();
-  await page.getByRole('button', { name: '開始', exact: true }).click();
-  await expect(page.getByRole('button', { name: '停止', exact: true })).toBeVisible();
-  expect(state.writes[0]).toMatchObject({ wasapi_exclusive_enabled: false, future_setting: { keep: [1, 2] } });
-  expect(state.operations).toEqual(['start']);
-  expect(state.config.wasapi_exclusive_enabled).toBe(false);
-  expect(state.sessionWrites[0]).toMatchObject({ wasapi_exclusive_enabled: false });
-});
-
-test('does not change exclusive settings while existing audio is running', async ({ page }) => {
-  const state = await mockSession(page);
+  state.config.wasapi_exclusive_enabled = true;
+  state.config.audio_input_wasapi_exclusive = null;
+  state.config.audio_output_wasapi_exclusive = false;
+  state.config.audio_monitor_wasapi_exclusive = null;
   state.active = true;
   await page.goto('/');
   await openControlSections(page);
-  await expect(page.getByText('保存設定では排他モードが有効です。音声を停止すると、次回開始時に無効になります。')).toBeVisible();
-  expect(state.writes).toHaveLength(0);
+
+  await page.getByRole('slider', { name: '入力音量', exact: true }).press('ArrowRight');
+  await expect.poll(() => state.writes.length).toBe(1);
+  expect(state.sessionWrites[0]).toMatchObject({
+    wasapi_exclusive_enabled: true,
+    audio_input_wasapi_exclusive: null,
+    audio_output_wasapi_exclusive: false,
+    audio_monitor_wasapi_exclusive: null,
+  });
 });
 
-test('does not start when disabling the saved exclusive setting fails', async ({ page }) => {
+test('applies WASAPI mode per stream and preserves the rate when switching modes', async ({ page }) => {
   const state = await mockSession(page);
-  state.putStatus = 503;
   await page.goto('/');
+  await openControlSections(page);
+
+  const input = page.getByRole('combobox', { name: '入力デバイス（マイク）', exact: true });
+  const output = page.getByRole('combobox', { name: '出力デバイス（スピーカー）', exact: true });
+  await input.selectOption({ label: 'USB microphone (WASAPI・排他)' });
+  await expect(output.locator('option:checked')).toHaveText('USB speakers (WASAPI・共有)');
+  const inputRate = page.getByRole('spinbutton', { name: '入力デバイスのサンプルレート (Hz)' });
+  const outputRate = page.getByRole('spinbutton', { name: '出力デバイスのサンプルレート (Hz)' });
+  const monitorRate = page.getByRole('spinbutton', { name: 'モニターデバイスのサンプルレート (Hz)' });
+  await expect(monitorRate).toBeDisabled();
+  await inputRate.fill('96000');
+  await inputRate.press('Tab');
+  await outputRate.fill('0');
+  await outputRate.press('Tab');
+  await expect(outputRate).toHaveValue('');
+  await outputRate.fill('0');
+  await outputRate.press('Tab');
+  await expect(outputRate).toHaveValue('');
+  expect(state.writes).toHaveLength(0);
+
   await page.getByRole('button', { name: '開始', exact: true }).click();
-  await expect(page.getByRole('alert')).toContainText('HTTP 503');
-  expect(state.operations).not.toContain('start');
-  expect(state.config.wasapi_exclusive_enabled).toBe(true);
+  await expect(page.getByRole('button', { name: '停止', exact: true })).toBeVisible();
+  const expected = {
+    audio_input_wasapi_exclusive: true,
+    audio_output_wasapi_exclusive: false,
+    audio_monitor_wasapi_exclusive: false,
+    audio_input_device_sample_rate: 96000,
+    audio_output_device_sample_rate: -1,
+  };
+  expect(state.config).toMatchObject(expected);
+  expect(state.sessionWrites[0]).toMatchObject(expected);
+  await expect(input).toBeDisabled();
+  await expect(inputRate).toBeDisabled();
+
+  await page.getByRole('button', { name: '停止', exact: true }).click();
+  await input.selectOption({ label: 'USB microphone (WASAPI・共有)' });
+  await expect(inputRate).toHaveValue('96000');
+  await page.getByRole('button', { name: '開始', exact: true }).click();
+  await expect(page.getByRole('button', { name: '停止', exact: true })).toBeVisible();
+  expect(state.config.audio_input_wasapi_exclusive).toBe(false);
+  expect(state.sessionWrites[1]).toMatchObject({
+    audio_input_wasapi_exclusive: false,
+    audio_input_device_sample_rate: 96000,
+  });
 });

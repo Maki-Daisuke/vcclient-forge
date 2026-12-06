@@ -169,12 +169,12 @@ def session_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generator[tu
     monkeypatch.setattr(
         session_manager_mod,
         "check_available_sample_rate",
-        lambda idx, rate, kind: rate in (44100, 48000),
+        lambda idx, rate, kind, *, exclusive=False: rate in (44100, 48000),
     )
     monkeypatch.setattr(
         session_manager_mod,
         "get_default_sample_rate",
-        lambda idx, kind: 44100.0 if idx == 3 else 48000.0,
+        lambda idx, kind, *, exclusive=False: 44100.0 if idx == 3 else 48000.0,
     )
     monkeypatch.setattr(
         "vcclient.voice_changer.voice_change_manager.local_voice_changer_interface.get_audio_input_device",
@@ -251,6 +251,28 @@ def test_get_session_is_readonly_when_stopped(
         "monitor_sample_rate": None,
         "last_error": None,
     }
+
+
+def test_server_sample_rate_probes_use_the_mode_of_each_stream(
+    session_env: tuple[TestClient, str, str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _, model_id, _ = session_env
+    probe = MagicMock(return_value=48000.0)
+    monkeypatch.setattr(session_manager_mod, "get_default_sample_rate", probe)
+
+    snapshot = session_manager_mod.SessionSnapshot(
+        model_id=model_id,
+        input_mode="server",
+        audio_input_device_index=1,
+        audio_output_device_index=2,
+        audio_monitor_device_index=3,
+        wasapi_exclusive_enabled=True,
+        audio_output_wasapi_exclusive=False,
+        audio_monitor_wasapi_exclusive=True,
+    )
+    session_manager_mod.validate_session_snapshot(snapshot)
+    assert [entry.args[0] for entry in probe.call_args_list] == [1, 2, 3]
+    assert [entry.kwargs["exclusive"] for entry in probe.call_args_list] == [True, False, True]
 
 
 def test_put_session_validates_before_mutating_state(
@@ -926,6 +948,13 @@ def test_audio_device_manager_runs_portaudio_ops_on_dedicated_thread(monkeypatch
     from vcclient.voice_changer.audio_device_manager import audio_device_manager as adm
 
     observed_threads: list[int] = []
+    observed_stream_options: list[dict[str, object]] = []
+    exclusive_settings = object()
+
+    def fake_wasapi_settings(*, exclusive: bool) -> object:
+        assert exclusive
+        observed_threads.append(threading.get_ident())
+        return exclusive_settings
 
     def fake_list_device() -> tuple[list[AudioDevice], list[AudioDevice]]:
         observed_threads.append(threading.get_ident())
@@ -933,8 +962,9 @@ def test_audio_device_manager_runs_portaudio_ops_on_dedicated_thread(monkeypatch
 
     def make_fake_stream(samplerate: float):
         class _FakeStream:
-            def __init__(self, **_kwargs: object) -> None:
+            def __init__(self, **kwargs: object) -> None:
                 observed_threads.append(threading.get_ident())
+                observed_stream_options.append(kwargs)
                 self.samplerate = samplerate
 
             def __enter__(self) -> _FakeStream:
@@ -950,6 +980,7 @@ def test_audio_device_manager_runs_portaudio_ops_on_dedicated_thread(monkeypatch
     monkeypatch.setattr(adm, "_list_device", fake_list_device)
     monkeypatch.setattr(adm.sd, "InputStream", make_fake_stream(48000.0))
     monkeypatch.setattr(adm.sd, "OutputStream", make_fake_stream(44100.0))
+    monkeypatch.setattr(adm.sd, "WasapiSettings", fake_wasapi_settings)
     monkeypatch.setattr(adm, "_audio_devices_initialized", False)
     monkeypatch.setattr(adm, "_audio_input_devices", [])
     monkeypatch.setattr(adm, "_audio_output_devices", [])
@@ -962,8 +993,8 @@ def test_audio_device_manager_runs_portaudio_ops_on_dedicated_thread(monkeypatch
 
     def call_from_worker() -> None:
         caller_threads.append(threading.get_ident())
-        results.append(adm.get_default_sample_rate(27, "audiooutput"))
-        results.append(adm.check_available_sample_rate(36, 48000, "audioinput"))
+        results.append(adm.get_default_sample_rate(27, "audiooutput", exclusive=True))
+        results.append(adm.check_available_sample_rate(36, 48000, "audioinput", exclusive=True))
         results.append(adm.reload_audio_devices())
 
     worker = threading.Thread(target=call_from_worker)
@@ -972,6 +1003,10 @@ def test_audio_device_manager_runs_portaudio_ops_on_dedicated_thread(monkeypatch
     assert not worker.is_alive()
 
     assert results == [44100.0, True, ([], [])]
+    assert "extra_settings" not in observed_stream_options[0]
+    assert observed_stream_options[1]["extra_settings"] is exclusive_settings
+    assert observed_stream_options[2]["extra_settings"] is exclusive_settings
+    assert observed_stream_options[2]["samplerate"] == 48000
     assert len(set(observed_threads)) == 1
     assert observed_threads[0] not in caller_threads
 

@@ -101,6 +101,7 @@ def _probe_stream_sample_rate(
     device_type: AudioDeviceType,
     *,
     samplerate: int | None = None,
+    exclusive: bool = False,
 ) -> float:
     def _probe() -> float:
         def dummy_callback(data: np.ndarray, frames: Any, times: Any, status: Any) -> None:
@@ -114,24 +115,26 @@ def _probe_stream_sample_rate(
         }
         if samplerate is not None:
             kwargs["samplerate"] = samplerate
+        if exclusive:
+            kwargs["extra_settings"] = sd.WasapiSettings(exclusive=True)
         with stream_cls(**kwargs) as stream:
             return float(stream.samplerate)
 
     return run_on_audio_device_thread(_probe)
 
 
-def _check_sample_rate(device_id: int, desired_sampling_rate: int, type: AudioDeviceType) -> bool:
+def _check_sample_rate(device_id: int, desired_sampling_rate: int, type: AudioDeviceType, *, exclusive: bool) -> bool:
     try:
-        _probe_stream_sample_rate(device_id, type, samplerate=desired_sampling_rate)
+        _probe_stream_sample_rate(device_id, type, samplerate=desired_sampling_rate, exclusive=exclusive)
         return True
     except Exception as e:
         logger.error("Failed to check_sampling_rate: %s", e)
         return False
 
 
-def _get_default_sample_rate(device_id: int, type: AudioDeviceType) -> float:
+def _get_default_sample_rate(device_id: int, type: AudioDeviceType, *, exclusive: bool) -> float:
     try:
-        return _probe_stream_sample_rate(device_id, type)
+        return _probe_stream_sample_rate(device_id, type, exclusive=exclusive)
     except Exception as e:
         direction = "input" if type == "audioinput" else "output"
         logger.error("Failed to get default sampling rate(%s): %s", direction, e)
@@ -205,9 +208,11 @@ def get_audio_output_device(index: int) -> AudioDevice | None:
     return None
 
 
-def check_available_sample_rate(device_id: int, desired_sampling_rate: int, type: AudioDeviceType) -> bool:
-    return _check_sample_rate(device_id, desired_sampling_rate, type)
+def check_available_sample_rate(
+    device_id: int, desired_sampling_rate: int, type: AudioDeviceType, *, exclusive: bool = False
+) -> bool:
+    return _check_sample_rate(device_id, desired_sampling_rate, type, exclusive=exclusive)
 
 
-def get_default_sample_rate(device_id: int, type: AudioDeviceType) -> float:
-    return _get_default_sample_rate(device_id, type)
+def get_default_sample_rate(device_id: int, type: AudioDeviceType, *, exclusive: bool = False) -> float:
+    return _get_default_sample_rate(device_id, type, exclusive=exclusive)

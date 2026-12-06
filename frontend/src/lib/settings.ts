@@ -15,7 +15,9 @@ export interface ConfigurationSnapshot {
   outputDeviceRate: number | null;
   monitorDeviceRate: number | null;
   gpuDevice: number | null;
-  wasapiExclusive: boolean | null;
+  inputDeviceExclusive: boolean;
+  outputDeviceExclusive: boolean;
+  monitorDeviceExclusive: boolean;
   highPassEnabled: boolean | null;
   highPassCutoff: number | null;
   lowPassEnabled: boolean | null;
@@ -56,7 +58,9 @@ export interface ConfigurationEdits {
   outputDeviceRate?: number;
   monitorDeviceRate?: number;
   gpuDevice?: number;
-  wasapiExclusive?: boolean;
+  inputDeviceExclusive?: boolean;
+  outputDeviceExclusive?: boolean;
+  monitorDeviceExclusive?: boolean;
   extraSeconds?: number;
   ioAnalysisEnabled?: boolean;
   processAnalysisEnabled?: boolean;
@@ -77,6 +81,7 @@ export interface SessionLastError {
 }
 
 export interface SessionRuntimeSnapshot extends ConfigurationSnapshot {
+  wasapiModes: SessionWasapiModes;
   modelId: string;
   pitch: number | null;
   indexRatio: number | null;
@@ -94,7 +99,14 @@ export interface SessionStateSnapshot {
   lastError: SessionLastError | null;
 }
 
-export interface SessionSnapshotPayload {
+export interface SessionWasapiModes {
+  wasapi_exclusive_enabled: boolean;
+  audio_input_wasapi_exclusive: boolean | null;
+  audio_output_wasapi_exclusive: boolean | null;
+  audio_monitor_wasapi_exclusive: boolean | null;
+}
+
+export interface SessionSnapshotPayload extends SessionWasapiModes {
   model_id: string;
   pitch_shift: number;
   index_ratio: number;
@@ -109,7 +121,6 @@ export interface SessionSnapshotPayload {
   audio_input_device_sample_rate: number;
   audio_output_device_sample_rate: number;
   audio_monitor_device_sample_rate: number;
-  wasapi_exclusive_enabled: boolean;
   input_gain: number;
   output_gain: number;
   enable_high_pass_filter: boolean;

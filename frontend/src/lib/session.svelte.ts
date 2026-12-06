@@ -44,6 +44,9 @@ const stagedKeys: (keyof ConfigurationEdits)[] = [
   'inputDeviceRate',
   'outputDeviceRate',
   'monitorDeviceRate',
+  'inputDeviceExclusive',
+  'outputDeviceExclusive',
+  'monitorDeviceExclusive',
   'gpuDevice',
   'extraSeconds',
 ];
@@ -129,7 +132,10 @@ function buildSessionPayload(
     audio_input_device_sample_rate: overrides.inputDeviceRate ?? base.inputDeviceRate ?? -1,
     audio_output_device_sample_rate: overrides.outputDeviceRate ?? base.outputDeviceRate ?? -1,
     audio_monitor_device_sample_rate: overrides.monitorDeviceRate ?? base.monitorDeviceRate ?? -1,
-    wasapi_exclusive_enabled: overrides.wasapiExclusive ?? base.wasapiExclusive ?? false,
+    wasapi_exclusive_enabled: false,
+    audio_input_wasapi_exclusive: inputMode === 'server' && (overrides.inputDeviceExclusive ?? base.inputDeviceExclusive),
+    audio_output_wasapi_exclusive: inputMode === 'server' && (overrides.outputDeviceExclusive ?? base.outputDeviceExclusive),
+    audio_monitor_wasapi_exclusive: inputMode === 'server' && (overrides.monitorDeviceExclusive ?? base.monitorDeviceExclusive),
     input_gain: inputGain,
     output_gain: outputGain,
     enable_high_pass_filter: highPassEnabled,
@@ -630,16 +636,28 @@ export class NativeSession {
     }
   }
 
-  selectDevice(key: DeviceKey, id: number) {
+  selectDevice(key: DeviceKey, id: number, exclusive: boolean) {
     if (!this.canConfigure || this.settings?.inputMode !== 'server') return;
     const state = this.catalog.deviceState;
     if (state.status !== 'ready' || !Number.isSafeInteger(id)) return;
     const devices = key === 'inputDevice' ? state.devices.input : state.devices.output;
-    if (id !== -1 && !devices.some(device => device.id === id)) return;
-    if (id === this.settings[key] && !this.devicesNeedingSelection.includes(key)) return;
-    const rateKey = `${key}Rate` as 'inputDeviceRate' | 'outputDeviceRate' | 'monitorDeviceRate';
+    const device = devices.find(device => device.id === id);
+    if ((id !== -1 && !device) || (exclusive && (!device || !/wasapi/i.test(device.host)))) return;
+    const rateKey = `${key}Rate` as const;
+    const modeKey = `${key}Exclusive` as const;
+    const deviceChanged = id !== this.settings[key] || this.devicesNeedingSelection.includes(key);
     this.devicesNeedingSelection = this.devicesNeedingSelection.filter(device => device !== key);
-    this.edit({ [key]: id, [rateKey]: -1 }, true);
+    this.edit({ [key]: id, [modeKey]: exclusive, ...(deviceChanged ? { [rateKey]: -1 } : {}) }, true);
+  }
+
+  setDeviceSampleRate(key: DeviceKey, rate: number) {
+    if (!this.canConfigure || this.settings?.inputMode !== 'server'
+      || !Number.isSafeInteger(rate) || (rate !== -1 && rate <= 0)) return;
+    const state = this.catalog.deviceState;
+    const direction = key === 'inputDevice' ? 'input' : 'output';
+    if (state.status !== 'ready' || this.devicesNeedingSelection.includes(key)
+      || !state.devices[direction].some(device => device.id === this.settings?.[key])) return;
+    this.edit({ [`${key}Rate`]: rate });
   }
 
   useServerMode() {
@@ -750,7 +768,8 @@ export class NativeSession {
     if (!base || !modelId || !modelSettings) throw new ApiError('invalid_response');
 
     for (let attempt = 0; attempt < 2; attempt++) {
-      const snap = this.sessionState?.snapshot ?? base;
+      const activeSnapshot = this.sessionState?.snapshot;
+      const snap = activeSnapshot ?? base;
       const payload = buildSessionPayload(
         snap,
         modelId,
@@ -759,7 +778,7 @@ export class NativeSession {
         (edits.recording ?? (snap as { recording?: boolean | null }).recording) ?? false,
       );
       try {
-        const updated = await putSession(payload, signal, this.sessionEtag);
+        const updated = await putSession({ ...payload, ...activeSnapshot?.wasapiModes }, signal, this.sessionEtag);
         if (this.disposed) return;
         this.applySessionConfirmed(updated);
         return;
@@ -865,9 +884,6 @@ export class NativeSession {
     }
 
     const persistentConfig: ConfigurationEdits = { ...this.stagedConfiguration };
-    if (this.catalog.settings?.wasapiExclusive === true) {
-      persistentConfig.wasapiExclusive = false;
-    }
     if (Object.keys(persistentConfig).length) {
       const confirmed = await this.request(signal => updateSettings(persistentConfig, signal), 180_000);
       this.catalog.applyConfiguration(confirmed);
@@ -988,7 +1004,7 @@ export class NativeSession {
           base,
           this.currentModelId,
           model.settings,
-          { wasapiExclusive: false },
+          {},
           this.recordingArmed,
         );
 

@@ -11,9 +11,16 @@
   const settings = $derived(session.settings);
   let deviceError = $state(false);
   let showLegacy = $state(false);
-  const windowsDevices = $derived(catalog.deviceState.status === 'ready' &&
-    [...catalog.deviceState.devices.input, ...catalog.deviceState.devices.output]
+  const devices = $derived(catalog.deviceState.status === 'ready' ? catalog.deviceState.devices : null);
+  const windowsDevices = $derived(devices &&
+    [...devices.input, ...devices.output]
       .some(device => /^windows\b/i.test(device.host) || /^mme$/i.test(device.host) || /wasapi/i.test(device.host)));
+  const canEditServerDevices = $derived(session.canConfigure && settings?.inputMode === 'server');
+  const serverFields = [
+    { key: 'inputDevice', direction: 'input', label: 'input_device', rateLabel: 'input_device_rate' },
+    { key: 'outputDevice', direction: 'output', label: 'output_device', rateLabel: 'output_device_rate' },
+    { key: 'monitorDevice', direction: 'output', label: 'monitor_device', rateLabel: 'monitor_device_rate' },
+  ] as const;
 
 </script>
 
@@ -54,20 +61,39 @@
 </section>
 {:else}
 <section class="settings-section audio-device-section">
-  <DeviceField label={ui.t('common.settings_dialog.input_device')} id={settings?.inputDevice} direction="input"
-    disabled={!session.canConfigure || settings?.inputMode !== 'server'} pending={!session.error && session.draft.inputDevice !== undefined} wasapiOnly={windowsDevices && !showLegacy} needsSelection={session.devicesNeedingSelection.includes('inputDevice')} onchange={id => session.selectDevice('inputDevice', id)} />
-  <DeviceField label={ui.t('common.settings_dialog.output_device')} id={settings?.outputDevice} direction="output"
-    disabled={!session.canConfigure || settings?.inputMode !== 'server'} pending={!session.error && session.draft.outputDevice !== undefined} wasapiOnly={windowsDevices && !showLegacy} needsSelection={session.devicesNeedingSelection.includes('outputDevice')} onchange={id => session.selectDevice('outputDevice', id)} />
-  <DeviceField label={ui.t('common.settings_dialog.monitor_device')} id={settings?.monitorDevice} direction="output"
-    disabled={!session.canConfigure || settings?.inputMode !== 'server'} pending={!session.error && session.draft.monitorDevice !== undefined} wasapiOnly={windowsDevices && !showLegacy} needsSelection={session.devicesNeedingSelection.includes('monitorDevice')} onchange={id => session.selectDevice('monitorDevice', id)} />
+  {#each serverFields as { key, direction, label, rateLabel } (key)}
+    {@const id = settings?.[key]}
+    {@const rate = settings?.[`${key}Rate`]}
+    {@const needsSelection = session.devicesNeedingSelection.includes(key)}
+    <div class="server-device-row">
+      <DeviceField label={ui.t(`common.settings_dialog.${label}`)} {id} {direction}
+        exclusive={settings?.[`${key}Exclusive`] ?? false}
+        disabled={!canEditServerDevices} pending={!session.error && session.draft[key] !== undefined}
+        wasapiOnly={!!windowsDevices && !showLegacy} {needsSelection}
+        onchange={(value, exclusive) => session.selectDevice(key, value, exclusive)} />
+      <label class="select-field">
+        <span>{ui.t(`forge.${rateLabel}`)} (Hz)</span>
+        <input type="number" min="0" step="1" placeholder={ui.t('forge.sample_rate_auto')}
+          value={rate != null && rate > 0 ? rate : ''}
+          disabled={!canEditServerDevices || needsSelection || !devices?.[direction].some(device => device.id === id)}
+          onchange={event => {
+            const input = event.currentTarget;
+            const auto = input.value === '' || input.valueAsNumber === 0;
+            if (input.validity.valid && (auto || Number.isSafeInteger(input.valueAsNumber))) {
+              if (auto) input.value = '';
+              session.setDeviceSampleRate(key, auto ? -1 : input.valueAsNumber);
+            } else {
+              input.value = rate != null && rate > 0 ? String(rate) : '';
+            }
+          }} />
+      </label>
+    </div>
+  {/each}
   <div class="device-actions">
     {#if windowsDevices}<CheckField label={ui.t('forge.show_legacy_devices')} checked={showLegacy} disabled={false} onchange={value => showLegacy = value} />{/if}
     <button class="button small" disabled={!session.canConfigure} onclick={() => session.rescanAudioDevices()}>{ui.t(session.deviceRescanning ? 'forge.devices_rescanning' : 'forge.devices_rescan')}</button>
   </div>
   {#if session.deviceRescanError}<p class="muted" role="alert">{ui.t('forge.devices_rescan_error')}</p>{/if}
-  {#if settings?.wasapiExclusive === true}
-    <p class="muted" role="status">{ui.t(session.active ? 'forge.wasapi_saved_running' : 'forge.wasapi_saved_stopped')}</p>
-  {/if}
 </section>
 {/if}
 <style>
@@ -83,4 +109,6 @@
   .device-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 10px; }
   .device-actions :global(.check-field) { margin-block: 0; }
   .audio-device-section { padding-bottom: 0; margin-bottom: 0; }
+  .server-device-row { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 10px; align-items: end; }
+  .server-device-row input { width: 100%; min-width: 0; }
 </style>

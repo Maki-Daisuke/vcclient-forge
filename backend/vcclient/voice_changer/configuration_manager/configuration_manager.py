@@ -85,6 +85,9 @@ class ConfigurationManager:
             or conf.audio_monitor_device_sample_rate
             != self.voice_changer_configuration.audio_monitor_device_sample_rate
             or conf.wasapi_exclusive_enabled != self.voice_changer_configuration.wasapi_exclusive_enabled
+            or conf.audio_input_wasapi_exclusive != self.voice_changer_configuration.audio_input_wasapi_exclusive
+            or conf.audio_output_wasapi_exclusive != self.voice_changer_configuration.audio_output_wasapi_exclusive
+            or conf.audio_monitor_wasapi_exclusive != self.voice_changer_configuration.audio_monitor_wasapi_exclusive
         ):
             change_audio = True
 

@@ -21,6 +21,9 @@ class AudioDevice(BaseModel):
     max_output_channels: int = 0
     default_samplerate: int = 0
 
+    def uses_wasapi_exclusive(self, exclusive: bool | None, legacy_exclusive: bool) -> bool:
+        return "WASAPI" in self.host_api and (legacy_exclusive if exclusive is None else exclusive)
+
 
 class VoiceChangerConfiguration(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
@@ -45,6 +48,9 @@ class VoiceChangerConfiguration(BaseModel):
         default=False,
         validation_alias=AliasChoices("wasapi_exclusive_enabled", "wasapi_exclude_emabled", "wasapi_exclusive"),
     )
+    audio_input_wasapi_exclusive: bool | None = None
+    audio_output_wasapi_exclusive: bool | None = None
+    audio_monitor_wasapi_exclusive: bool | None = None
     audio_input_device_sample_rate: int = -1
     audio_output_device_sample_rate: int = -1
     audio_monitor_device_sample_rate: int = -1

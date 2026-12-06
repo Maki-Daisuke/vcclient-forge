@@ -169,9 +169,11 @@ def _validate_live_scalars(snapshot: SessionSnapshot, input_sr: int | None) -> N
             )
 
 
-def _resolve_device_sample_rate(device_index: int, kind: AudioDeviceType, requested: int, role: str) -> int:
+def _resolve_device_sample_rate(
+    device_index: int, kind: AudioDeviceType, requested: int, role: str, *, exclusive: bool
+) -> int:
     if requested > 0:
-        if not check_available_sample_rate(device_index, requested, kind):
+        if not check_available_sample_rate(device_index, requested, kind, exclusive=exclusive):
             raise DomainApiError(
                 422,
                 "invalid_audio_device",
@@ -186,7 +188,7 @@ def _resolve_device_sample_rate(device_index: int, kind: AudioDeviceType, reques
             f"Invalid {role} sample rate {requested}; specify a positive rate or -1 for default.",
             {"role": role, "device_index": device_index, "sample_rate": requested},
         )
-    resolved = round(get_default_sample_rate(device_index, kind))
+    resolved = round(get_default_sample_rate(device_index, kind, exclusive=exclusive))
     if resolved <= 0:
         raise DomainApiError(
             422,
@@ -234,17 +236,16 @@ def validate_session_snapshot(snapshot: SessionSnapshot) -> tuple[RVCSlotInfo, i
         )
 
     if snapshot.input_mode == "server":
-        if snapshot.audio_input_device_index < 0 or get_audio_input_device(snapshot.audio_input_device_index) is None:
+        input_device = get_audio_input_device(snapshot.audio_input_device_index)
+        if snapshot.audio_input_device_index < 0 or input_device is None:
             raise DomainApiError(
                 422,
                 "invalid_audio_device",
                 f"Audio input device {snapshot.audio_input_device_index} is invalid or unavailable.",
                 {"role": "input", "device_index": snapshot.audio_input_device_index},
             )
-        if (
-            snapshot.audio_output_device_index < 0
-            or get_audio_output_device(snapshot.audio_output_device_index) is None
-        ):
+        output_device = get_audio_output_device(snapshot.audio_output_device_index)
+        if snapshot.audio_output_device_index < 0 or output_device is None:
             raise DomainApiError(
                 422,
                 "invalid_audio_device",
@@ -256,19 +257,23 @@ def validate_session_snapshot(snapshot: SessionSnapshot) -> tuple[RVCSlotInfo, i
             "audioinput",
             snapshot.audio_input_device_sample_rate,
             "input",
+            exclusive=input_device.uses_wasapi_exclusive(
+                snapshot.audio_input_wasapi_exclusive, snapshot.wasapi_exclusive_enabled
+            ),
         )
         output_sr = _resolve_device_sample_rate(
             snapshot.audio_output_device_index,
             "audiooutput",
             snapshot.audio_output_device_sample_rate,
             "output",
+            exclusive=output_device.uses_wasapi_exclusive(
+                snapshot.audio_output_wasapi_exclusive, snapshot.wasapi_exclusive_enabled
+            ),
         )
         monitor_sr: int | None = None
         if snapshot.audio_monitor_device_index != -1:
-            if (
-                snapshot.audio_monitor_device_index < 0
-                or get_audio_output_device(snapshot.audio_monitor_device_index) is None
-            ):
+            monitor_device = get_audio_output_device(snapshot.audio_monitor_device_index)
+            if snapshot.audio_monitor_device_index < 0 or monitor_device is None:
                 raise DomainApiError(
                     422,
                     "invalid_audio_device",
@@ -280,6 +285,9 @@ def validate_session_snapshot(snapshot: SessionSnapshot) -> tuple[RVCSlotInfo, i
                 "audiooutput",
                 snapshot.audio_monitor_device_sample_rate,
                 "monitor",
+                exclusive=monitor_device.uses_wasapi_exclusive(
+                    snapshot.audio_monitor_wasapi_exclusive, snapshot.wasapi_exclusive_enabled
+                ),
             )
     else:
         if snapshot.audio_input_device_sample_rate != -1 and snapshot.audio_input_device_sample_rate <= 0:

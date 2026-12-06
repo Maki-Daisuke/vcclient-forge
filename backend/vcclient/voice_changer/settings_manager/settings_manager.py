@@ -40,6 +40,9 @@ class UserSettings(BaseModel):
         default=False,
         validation_alias=AliasChoices("wasapi_exclusive_enabled", "wasapi_exclude_emabled", "wasapi_exclusive"),
     )
+    audio_input_wasapi_exclusive: bool | None = None
+    audio_output_wasapi_exclusive: bool | None = None
+    audio_monitor_wasapi_exclusive: bool | None = None
     input_gain: float = Field(
         default=2.0,
         validation_alias=AliasChoices("input_gain", "audio_input_device_gain"),
