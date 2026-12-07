@@ -31,6 +31,7 @@ const contextKey = Symbol('native-session');
 const updateIntervalMs = 100;
 const startupPollIntervalMs = 100;
 const startupTimeoutMs = 180_000;
+const clientAudioSampleRate = 48_000;
 type PendingWrite =
   | { kind: 'configuration'; edits: ConfigurationEdits }
   | { kind: 'model'; id: string; edits: ModelEdits };
@@ -982,9 +983,7 @@ export class NativeSession {
 
         const effectiveMode = this.settings?.inputMode;
         if (effectiveMode === 'client') {
-          const inputRate = this.settings?.inputDeviceRate && this.settings.inputDeviceRate > 0
-            ? this.settings.inputDeviceRate : 48000;
-          await this.clientAudio.prepareCapture(inputRate);
+          await this.clientAudio.prepareCapture(clientAudioSampleRate);
           capturePrepared = true;
           if (this.disposed) {
             this.clientAudio.stop();
@@ -1028,7 +1027,7 @@ export class NativeSession {
 
         if (effectiveMode === 'client') {
           const outputRate = settled.outputSampleRate && settled.outputSampleRate > 0
-            ? settled.outputSampleRate : 48000;
+            ? settled.outputSampleRate : clientAudioSampleRate;
           try {
             await this.clientAudio.connectStream(outputRate, {
               onSuperseded: () => this.handleClientSuperseded(),

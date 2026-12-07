@@ -612,6 +612,8 @@ def test_running_session_live_updates_conflict_diff_etag_and_recording(
         "noise_gate": -35.0,
         "pass_through": False,
         "recording": True,
+        "audio_input_device_sample_rate": 16000,
+        "audio_output_device_sample_rate": 44100,
         "enable_performance_monitor": True,
         "realtime_process_status_enabled": True,
         "realtime_output_status_enabled": True,

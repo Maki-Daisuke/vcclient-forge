@@ -23,7 +23,7 @@ from ..voice_change_manager.local_voice_changer_interface import LocalVoiceChang
 from ..voice_change_manager.vc_pipelines.pipeline_manager import PipelineManager
 from ..voice_change_manager.vc_pipelines.vc_pipeline import VCPipeline
 from ..voice_change_manager.voice_changer import VoiceChanger
-from ..voice_changer_const import AudioDeviceType
+from ..voice_changer_const import CLIENT_AUDIO_SAMPLE_RATE, AudioDeviceType
 from .data_types import LOCKED_SESSION_FIELDS, SessionSnapshot, SessionState, SessionStatus
 
 _lock = threading.RLock()
@@ -284,22 +284,7 @@ def validate_session_snapshot(snapshot: SessionSnapshot) -> tuple[RVCSlotInfo, i
                 exclusive=monitor_device.uses_wasapi_exclusive(snapshot.audio_monitor_wasapi_exclusive),
             )
     else:
-        if snapshot.audio_input_device_sample_rate != -1 and snapshot.audio_input_device_sample_rate <= 0:
-            raise DomainApiError(
-                422,
-                "invalid_audio_device",
-                f"Invalid input sample rate {snapshot.audio_input_device_sample_rate}.",
-                {"role": "input", "sample_rate": snapshot.audio_input_device_sample_rate},
-            )
-        if snapshot.audio_output_device_sample_rate != -1 and snapshot.audio_output_device_sample_rate <= 0:
-            raise DomainApiError(
-                422,
-                "invalid_audio_device",
-                f"Invalid output sample rate {snapshot.audio_output_device_sample_rate}.",
-                {"role": "output", "sample_rate": snapshot.audio_output_device_sample_rate},
-            )
-        input_sr = snapshot.audio_input_device_sample_rate if snapshot.audio_input_device_sample_rate > 0 else 48000
-        output_sr = snapshot.audio_output_device_sample_rate if snapshot.audio_output_device_sample_rate > 0 else 48000
+        input_sr = output_sr = CLIENT_AUDIO_SAMPLE_RATE
         monitor_sr = None
 
     _validate_live_scalars(snapshot, input_sr)

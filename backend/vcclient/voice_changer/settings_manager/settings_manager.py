@@ -102,8 +102,13 @@ def validate_user_settings(settings: UserSettings) -> None:
             "high_pass_filter_cutoff must be strictly less than low_pass_filter_cutoff.",
         )
 
-    if settings.audio_input_device_sample_rate > 0:
-        nyquist = settings.audio_input_device_sample_rate / 2.0
+    input_rate = (
+        voice_changer_const.CLIENT_AUDIO_SAMPLE_RATE
+        if settings.input_mode == "client"
+        else settings.audio_input_device_sample_rate
+    )
+    if input_rate > 0:
+        nyquist = input_rate / 2.0
         if settings.enable_high_pass_filter and settings.high_pass_filter_cutoff >= nyquist:
             raise DomainApiError(
                 422,

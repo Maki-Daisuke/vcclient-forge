@@ -433,6 +433,7 @@ def test_settings_validation_etag_and_no_side_effects(
         "/api/settings",
         json={
             **initial,
+            "input_mode": "server",
             "audio_input_device_sample_rate": 16000,
             "enable_low_pass_filter": True,
             "low_pass_filter_cutoff": 9000,
@@ -443,7 +444,15 @@ def test_settings_validation_etag_and_no_side_effects(
 
     ok_res = client.put(
         "/api/settings",
-        json={**initial, "input_gain": 1.25, "noise_gate": -45.0, "audio_input_wasapi_exclusive": True},
+        json={
+            **initial,
+            "input_gain": 1.25,
+            "noise_gate": -45.0,
+            "audio_input_wasapi_exclusive": True,
+            "audio_input_device_sample_rate": 16000,
+            "enable_low_pass_filter": True,
+            "low_pass_filter_cutoff": 9000,
+        },
         headers={"If-Match": etag},
     )
     assert ok_res.status_code == 200
@@ -451,6 +460,7 @@ def test_settings_validation_etag_and_no_side_effects(
     assert ok_res.json()["input_gain"] == 1.25
     assert ok_res.json()["noise_gate"] == -45.0
     assert ok_res.json()["audio_input_wasapi_exclusive"] is True
+    assert ok_res.json()["audio_input_device_sample_rate"] == 16000
     assert config_file.is_file()
     pipeline_spy.assert_not_called()
 
