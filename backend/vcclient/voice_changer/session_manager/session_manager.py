@@ -257,18 +257,14 @@ def validate_session_snapshot(snapshot: SessionSnapshot) -> tuple[RVCSlotInfo, i
             "audioinput",
             snapshot.audio_input_device_sample_rate,
             "input",
-            exclusive=input_device.uses_wasapi_exclusive(
-                snapshot.audio_input_wasapi_exclusive, snapshot.wasapi_exclusive_enabled
-            ),
+            exclusive=input_device.uses_wasapi_exclusive(snapshot.audio_input_wasapi_exclusive),
         )
         output_sr = _resolve_device_sample_rate(
             snapshot.audio_output_device_index,
             "audiooutput",
             snapshot.audio_output_device_sample_rate,
             "output",
-            exclusive=output_device.uses_wasapi_exclusive(
-                snapshot.audio_output_wasapi_exclusive, snapshot.wasapi_exclusive_enabled
-            ),
+            exclusive=output_device.uses_wasapi_exclusive(snapshot.audio_output_wasapi_exclusive),
         )
         monitor_sr: int | None = None
         if snapshot.audio_monitor_device_index != -1:
@@ -285,9 +281,7 @@ def validate_session_snapshot(snapshot: SessionSnapshot) -> tuple[RVCSlotInfo, i
                 "audiooutput",
                 snapshot.audio_monitor_device_sample_rate,
                 "monitor",
-                exclusive=monitor_device.uses_wasapi_exclusive(
-                    snapshot.audio_monitor_wasapi_exclusive, snapshot.wasapi_exclusive_enabled
-                ),
+                exclusive=monitor_device.uses_wasapi_exclusive(snapshot.audio_monitor_wasapi_exclusive),
             )
     else:
         if snapshot.audio_input_device_sample_rate != -1 and snapshot.audio_input_device_sample_rate <= 0:

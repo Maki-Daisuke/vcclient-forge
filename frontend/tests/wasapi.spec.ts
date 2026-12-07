@@ -2,23 +2,22 @@ import { expect, test } from './test-fixtures';
 import { openControlSections } from './catalog-fixtures';
 import { mockSession } from './session-fixtures';
 
-test('preserves legacy WASAPI settings when updating a running session', async ({ page }) => {
+test('preserves per-device WASAPI settings when updating a running session', async ({ page }) => {
   const state = await mockSession(page);
-  state.config.wasapi_exclusive_enabled = true;
-  state.config.audio_input_wasapi_exclusive = null;
+  state.config.audio_input_wasapi_exclusive = true;
   state.config.audio_output_wasapi_exclusive = false;
-  state.config.audio_monitor_wasapi_exclusive = null;
+  state.config.audio_monitor_wasapi_exclusive = true;
   state.active = true;
   await page.goto('/');
   await openControlSections(page);
 
   await page.getByRole('slider', { name: '入力音量', exact: true }).press('ArrowRight');
   await expect.poll(() => state.writes.length).toBe(1);
+  expect(state.sessionWrites[0]).not.toHaveProperty('wasapi_exclusive_enabled');
   expect(state.sessionWrites[0]).toMatchObject({
-    wasapi_exclusive_enabled: true,
-    audio_input_wasapi_exclusive: null,
+    audio_input_wasapi_exclusive: true,
     audio_output_wasapi_exclusive: false,
-    audio_monitor_wasapi_exclusive: null,
+    audio_monitor_wasapi_exclusive: true,
   });
 });
 

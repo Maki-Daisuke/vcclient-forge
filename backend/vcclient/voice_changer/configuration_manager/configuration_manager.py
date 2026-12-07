@@ -14,7 +14,7 @@ from ...exception import (
     VCClientError,
 )
 from ..audio_device_manager import check_available_sample_rate
-from ..data_types.data_types import VoiceChangerConfiguration
+from ..data_types.data_types import VoiceChangerConfiguration, load_audio_settings_json
 from ..voice_changer_const import ConfigFile
 
 
@@ -36,7 +36,9 @@ class ConfigurationManager:
     def reload(self, *, defer_initial_save: bool = False) -> None:
         if os.path.exists(ConfigFile):
             with open(ConfigFile, "r", encoding="utf-8") as f:
-                self.voice_changer_configuration = VoiceChangerConfiguration.model_validate_json(f.read())
+                self.voice_changer_configuration = VoiceChangerConfiguration.model_validate(
+                    load_audio_settings_json(f.read())
+                )
             saved_device = self.voice_changer_configuration.gpu_device_id_int
             self.voice_changer_configuration.gpu_device_id_int = get_device(saved_device).id
             self.voice_changer_configuration.recording_started = False
@@ -84,7 +86,6 @@ class ConfigurationManager:
             or conf.audio_monitor_device_index != self.voice_changer_configuration.audio_monitor_device_index
             or conf.audio_monitor_device_sample_rate
             != self.voice_changer_configuration.audio_monitor_device_sample_rate
-            or conf.wasapi_exclusive_enabled != self.voice_changer_configuration.wasapi_exclusive_enabled
             or conf.audio_input_wasapi_exclusive != self.voice_changer_configuration.audio_input_wasapi_exclusive
             or conf.audio_output_wasapi_exclusive != self.voice_changer_configuration.audio_output_wasapi_exclusive
             or conf.audio_monitor_wasapi_exclusive != self.voice_changer_configuration.audio_monitor_wasapi_exclusive

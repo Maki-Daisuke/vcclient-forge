@@ -266,7 +266,7 @@ def test_server_sample_rate_probes_use_the_mode_of_each_stream(
         audio_input_device_index=1,
         audio_output_device_index=2,
         audio_monitor_device_index=3,
-        wasapi_exclusive_enabled=True,
+        audio_input_wasapi_exclusive=True,
         audio_output_wasapi_exclusive=False,
         audio_monitor_wasapi_exclusive=True,
     )

@@ -132,10 +132,9 @@ function buildSessionPayload(
     audio_input_device_sample_rate: overrides.inputDeviceRate ?? base.inputDeviceRate ?? -1,
     audio_output_device_sample_rate: overrides.outputDeviceRate ?? base.outputDeviceRate ?? -1,
     audio_monitor_device_sample_rate: overrides.monitorDeviceRate ?? base.monitorDeviceRate ?? -1,
-    wasapi_exclusive_enabled: false,
-    audio_input_wasapi_exclusive: inputMode === 'server' && (overrides.inputDeviceExclusive ?? base.inputDeviceExclusive),
-    audio_output_wasapi_exclusive: inputMode === 'server' && (overrides.outputDeviceExclusive ?? base.outputDeviceExclusive),
-    audio_monitor_wasapi_exclusive: inputMode === 'server' && (overrides.monitorDeviceExclusive ?? base.monitorDeviceExclusive),
+    audio_input_wasapi_exclusive: overrides.inputDeviceExclusive ?? base.inputDeviceExclusive,
+    audio_output_wasapi_exclusive: overrides.outputDeviceExclusive ?? base.outputDeviceExclusive,
+    audio_monitor_wasapi_exclusive: overrides.monitorDeviceExclusive ?? base.monitorDeviceExclusive,
     input_gain: inputGain,
     output_gain: outputGain,
     enable_high_pass_filter: highPassEnabled,
@@ -778,7 +777,7 @@ export class NativeSession {
         (edits.recording ?? (snap as { recording?: boolean | null }).recording) ?? false,
       );
       try {
-        const updated = await putSession({ ...payload, ...activeSnapshot?.wasapiModes }, signal, this.sessionEtag);
+        const updated = await putSession(payload, signal, this.sessionEtag);
         if (this.disposed) return;
         this.applySessionConfirmed(updated);
         return;

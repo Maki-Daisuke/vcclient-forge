@@ -192,7 +192,10 @@ def test_legacy_slot_and_config_migration(domain_env: tuple[TestClient, Path, Pa
     assert settings_body["model_id"] == second["id"]
     assert settings_body["input_mode"] == "server"
     assert settings_body["compute_device_id"] == 1
-    assert settings_body["wasapi_exclusive_enabled"] is True
+    assert "wasapi_exclusive_enabled" not in settings_body
+    assert settings_body["audio_input_wasapi_exclusive"] is True
+    assert settings_body["audio_output_wasapi_exclusive"] is True
+    assert settings_body["audio_monitor_wasapi_exclusive"] is True
     assert settings_body["input_gain"] == 1.5
     assert settings_body["output_gain"] == 0.75
 
@@ -440,14 +443,14 @@ def test_settings_validation_etag_and_no_side_effects(
 
     ok_res = client.put(
         "/api/settings",
-        json={**initial, "input_gain": 1.25, "noise_gate": -45.0, "wasapi_exclusive_enabled": True},
+        json={**initial, "input_gain": 1.25, "noise_gate": -45.0, "audio_input_wasapi_exclusive": True},
         headers={"If-Match": etag},
     )
     assert ok_res.status_code == 200
     assert ok_res.headers["ETag"] != etag
     assert ok_res.json()["input_gain"] == 1.25
     assert ok_res.json()["noise_gate"] == -45.0
-    assert ok_res.json()["wasapi_exclusive_enabled"] is True
+    assert ok_res.json()["audio_input_wasapi_exclusive"] is True
     assert config_file.is_file()
     pipeline_spy.assert_not_called()
 
@@ -687,7 +690,7 @@ def test_user_settings_and_voice_changer_configuration_roundtrip_and_delete_pres
         compute_device_id=3,
         input_gain=7.0,
         output_gain=1.5,
-        wasapi_exclusive_enabled=True,
+        audio_input_wasapi_exclusive=True,
     )
     for conf in (
         VoiceChangerConfiguration.model_validate(user_settings.model_dump()),
@@ -698,7 +701,7 @@ def test_user_settings_and_voice_changer_configuration_roundtrip_and_delete_pres
         assert conf.gpu_device_id_int == 3
         assert conf.audio_input_device_gain == 7.0
         assert conf.audio_output_device_gain == 1.5
-        assert conf.wasapi_exclusive_enabled is True
+        assert conf.audio_input_wasapi_exclusive is True
 
     vc_conf = VoiceChangerConfiguration(
         model_id="test_model_id",
@@ -706,7 +709,7 @@ def test_user_settings_and_voice_changer_configuration_roundtrip_and_delete_pres
         gpu_device_id_int=3,
         audio_input_device_gain=7.0,
         audio_output_device_gain=1.5,
-        wasapi_exclusive_enabled=True,
+        audio_input_wasapi_exclusive=True,
     )
     for rt_settings in (
         UserSettings.model_validate(vc_conf.model_dump()),
@@ -717,7 +720,7 @@ def test_user_settings_and_voice_changer_configuration_roundtrip_and_delete_pres
         assert rt_settings.compute_device_id == 3
         assert rt_settings.input_gain == 7.0
         assert rt_settings.output_gain == 1.5
-        assert rt_settings.wasapi_exclusive_enabled is True
+        assert rt_settings.audio_input_wasapi_exclusive is True
 
     # 2. Deleting selected model preserves existing VoiceChangerConfiguration fields and keys on reload
     model_dir = tmp_path / "model_dir"
@@ -773,7 +776,7 @@ def test_user_settings_and_voice_changer_configuration_roundtrip_and_delete_pres
         gpu_device_id_int=3,
         audio_input_device_gain=7.0,
         audio_output_device_gain=1.5,
-        wasapi_exclusive_enabled=True,
+        audio_input_wasapi_exclusive=True,
     )
     config_file.write_text(persisted_conf.model_dump_json(indent=4), encoding="utf-8")
 
@@ -787,7 +790,7 @@ def test_user_settings_and_voice_changer_configuration_roundtrip_and_delete_pres
     assert raw_after["gpu_device_id_int"] == 3
     assert raw_after["audio_input_device_gain"] == 7.0
     assert raw_after["audio_output_device_gain"] == 1.5
-    assert raw_after["wasapi_exclusive_enabled"] is True
+    assert raw_after["audio_input_wasapi_exclusive"] is True
 
     ConfigurationManager._instance = None
     reloaded = ConfigurationManager.get_instance().get_voice_changer_configuration()
@@ -796,4 +799,4 @@ def test_user_settings_and_voice_changer_configuration_roundtrip_and_delete_pres
     assert reloaded.gpu_device_id_int == 3
     assert reloaded.audio_input_device_gain == 7.0
     assert reloaded.audio_output_device_gain == 1.5
-    assert reloaded.wasapi_exclusive_enabled is True
+    assert reloaded.audio_input_wasapi_exclusive is True

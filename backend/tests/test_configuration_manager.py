@@ -89,7 +89,7 @@ def test_configuration_ignores_legacy_removed_fields(tmp_path, monkeypatch):
     assert "realtime_process_status_send_interval_sec" not in data
     assert "realtime_output_status_send_interval_sec" not in data
     assert "wasapi_exclude_emabled" not in data
-    assert data["wasapi_exclusive_enabled"] is False
+    assert data["audio_input_wasapi_exclusive"] is False
 
     # Add legacy removed fields and verify deserialization ignores them safely
     data["crossfade_sec"] = 0.052
@@ -100,7 +100,8 @@ def test_configuration_ignores_legacy_removed_fields(tmp_path, monkeypatch):
     data["server_device_trancate_buffer_ratio"] = 2.0
     data["realtime_process_status_send_interval_sec"] = 0.5
     data["realtime_output_status_send_interval_sec"] = 0.5
-    data.pop("wasapi_exclusive_enabled")
+    data.pop("audio_input_wasapi_exclusive")
+    data["audio_monitor_wasapi_exclusive"] = None
     data["wasapi_exclude_emabled"] = True
     test_conf_path.write_text(json.dumps(data), encoding="utf-8")
 
@@ -114,7 +115,9 @@ def test_configuration_ignores_legacy_removed_fields(tmp_path, monkeypatch):
     assert not hasattr(cm.voice_changer_configuration, "realtime_process_status_send_interval_sec")
     assert not hasattr(cm.voice_changer_configuration, "realtime_output_status_send_interval_sec")
     assert not hasattr(cm.voice_changer_configuration, "wasapi_exclude_emabled")
-    assert cm.voice_changer_configuration.wasapi_exclusive_enabled is True
+    assert cm.voice_changer_configuration.audio_input_wasapi_exclusive is True
+    assert cm.voice_changer_configuration.audio_output_wasapi_exclusive is False
+    assert cm.voice_changer_configuration.audio_monitor_wasapi_exclusive is True
 
 
 def test_api_put_settings_accepts_legacy_removed_fields(tmp_path, monkeypatch):
@@ -147,7 +150,7 @@ def test_api_put_settings_accepts_legacy_removed_fields(tmp_path, monkeypatch):
     assert "realtime_process_status_send_interval_sec" not in config_dict
     assert "realtime_output_status_send_interval_sec" not in config_dict
     assert "wasapi_exclude_emabled" not in config_dict
-    assert "wasapi_exclusive_enabled" in config_dict
+    assert "wasapi_exclusive_enabled" not in config_dict
 
     # Simulate legacy payload sending removed fields and legacy spelling in PUT
     config_dict["crossfade_sec"] = 0.052
@@ -158,8 +161,9 @@ def test_api_put_settings_accepts_legacy_removed_fields(tmp_path, monkeypatch):
     config_dict["server_device_trancate_buffer_ratio"] = 2.0
     config_dict["realtime_process_status_send_interval_sec"] = 0.5
     config_dict["realtime_output_status_send_interval_sec"] = 0.5
-    config_dict.pop("wasapi_exclusive_enabled")
-    config_dict["wasapi_exclude_emabled"] = False
+    config_dict.pop("audio_input_wasapi_exclusive")
+    config_dict["wasapi_exclude_emabled"] = True
     put_res = test_client.put("/api/settings", json=config_dict)
     assert put_res.status_code == 200
-    assert put_res.json()["wasapi_exclusive_enabled"] is False
+    assert "wasapi_exclusive_enabled" not in put_res.json()
+    assert put_res.json()["audio_input_wasapi_exclusive"] is False

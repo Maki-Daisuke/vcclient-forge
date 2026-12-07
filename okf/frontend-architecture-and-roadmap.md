@@ -30,7 +30,7 @@ See the [developer guide](../README_dev.md#svelte-frontend-development) for comm
 ### Audio controls and defaults
 
 - **Shared output gain in Server Mode.** The main and monitor output callbacks both use the same output gain. The UI exposes one output volume control for both. See the [native audio callbacks](../backend/vcclient/voice_changer/voice_change_manager/local_voice_changer_interface.py).
-- **WASAPI shared mode from the UI.** If WASAPI exclusive mode was saved in an older configuration, the UI shows a notice and clears the setting on Start. It sends `wasapi_exclusive_enabled: false` when starting a native session. A failed settings update blocks startup. See the [browser regression test](../frontend/tests/wasapi.spec.ts).
+- **WASAPI mode per device.** The UI sends individual shared or exclusive selections for input, output, and monitor when starting a native session. See the [browser regression test](../frontend/tests/wasapi.spec.ts).
 - **Browser microphone processing in Client Mode.** Echo cancellation, noise suppression, and automatic gain control default to off. The UI stores the user's selections in browser local storage and applies them when opening the microphone. See the [browser audio handler](../frontend/src/lib/client-audio.svelte.ts).
 
 ### Hands-on checks during the Svelte migration

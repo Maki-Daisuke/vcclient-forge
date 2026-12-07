@@ -273,11 +273,9 @@ class LocalVoiceChangerInterface(EventEmitter):
         )
         logger.info("block size:%s, %s, %s", self.input_block_size, self.output_block_size, self.monitor_block_size)
 
-        exclusive_mode = cfg.wasapi_exclusive_enabled
-
         input_audio_device = get_audio_input_device(cfg.audio_input_device_index)
         if input_audio_device is not None and input_audio_device.uses_wasapi_exclusive(
-            cfg.audio_input_wasapi_exclusive, exclusive_mode
+            cfg.audio_input_wasapi_exclusive
         ):
             self.input_extra_settings = sd.WasapiSettings(exclusive=True)
         else:
@@ -285,7 +283,7 @@ class LocalVoiceChangerInterface(EventEmitter):
 
         output_audio_device = get_audio_output_device(cfg.audio_output_device_index)
         if output_audio_device is not None and output_audio_device.uses_wasapi_exclusive(
-            cfg.audio_output_wasapi_exclusive, exclusive_mode
+            cfg.audio_output_wasapi_exclusive
         ):
             self.output_extra_settings = sd.WasapiSettings(exclusive=True)
         else:
@@ -293,7 +291,7 @@ class LocalVoiceChangerInterface(EventEmitter):
 
         monitor_audio_device = get_audio_output_device(cfg.audio_monitor_device_index)
         if monitor_audio_device is not None and monitor_audio_device.uses_wasapi_exclusive(
-            cfg.audio_monitor_wasapi_exclusive, exclusive_mode
+            cfg.audio_monitor_wasapi_exclusive
         ):
             self.monitor_extra_settings = sd.WasapiSettings(exclusive=True)
         else:

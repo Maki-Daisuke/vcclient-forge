@@ -66,9 +66,9 @@ function parseSettingsFields(config: Record<string, unknown>): ConfigurationSnap
     outputDeviceRate: numeric(config.audio_output_device_sample_rate),
     monitorDeviceRate: numeric(config.audio_monitor_device_sample_rate),
     gpuDevice: numeric(config.compute_device_id),
-    inputDeviceExclusive: boolean(config.audio_input_wasapi_exclusive ?? config.wasapi_exclusive_enabled) ?? false,
-    outputDeviceExclusive: boolean(config.audio_output_wasapi_exclusive ?? config.wasapi_exclusive_enabled) ?? false,
-    monitorDeviceExclusive: boolean(config.audio_monitor_wasapi_exclusive ?? config.wasapi_exclusive_enabled) ?? false,
+    inputDeviceExclusive: boolean(config.audio_input_wasapi_exclusive) ?? false,
+    outputDeviceExclusive: boolean(config.audio_output_wasapi_exclusive) ?? false,
+    monitorDeviceExclusive: boolean(config.audio_monitor_wasapi_exclusive) ?? false,
     highPassEnabled: boolean(config.enable_high_pass_filter),
     highPassCutoff: numeric(config.high_pass_filter_cutoff),
     lowPassEnabled: boolean(config.enable_low_pass_filter),
@@ -101,12 +101,6 @@ function parseRuntimeSnapshot(raw: unknown): SessionRuntimeSnapshot {
   if (pitchEstimator !== null && typeof pitchEstimator !== 'string') invalidResponse();
   return {
     ...base,
-    wasapiModes: {
-      wasapi_exclusive_enabled: boolean(snap.wasapi_exclusive_enabled) ?? false,
-      audio_input_wasapi_exclusive: boolean(snap.audio_input_wasapi_exclusive),
-      audio_output_wasapi_exclusive: boolean(snap.audio_output_wasapi_exclusive),
-      audio_monitor_wasapi_exclusive: boolean(snap.audio_monitor_wasapi_exclusive),
-    },
     modelId: snap.model_id,
     passThrough: boolean(snap.pass_through),
     recording: boolean(snap.recording),

@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
@@ -21,8 +22,22 @@ class AudioDevice(BaseModel):
     max_output_channels: int = 0
     default_samplerate: int = 0
 
-    def uses_wasapi_exclusive(self, exclusive: bool | None, legacy_exclusive: bool) -> bool:
-        return "WASAPI" in self.host_api and (legacy_exclusive if exclusive is None else exclusive)
+    def uses_wasapi_exclusive(self, exclusive: bool) -> bool:
+        return exclusive and "WASAPI" in self.host_api
+
+
+def load_audio_settings_json(text: str) -> object:
+    """Translate the old global WASAPI flag when reading a settings file."""
+    data = json.loads(text)
+    if isinstance(data, dict):
+        legacy_exclusive = data.get(
+            "wasapi_exclusive_enabled", data.get("wasapi_exclude_emabled", data.get("wasapi_exclusive", False))
+        )
+        for role in ("input", "output", "monitor"):
+            field = f"audio_{role}_wasapi_exclusive"
+            if data.get(field) is None:
+                data[field] = legacy_exclusive
+    return data
 
 
 class VoiceChangerConfiguration(BaseModel):
@@ -44,13 +59,9 @@ class VoiceChangerConfiguration(BaseModel):
     audio_input_device_index: int = -1
     audio_output_device_index: int = -1
     audio_monitor_device_index: int = -1
-    wasapi_exclusive_enabled: bool = Field(
-        default=False,
-        validation_alias=AliasChoices("wasapi_exclusive_enabled", "wasapi_exclude_emabled", "wasapi_exclusive"),
-    )
-    audio_input_wasapi_exclusive: bool | None = None
-    audio_output_wasapi_exclusive: bool | None = None
-    audio_monitor_wasapi_exclusive: bool | None = None
+    audio_input_wasapi_exclusive: bool = False
+    audio_output_wasapi_exclusive: bool = False
+    audio_monitor_wasapi_exclusive: bool = False
     audio_input_device_sample_rate: int = -1
     audio_output_device_sample_rate: int = -1
     audio_monitor_device_sample_rate: int = -1

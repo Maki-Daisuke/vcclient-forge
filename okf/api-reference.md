@@ -84,10 +84,10 @@ Implemented in [`vcserver_rest_api_session.py`](../backend/vcclient/server/vcser
 - **`SessionState`**: `status` (`"stopped" | "starting" | "running"`), `snapshot` (`SessionSnapshot | null`), `locked_fields` (`LOCKED_SESSION_FIELDS`), `input_sample_rate` / `output_sample_rate` / `monitor_sample_rate` (`int | null`), and `last_error` (`ApiErrorResponse | null`).
 - **`SessionSnapshot` defaults & fields**:
   - Model & inference: `model_id` (`str`), `pitch_shift` (`0`), `index_ratio` (`0.0`), `chunk_sec` (`0.5`), `pitch_estimator` (`"rmvpe" | "fcpe"`), `extra_frame_sec` (`0.5`), `compute_device_id` (`0`).
-  - Audio routing: `input_mode` (`"client" | "server"`), `audio_input_device_index` (`-1`), `audio_output_device_index` (`-1`), `audio_monitor_device_index` (`-1`), `audio_input_device_sample_rate` (`-1`), `audio_output_device_sample_rate` (`-1`), `audio_monitor_device_sample_rate` (`-1`), `wasapi_exclusive_enabled` (`false`).
-    In Server Mode, each rate accepts a positive integer in Hz or `-1` for automatic selection. The `audio_input_wasapi_exclusive`, `audio_output_wasapi_exclusive`, and `audio_monitor_wasapi_exclusive` fields select each WASAPI stream's mode independently. An omitted or null field inherits the legacy `wasapi_exclusive_enabled` value. Sample-rate validation uses the effective mode of each stream.
+  - Audio routing: `input_mode` (`"client" | "server"`), `audio_input_device_index` (`-1`), `audio_output_device_index` (`-1`), `audio_monitor_device_index` (`-1`), `audio_input_device_sample_rate` (`-1`), `audio_output_device_sample_rate` (`-1`), `audio_monitor_device_sample_rate` (`-1`).
+    In Server Mode, each rate accepts a positive integer in Hz or `-1` for automatic selection. The `audio_input_wasapi_exclusive`, `audio_output_wasapi_exclusive`, and `audio_monitor_wasapi_exclusive` fields select each WASAPI stream's mode independently. Each flag is a boolean and defaults to `false` (shared mode). Sample-rate validation uses the effective mode of each stream.
   - DSP, recording & telemetry: `input_gain` (`2.0`), `output_gain` (`1.0`), `enable_high_pass_filter` (`true`), `high_pass_filter_cutoff` (`100.0`), `enable_low_pass_filter` (`true`), `low_pass_filter_cutoff` (`12000.0`), `noise_gate` (`-35.0`), `pass_through` (`false`), `recording` (`false`), `enable_performance_monitor` (`true`), `realtime_process_status_enabled` (`true`), `realtime_output_status_enabled` (`true`).
-  - Legacy aliases accepted on input: `gpu_device_id_int`, `voice_changer_input_mode`, `wasapi_exclude_emabled`, `wasapi_exclusive`, `audio_input_device_gain`, `audio_output_device_gain`, `recording_started`.
+  - Legacy aliases accepted on input: `gpu_device_id_int`, `voice_changer_input_mode`, `audio_input_device_gain`, `audio_output_device_gain`, `recording_started`.
 - **`LOCKED_SESSION_FIELDS`**: `model_id`, `chunk_sec`, `pitch_estimator`, `extra_frame_sec`, `compute_device_id`, `input_mode`, audio device indices and sample rates, and all WASAPI exclusive-mode fields.
 - **Lifecycle behavior**:
   - `GET /api/session`: Read-only; never constructs pipelines or touches audio devices.
@@ -121,6 +121,8 @@ Implemented in [`vcserver_rest_api_settings.py`](../backend/vcclient/server/vcse
 
 - **`GET /api/settings`**: Returns `200 UserSettings` (`ETag`).
 - **`PUT /api/settings`**: Validates domain bounds (`compute_device_id`, positive gains, filter cutoffs/Nyquist, `noise_gate`, `extra_frame_sec`) before atomically writing `settings/vc_conf.json`, and returns `200 UserSettings` (`ETag`). Extra legacy fields are ignored on parse; legacy field aliases are accepted on input.
+
+WASAPI uses the same three per-device flags as `SessionSnapshot`. When loading an older settings file, the old global flag supplies the value for each missing or null per-device flag.
 
 ---
 

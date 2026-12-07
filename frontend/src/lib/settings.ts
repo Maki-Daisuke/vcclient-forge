@@ -81,7 +81,6 @@ export interface SessionLastError {
 }
 
 export interface SessionRuntimeSnapshot extends ConfigurationSnapshot {
-  wasapiModes: SessionWasapiModes;
   modelId: string;
   pitch: number | null;
   indexRatio: number | null;
@@ -99,14 +98,7 @@ export interface SessionStateSnapshot {
   lastError: SessionLastError | null;
 }
 
-export interface SessionWasapiModes {
-  wasapi_exclusive_enabled: boolean;
-  audio_input_wasapi_exclusive: boolean | null;
-  audio_output_wasapi_exclusive: boolean | null;
-  audio_monitor_wasapi_exclusive: boolean | null;
-}
-
-export interface SessionSnapshotPayload extends SessionWasapiModes {
+export interface SessionSnapshotPayload {
   model_id: string;
   pitch_shift: number;
   index_ratio: number;
@@ -121,6 +113,9 @@ export interface SessionSnapshotPayload extends SessionWasapiModes {
   audio_input_device_sample_rate: number;
   audio_output_device_sample_rate: number;
   audio_monitor_device_sample_rate: number;
+  audio_input_wasapi_exclusive: boolean;
+  audio_output_wasapi_exclusive: boolean;
+  audio_monitor_wasapi_exclusive: boolean;
   input_gain: number;
   output_gain: number;
   enable_high_pass_filter: boolean;
