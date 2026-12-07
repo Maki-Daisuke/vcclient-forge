@@ -17,9 +17,9 @@
       .some(device => /^windows\b/i.test(device.host) || /^mme$/i.test(device.host) || /wasapi/i.test(device.host)));
   const canEditServerDevices = $derived(session.canConfigure && settings?.inputMode === 'server');
   const serverFields = [
-    { key: 'inputDevice', direction: 'input', label: 'input_device', rateLabel: 'input_device_rate' },
-    { key: 'outputDevice', direction: 'output', label: 'output_device', rateLabel: 'output_device_rate' },
-    { key: 'monitorDevice', direction: 'output', label: 'monitor_device', rateLabel: 'monitor_device_rate' },
+    { key: 'inputDevice', direction: 'input', label: 'input_device', rateLabel: 'input_device_rate', otherOutput: undefined },
+    { key: 'outputDevice', direction: 'output', label: 'output_device', rateLabel: 'output_device_rate', otherOutput: 'monitorDevice' },
+    { key: 'monitorDevice', direction: 'output', label: 'monitor_device', rateLabel: 'monitor_device_rate', otherOutput: 'outputDevice' },
   ] as const;
 
 </script>
@@ -61,12 +61,13 @@
 </section>
 {:else}
 <section class="settings-section audio-device-section">
-  {#each serverFields as { key, direction, label, rateLabel } (key)}
+  {#each serverFields as { key, direction, label, rateLabel, otherOutput } (key)}
     {@const id = settings?.[key]}
     {@const rate = settings?.[`${key}Rate`]}
     {@const needsSelection = session.devicesNeedingSelection.includes(key)}
     <div class="server-device-row">
       <DeviceField label={ui.t(`common.settings_dialog.${label}`)} {id} {direction}
+        unavailableId={otherOutput && !session.devicesNeedingSelection.includes(otherOutput) ? settings?.[otherOutput] : undefined}
         exclusive={settings?.[`${key}Exclusive`] ?? false}
         disabled={!canEditServerDevices} pending={!session.error && session.draft[key] !== undefined}
         wasapiOnly={!!windowsDevices && !showLegacy} {needsSelection}

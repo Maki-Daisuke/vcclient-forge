@@ -21,6 +21,25 @@ test('preserves per-device WASAPI settings when updating a running session', asy
   });
 });
 
+test('disables both WASAPI modes of a device selected for the other output', async ({ page }) => {
+  await mockSession(page);
+  await page.goto('/');
+  await openControlSections(page);
+
+  const output = page.getByRole('combobox', { name: '出力デバイス（スピーカー）', exact: true });
+  const monitor = page.getByRole('combobox', { name: 'モニター用出力デバイス（スピーカー）', exact: true });
+  await expect(monitor.locator('option[value="11"]')).toBeDisabled();
+  await expect(monitor.locator('option[value="11:exclusive"]')).toBeDisabled();
+
+  await monitor.selectOption('25:exclusive');
+  await expect(output.locator('option[value="25"]')).toBeDisabled();
+  await expect(output.locator('option[value="25:exclusive"]')).toBeDisabled();
+
+  await monitor.selectOption('-1');
+  await expect(output.locator('option[value="25"]')).toBeEnabled();
+  await expect(output.locator('option[value="25:exclusive"]')).toBeEnabled();
+});
+
 test('applies WASAPI mode per stream and preserves the rate when switching modes', async ({ page }) => {
   const state = await mockSession(page);
   await page.goto('/');
