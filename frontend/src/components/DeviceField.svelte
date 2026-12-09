@@ -2,11 +2,12 @@
   import { useCatalog } from '../lib/catalog.svelte';
   import { useUi } from '../lib/ui.svelte';
   import PendingIndicator from './PendingIndicator.svelte';
-  let { label, id, direction, exclusive, unavailableId, disabled = true, wasapiOnly = false, needsSelection = false, pending = false, onchange }: {
+  let { label, id, direction, exclusive, showExclusive, unavailableId, disabled = true, wasapiOnly = false, needsSelection = false, pending = false, onchange }: {
     label: string;
     id: number | null | undefined;
     direction: 'input' | 'output';
     exclusive: boolean;
+    showExclusive: boolean;
     unavailableId?: number | null;
     disabled?: boolean;
     wasapiOnly?: boolean;
@@ -54,7 +55,9 @@
       {@const unavailable = device.id === unavailableId}
       {#if /wasapi/i.test(device.host)}
         <option value={String(device.id)} disabled={unavailable}>{device.name} ({ui.t('forge.wasapi_shared')})</option>
-        <option value={`${device.id}:exclusive`} disabled={unavailable}>{device.name} ({ui.t('forge.wasapi_exclusive')})</option>
+        {#if showExclusive}
+          <option value={`${device.id}:exclusive`} disabled={unavailable}>{device.name} ({ui.t('forge.wasapi_exclusive')})</option>
+        {/if}
       {:else}
         <option value={String(device.id)} disabled={unavailable}>{device.name}{device.host ? ` (${device.host})` : ''}</option>
       {/if}

@@ -660,6 +660,24 @@ export class NativeSession {
     this.edit({ [`${key}Rate`]: rate });
   }
 
+  resetAdvancedAudioSettings() {
+    const settings = this.settings;
+    if (!this.canConfigure || settings?.inputMode !== 'server') return;
+
+    const edits: ConfigurationEdits = {};
+    for (const key of ['inputDevice', 'outputDevice', 'monitorDevice'] as const) {
+      const rateKey = `${key}Rate` as const;
+      const modeKey = `${key}Exclusive` as const;
+      if (settings[rateKey] !== -1) edits[rateKey] = -1;
+      if (settings[modeKey]) {
+        edits[key] = -1;
+        edits[modeKey] = false;
+      }
+    }
+    this.devicesNeedingSelection = this.devicesNeedingSelection.filter(key => edits[key] !== -1);
+    this.edit(edits);
+  }
+
   useServerMode() {
     if (this.canConfigure && this.settings?.inputMode !== 'server') this.edit({ inputMode: 'server' }, true);
   }

@@ -40,10 +40,66 @@ test('disables both WASAPI modes of a device selected for the other output', asy
   await expect(output.locator('option[value="25:exclusive"]')).toBeEnabled();
 });
 
+test('hides advanced audio controls and resets their settings when switched off', async ({ page }) => {
+  const state = await mockSession(page);
+  state.config.audio_input_device_sample_rate = -1;
+  state.config.audio_output_device_sample_rate = -1;
+  await page.goto('/');
+  await openControlSections(page);
+
+  const advanced = page.getByRole('switch', { name: '詳細設定', exact: true });
+  const legacy = page.getByRole('checkbox', { name: 'レガシーデバイスを表示' });
+  const rates = page.getByRole('spinbutton', { name: /サンプルレート/ });
+  const input = page.getByRole('combobox', { name: '入力デバイス（マイク）', exact: true });
+  const output = page.getByRole('combobox', { name: '出力デバイス（スピーカー）', exact: true });
+  const monitor = page.getByRole('combobox', { name: 'モニター用出力デバイス（スピーカー）', exact: true });
+
+  await expect(advanced).not.toBeChecked();
+  await expect(input.locator('option[value$=":exclusive"]')).toHaveCount(0);
+  await expect(legacy).toHaveCount(0);
+  await expect(rates).toHaveCount(0);
+
+  await advanced.check();
+  await legacy.check();
+  await input.selectOption('8:exclusive');
+  await monitor.selectOption('25:exclusive');
+  await expect(rates).toHaveCount(3);
+  for (const rate of await rates.all()) {
+    await rate.fill('96000');
+    await rate.press('Tab');
+  }
+
+  await advanced.uncheck();
+  await expect(input).toHaveValue('-1');
+  await expect(output).toHaveValue('11');
+  await expect(monitor).toHaveValue('-1');
+  await expect(input.locator('option[value$=":exclusive"]')).toHaveCount(0);
+  await expect(rates).toHaveCount(0);
+  await expect(legacy).toHaveCount(0);
+
+  await advanced.check();
+  await expect(legacy).not.toBeChecked();
+  for (const rate of await rates.all()) await expect(rate).toHaveValue('');
+  await advanced.uncheck();
+  await input.selectOption('8');
+  await page.getByRole('button', { name: '開始', exact: true }).click();
+  await expect(page.getByRole('button', { name: '停止', exact: true })).toBeVisible();
+  expect(state.sessionWrites[0]).toMatchObject({
+    audio_input_wasapi_exclusive: false,
+    audio_monitor_wasapi_exclusive: false,
+    audio_monitor_device_index: -1,
+    audio_input_device_sample_rate: -1,
+    audio_output_device_sample_rate: -1,
+    audio_monitor_device_sample_rate: -1,
+  });
+  await expect(advanced).toBeDisabled();
+});
+
 test('applies WASAPI mode per stream and preserves the rate when switching modes', async ({ page }) => {
   const state = await mockSession(page);
   await page.goto('/');
   await openControlSections(page);
+  await expect(page.getByRole('switch', { name: '詳細設定', exact: true })).toBeChecked();
 
   const input = page.getByRole('combobox', { name: '入力デバイス（マイク）', exact: true });
   const output = page.getByRole('combobox', { name: '出力デバイス（スピーカー）', exact: true });

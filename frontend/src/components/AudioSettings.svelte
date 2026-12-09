@@ -11,6 +11,7 @@
   const settings = $derived(session.settings);
   let deviceError = $state(false);
   let showLegacy = $state(false);
+  let advancedOpened = $state(false);
   const devices = $derived(catalog.deviceState.status === 'ready' ? catalog.deviceState.devices : null);
   const windowsDevices = $derived(devices &&
     [...devices.input, ...devices.output]
@@ -21,7 +22,8 @@
     { key: 'outputDevice', direction: 'output', label: 'output_device', rateLabel: 'output_device_rate', otherOutput: 'monitorDevice' },
     { key: 'monitorDevice', direction: 'output', label: 'monitor_device', rateLabel: 'monitor_device_rate', otherOutput: 'outputDevice' },
   ] as const;
-
+  const showAdvanced = $derived(advancedOpened || serverFields.some(({ key }) =>
+    settings?.[`${key}Exclusive`] || (settings?.[`${key}Rate`] ?? -1) > 0));
 </script>
 
 <fieldset class="mode-field" aria-label={ui.t('forge.mode')} disabled={!session.canConfigure || !settings?.inputMode}>
@@ -65,14 +67,14 @@
     {@const id = settings?.[key]}
     {@const rate = settings?.[`${key}Rate`]}
     {@const needsSelection = session.devicesNeedingSelection.includes(key)}
-    <div class="server-device-row">
+    <div class="server-device-row" class:with-rate={showAdvanced}>
       <DeviceField label={ui.t(`common.settings_dialog.${label}`)} {id} {direction}
         unavailableId={otherOutput && !session.devicesNeedingSelection.includes(otherOutput) ? settings?.[otherOutput] : undefined}
-        exclusive={settings?.[`${key}Exclusive`] ?? false}
+        exclusive={settings?.[`${key}Exclusive`] ?? false} showExclusive={showAdvanced}
         disabled={!canEditServerDevices} pending={!session.error && session.draft[key] !== undefined}
         wasapiOnly={!!windowsDevices && !showLegacy} {needsSelection}
         onchange={(value, exclusive) => session.selectDevice(key, value, exclusive)} />
-      <label class="select-field">
+      {#if showAdvanced}<label class="select-field">
         <span>{ui.t(`forge.${rateLabel}`)} (Hz)</span>
         <input type="number" min="0" step="1" placeholder={ui.t('forge.sample_rate_auto')}
           value={rate != null && rate > 0 ? rate : ''}
@@ -87,11 +89,22 @@
               input.value = rate != null && rate > 0 ? String(rate) : '';
             }
           }} />
-      </label>
+      </label>{/if}
     </div>
   {/each}
   <div class="device-actions">
-    {#if windowsDevices}<CheckField label={ui.t('forge.show_legacy_devices')} checked={showLegacy} disabled={false} onchange={value => showLegacy = value} />{/if}
+    <label class="advanced-switch">
+      <input type="checkbox" role="switch" checked={showAdvanced} disabled={!canEditServerDevices}
+        onchange={event => {
+          advancedOpened = event.currentTarget.checked;
+          if (!advancedOpened) {
+            showLegacy = false;
+            session.resetAdvancedAudioSettings();
+          }
+        }} />
+      <span>{ui.t('common.advanced_area.advanced_settings')}</span>
+    </label>
+    {#if showAdvanced && windowsDevices}<CheckField label={ui.t('forge.show_legacy_devices')} checked={showLegacy} disabled={false} onchange={value => showLegacy = value} />{/if}
     <button class="button small" disabled={!session.canConfigure} onclick={() => session.rescanAudioDevices()}>{ui.t(session.deviceRescanning ? 'forge.devices_rescanning' : 'forge.devices_rescan')}</button>
   </div>
   {#if session.deviceRescanError}<p class="muted" role="alert">{ui.t('forge.devices_rescan_error')}</p>{/if}
@@ -110,6 +123,32 @@
   .device-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 10px; }
   .device-actions :global(.check-field) { margin-block: 0; }
   .audio-device-section { padding-bottom: 0; margin-bottom: 0; }
-  .server-device-row { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 10px; align-items: end; }
+  .server-device-row { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; align-items: end; }
+  .server-device-row.with-rate { grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); }
   .server-device-row input { width: 100%; min-width: 0; }
+  .advanced-switch { display: inline-flex; align-items: center; gap: 8px; margin-inline-end: auto; font-size: .875rem; }
+  .advanced-switch input {
+    appearance: none;
+    display: grid;
+    align-items: center;
+    flex: none;
+    width: 34px;
+    height: 20px;
+    margin: 0;
+    padding: 2px;
+    border: 1px solid var(--muted);
+    border-radius: 999px;
+    background: var(--surface-soft);
+    cursor: pointer;
+  }
+  .advanced-switch input::after {
+    content: '';
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: var(--muted);
+  }
+  .advanced-switch input:checked { background: var(--accent); border-color: var(--accent); }
+  .advanced-switch input:checked::after { justify-self: end; background: var(--surface); }
+  .advanced-switch input:disabled, .advanced-switch input:disabled + span { opacity: .65; cursor: not-allowed; }
 </style>
