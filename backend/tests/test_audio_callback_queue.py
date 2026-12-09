@@ -8,6 +8,7 @@ import pytest
 from vcclient.voice_changer.configuration_manager.configuration_manager import (
     ConfigurationManager,
 )
+from vcclient.voice_changer.session_manager.data_types import SessionSnapshot
 from vcclient.voice_changer.voice_change_manager.local_voice_changer_interface import (
     LocalVoiceChangerInterface,
 )
@@ -106,7 +107,9 @@ def _drain_queue(queue: Queue[np.ndarray]) -> list[np.ndarray]:
 
 
 def _setup_preroll_interface(monkeypatch, chunk_sec: float, block_size: int = 8):
-    conf = SimpleNamespace(audio_input_device_gain=1.0, realtime_output_status_enabled=False)
+    conf = SimpleNamespace(
+        audio_input_device_gain=1.0, audio_input_device_channel=1, realtime_output_status_enabled=False
+    )
     monkeypatch.setattr(
         "vcclient.voice_changer.voice_change_manager.local_voice_changer_interface.ConfigurationManager.get_instance",
         lambda: SimpleNamespace(get_voice_changer_configuration=lambda: conf),
@@ -117,6 +120,24 @@ def _setup_preroll_interface(monkeypatch, chunk_sec: float, block_size: int = 8)
     interface.vc_chunk_sec = chunk_sec
     interface.vc = SimpleNamespace(vc_chunk_sec=chunk_sec)
     return interface, block_size
+
+
+def test_audio_input_callback_converts_the_selected_channel():
+    snapshot = SessionSnapshot(model_id="test", audio_input_device_channel=2, input_gain=1.0)
+    received: list[np.ndarray] = []
+
+    def convert(samples: np.ndarray) -> tuple[None, None]:
+        received.append(samples)
+        return None, None
+
+    interface = LocalVoiceChangerInterface()
+    interface.vc = SimpleNamespace(_active_snapshot=snapshot, convert_chunk_bulk=convert)
+    indata = np.array([[0.0, 0.25], [0.0, -0.5]], dtype=np.float32)
+
+    interface.audio_input_callback(indata, 2, None, None)
+
+    assert len(received) == 1
+    np.testing.assert_array_equal(received[0], [0.25, -0.5])
 
 
 @pytest.mark.parametrize(

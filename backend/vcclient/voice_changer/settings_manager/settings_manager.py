@@ -32,6 +32,7 @@ class UserSettings(BaseModel):
     )
     extra_frame_sec: float = 0.5
     audio_input_device_index: int = -1
+    audio_input_device_channel: int = Field(default=1, ge=1)
     audio_output_device_index: int = -1
     audio_monitor_device_index: int = -1
     audio_input_device_sample_rate: int = -1

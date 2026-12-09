@@ -2,9 +2,11 @@
   import DeviceField from './DeviceField.svelte';
   import CheckField from './CheckField.svelte';
   import PendingIndicator from './PendingIndicator.svelte';
+  import OutputSampleRate from './OutputSampleRate.svelte';
   import { useCatalog } from '../lib/catalog.svelte';
   import { useUi } from '../lib/ui.svelte';
   import { useSession } from '../lib/session.svelte';
+  import { loadAudioInputFormats, type AudioInputFormat } from '../lib/api';
   const ui = useUi();
   const session = useSession();
   const catalog = useCatalog();
@@ -12,6 +14,8 @@
   let deviceError = $state(false);
   let showLegacy = $state(false);
   let advancedOpened = $state(false);
+  let inputFormats = $state<AudioInputFormat[] | null>(null);
+  let formatError = $state(false);
   const devices = $derived(catalog.deviceState.status === 'ready' ? catalog.deviceState.devices : null);
   const windowsDevices = $derived(devices &&
     [...devices.input, ...devices.output]
@@ -22,8 +26,40 @@
     { key: 'outputDevice', direction: 'output', label: 'output_device', rateLabel: 'output_device_rate', otherOutput: 'monitorDevice' },
     { key: 'monitorDevice', direction: 'output', label: 'monitor_device', rateLabel: 'monitor_device_rate', otherOutput: 'outputDevice' },
   ] as const;
-  const showAdvanced = $derived(advancedOpened || serverFields.some(({ key }) =>
+  const inputChannel = $derived(settings?.inputDeviceChannel ?? 1);
+  const inputRate = $derived(settings?.inputDeviceRate ?? -1);
+  const inputDevice = $derived(devices?.input.find(device => device.id === settings?.inputDevice));
+  const inputExclusive = $derived(settings?.inputDeviceExclusive ?? false);
+  const savedInputRate = $derived(catalog.settings?.inputDevice === inputDevice?.id ? catalog.settings?.inputDeviceRate ?? -1 : -1);
+  const inputMode = $derived(settings?.inputMode);
+  const canProbeFormats = $derived(session.active === false && !session.starting);
+  const maxInputChannels = $derived(inputRate === -1 ? inputFormats?.[0]?.channels ?? 0
+    : inputFormats?.find(format => format.sampleRate === inputRate)?.channels ?? 0);
+  const inputRates = $derived(inputFormats?.map(format => format.sampleRate).sort((a, b) => a - b) ?? []);
+  const hasAdvancedSettings = $derived(inputChannel > 1 || serverFields.some(({ key }) =>
     settings?.[`${key}Exclusive`] || (settings?.[`${key}Rate`] ?? -1) > 0));
+  const showAdvanced = $derived(advancedOpened || hasAdvancedSettings);
+
+  $effect(() => {
+    if (inputMode === 'server' && hasAdvancedSettings) advancedOpened = true;
+  });
+
+  $effect(() => {
+    const device = inputDevice;
+    const exclusive = inputExclusive;
+    const savedRate = savedInputRate;
+    if (!canProbeFormats) return;
+    inputFormats = null;
+    formatError = false;
+    if (!showAdvanced || inputMode !== 'server' || !device
+      || session.devicesNeedingSelection.includes('inputDevice')) return;
+    const controller = new AbortController();
+    void loadAudioInputFormats(device.id, exclusive, savedRate, controller.signal).then(
+      formats => { if (!controller.signal.aborted) inputFormats = formats; },
+      () => { if (!controller.signal.aborted) formatError = true; },
+    );
+    return () => controller.abort();
+  });
 </script>
 
 <fieldset class="mode-field" aria-label={ui.t('forge.mode')} disabled={!session.canConfigure || !settings?.inputMode}>
@@ -67,31 +103,60 @@
     {@const id = settings?.[key]}
     {@const rate = settings?.[`${key}Rate`]}
     {@const needsSelection = session.devicesNeedingSelection.includes(key)}
-    <div class="server-device-row" class:with-rate={showAdvanced}>
+    <div class="server-device-row" class:with-rate={showAdvanced} class:with-channel={showAdvanced && key === 'inputDevice'}>
       <DeviceField label={ui.t(`common.settings_dialog.${label}`)} {id} {direction}
         unavailableId={otherOutput && !session.devicesNeedingSelection.includes(otherOutput) ? settings?.[otherOutput] : undefined}
         exclusive={settings?.[`${key}Exclusive`] ?? false} showExclusive={showAdvanced}
         disabled={!canEditServerDevices} pending={!session.error && session.draft[key] !== undefined}
         wasapiOnly={!!windowsDevices && !showLegacy} {needsSelection}
         onchange={(value, exclusive) => session.selectDevice(key, value, exclusive)} />
-      {#if showAdvanced}<label class="select-field">
+      {#if showAdvanced && key === 'inputDevice'}
+        <label class="select-field">
+          <span>{ui.t('forge.input_device_channel')}</span>
+          <select value={inputChannel <= maxInputChannels || session.active ? String(inputChannel) : ''}
+            disabled={!canEditServerDevices || needsSelection || maxInputChannels === 0}
+            onchange={event => session.setInputDeviceChannel(Number(event.currentTarget.value))}>
+            <option value="" disabled hidden>—</option>
+            {#if session.active && inputChannel > maxInputChannels}
+              <option value={String(inputChannel)}>{inputChannel}</option>
+            {/if}
+            {#each { length: maxInputChannels } as _, index (index)}
+              <option value={String(index + 1)}>{index + 1}</option>
+            {/each}
+          </select>
+        </label>
+      {/if}
+      {#if showAdvanced && key === 'inputDevice'}<label class="select-field">
         <span>{ui.t(`forge.${rateLabel}`)} (Hz)</span>
-        <input type="number" min="0" step="1" placeholder={ui.t('forge.sample_rate_auto')}
-          value={rate != null && rate > 0 ? rate : ''}
-          disabled={!canEditServerDevices || needsSelection || !devices?.[direction].some(device => device.id === id)}
-          onchange={event => {
-            const input = event.currentTarget;
-            const auto = input.value === '' || input.valueAsNumber === 0;
-            if (input.validity.valid && (auto || Number.isSafeInteger(input.valueAsNumber))) {
-              if (auto) input.value = '';
-              session.setDeviceSampleRate(key, auto ? -1 : input.valueAsNumber);
-            } else {
-              input.value = rate != null && rate > 0 ? String(rate) : '';
-            }
-          }} />
-      </label>{/if}
+          <select value={String(inputRate)}
+            disabled={!canEditServerDevices || needsSelection || !inputFormats?.length}
+            onchange={event => {
+              const rate = Number(event.currentTarget.value);
+              const format = rate === -1 ? inputFormats?.[0] : inputFormats?.find(format => format.sampleRate === rate);
+              if (format) session.setDeviceSampleRate(key, rate, format.channels);
+            }}>
+            <option value="-1">{ui.t('forge.sample_rate_auto')}</option>
+            {#if inputRate > 0 && !inputRates.includes(inputRate)}
+              <option value={String(inputRate)} disabled>{inputRate}</option>
+            {/if}
+            {#each inputRates as candidate (candidate)}
+              <option value={String(candidate)}>{candidate}</option>
+            {/each}
+          </select>
+      </label>
+      {:else if showAdvanced}
+        <OutputSampleRate label={ui.t(`forge.${rateLabel}`)}
+          device={needsSelection ? undefined : devices?.output.find(device => device.id === id)}
+          exclusive={settings?.[`${key}Exclusive`] ?? false}
+          savedRate={catalog.settings?.[key] === id ? catalog.settings?.[`${key}Rate`] ?? -1 : -1}
+          rate={rate ?? -1} canProbe={canProbeFormats} disabled={!canEditServerDevices || needsSelection}
+          onchange={value => session.setDeviceSampleRate(key, value)} />
+      {/if}
     </div>
   {/each}
+  {#if showAdvanced && (formatError || inputFormats?.length === 0)}
+    <p class="muted" role="alert">{ui.t('forge.input_formats_unavailable')}</p>
+  {/if}
   <div class="device-actions">
     <label class="advanced-switch">
       <input type="checkbox" role="switch" checked={showAdvanced} disabled={!canEditServerDevices}
@@ -123,9 +188,16 @@
   .device-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 10px; }
   .device-actions :global(.check-field) { margin-block: 0; }
   .audio-device-section { padding-bottom: 0; margin-bottom: 0; }
-  .server-device-row { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; align-items: end; }
-  .server-device-row.with-rate { grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); }
-  .server-device-row input { width: 100%; min-width: 0; }
+  .server-device-row {
+    --device-column-gap: 10px;
+    --rate-column-width: calc((100% - var(--device-column-gap)) / 3);
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--device-column-gap);
+    align-items: end;
+  }
+  .server-device-row.with-rate { grid-template-columns: minmax(0, 1fr) var(--rate-column-width); }
+  .server-device-row.with-channel { grid-template-columns: minmax(0, 1fr) auto var(--rate-column-width); }
   .advanced-switch { display: inline-flex; align-items: center; gap: 8px; margin-inline-end: auto; font-size: .875rem; }
   .advanced-switch input {
     appearance: none;

@@ -9,21 +9,28 @@ from typing import Any
 from vcclient.device import DeviceConfig, get_device_catalog
 from vcclient.exception import VCClientError
 from vcclient.logger import logger
-from vcclient.server.api_common import ApiErrorResponse, DomainApiError, compute_etag, verify_if_match
+from vcclient.server.api_common import (
+    ApiErrorResponse,
+    DomainApiError,
+    compute_etag,
+    ensure_session_stopped,
+    verify_if_match,
+)
 
 from ..audio_device_manager import (
-    check_available_sample_rate,
     get_audio_input_device,
     get_audio_output_device,
-    get_default_sample_rate,
+    probe_input_formats,
+    probe_output_rates,
 )
+from ..data_types.data_types import AudioDevice, AudioInputFormat
 from ..data_types.slot_manager_data_types import RVCSlotInfo
 from ..model_catalog import get_slot_info_by_model_id
 from ..voice_change_manager.local_voice_changer_interface import LocalVoiceChangerInterface
 from ..voice_change_manager.vc_pipelines.pipeline_manager import PipelineManager
 from ..voice_change_manager.vc_pipelines.vc_pipeline import VCPipeline
 from ..voice_change_manager.voice_changer import VoiceChanger
-from ..voice_changer_const import CLIENT_AUDIO_SAMPLE_RATE, AudioDeviceType
+from ..voice_changer_const import CLIENT_AUDIO_SAMPLE_RATE
 from .data_types import LOCKED_SESSION_FIELDS, SessionSnapshot, SessionState, SessionStatus
 
 _lock = threading.RLock()
@@ -169,37 +176,57 @@ def _validate_live_scalars(snapshot: SessionSnapshot, input_sr: int | None) -> N
             )
 
 
-def _resolve_device_sample_rate(
-    device_index: int, kind: AudioDeviceType, requested: int, role: str, *, exclusive: bool
-) -> int:
-    if requested > 0:
-        if not check_available_sample_rate(device_index, requested, kind, exclusive=exclusive):
-            raise DomainApiError(
-                422,
-                "invalid_audio_device",
-                f"Requested {role} sample rate {requested} Hz is not supported by device {device_index}.",
-                {"role": role, "device_index": device_index, "sample_rate": requested},
-            )
-        return requested
-    if requested != -1:
+def _resolve_output_sample_rate(device: AudioDevice, requested: int, role: str, *, exclusive: bool) -> int:
+    rates = probe_output_rates(
+        device, requested if requested != -1 else None, exclusive=exclusive, first_supported=True
+    )
+    if not rates:
         raise DomainApiError(
             422,
             "invalid_audio_device",
-            f"Invalid {role} sample rate {requested}; specify a positive rate or -1 for default.",
-            {"role": role, "device_index": device_index, "sample_rate": requested},
+            f"No supported rate for {role} device {device.index} with the selected settings.",
+            {"role": role, "device_index": device.index, "sample_rate": requested},
         )
-    resolved = round(get_default_sample_rate(device_index, kind, exclusive=exclusive))
-    if resolved <= 0:
+    return rates[0]
+
+
+def _require_input_device(device_index: int) -> AudioDevice:
+    input_device = get_audio_input_device(device_index)
+    if device_index < 0 or input_device is None:
         raise DomainApiError(
             422,
             "invalid_audio_device",
-            f"Failed to determine default sample rate for {role} device {device_index}.",
+            f"Audio input device {device_index} is invalid or unavailable.",
+            {"role": "input", "device_index": device_index},
+        )
+    return input_device
+
+
+def list_input_formats(device_index: int, sample_rate: int | None, *, exclusive: bool) -> list[AudioInputFormat]:
+    with _lock:
+        ensure_session_stopped("Cannot probe audio formats while a conversion session is active.")
+        return probe_input_formats(_require_input_device(device_index), sample_rate, exclusive=exclusive)
+
+
+def list_output_rates(device_index: int, sample_rate: int | None, *, exclusive: bool) -> list[int]:
+    with _lock:
+        ensure_session_stopped("Cannot probe audio formats while a conversion session is active.")
+        return probe_output_rates(_require_output_device(device_index, "output"), sample_rate, exclusive=exclusive)
+
+
+def _require_output_device(device_index: int, role: str) -> AudioDevice:
+    device = get_audio_output_device(device_index)
+    if device_index < 0 or device is None:
+        raise DomainApiError(
+            422,
+            "invalid_audio_device",
+            f"Audio {role} device {device_index} is invalid or unavailable.",
             {"role": role, "device_index": device_index},
         )
-    return resolved
+    return device
 
 
-def validate_session_snapshot(snapshot: SessionSnapshot) -> tuple[RVCSlotInfo, int, int, int | None]:
+def validate_session_snapshot(snapshot: SessionSnapshot) -> tuple[RVCSlotInfo, int, int, int | None, int | None]:
     """Validate snapshot references, compute/audio devices, rates, and DSP cutoffs before startup."""
     slot_info = get_slot_info_by_model_id(snapshot.model_id)
     if slot_info is None:
@@ -235,60 +262,58 @@ def validate_session_snapshot(snapshot: SessionSnapshot) -> tuple[RVCSlotInfo, i
             {"field": "extra_frame_sec"},
         )
 
+    input_channels = None
     if snapshot.input_mode == "server":
-        input_device = get_audio_input_device(snapshot.audio_input_device_index)
-        if snapshot.audio_input_device_index < 0 or input_device is None:
+        input_device = _require_input_device(snapshot.audio_input_device_index)
+        if snapshot.audio_input_device_channel > input_device.max_input_channels:
             raise DomainApiError(
                 422,
                 "invalid_audio_device",
-                f"Audio input device {snapshot.audio_input_device_index} is invalid or unavailable.",
-                {"role": "input", "device_index": snapshot.audio_input_device_index},
+                f"Input channel {snapshot.audio_input_device_channel} is unavailable on device {input_device.index}.",
+                {"role": "input", "device_index": input_device.index, "channel": snapshot.audio_input_device_channel},
             )
-        output_device = get_audio_output_device(snapshot.audio_output_device_index)
-        if snapshot.audio_output_device_index < 0 or output_device is None:
-            raise DomainApiError(
-                422,
-                "invalid_audio_device",
-                f"Audio output device {snapshot.audio_output_device_index} is invalid or unavailable.",
-                {"role": "output", "device_index": snapshot.audio_output_device_index},
-            )
-        input_sr = _resolve_device_sample_rate(
-            snapshot.audio_input_device_index,
-            "audioinput",
-            snapshot.audio_input_device_sample_rate,
-            "input",
-            exclusive=input_device.uses_wasapi_exclusive(snapshot.audio_input_wasapi_exclusive),
+        output_device = _require_output_device(snapshot.audio_output_device_index, "output")
+        requested_rate = snapshot.audio_input_device_sample_rate
+        formats = probe_input_formats(
+            input_device,
+            requested_rate if requested_rate != -1 else None,
+            exclusive=snapshot.audio_input_wasapi_exclusive,
+            first_supported=True,
         )
-        output_sr = _resolve_device_sample_rate(
-            snapshot.audio_output_device_index,
-            "audiooutput",
+        if not formats or snapshot.audio_input_device_channel > formats[0].channels:
+            raise DomainApiError(
+                422,
+                "invalid_audio_device",
+                f"Input device {input_device.index} does not support the selected sample rate and channel.",
+                {
+                    "role": "input",
+                    "device_index": input_device.index,
+                    "sample_rate": requested_rate,
+                    "channel": snapshot.audio_input_device_channel,
+                },
+            )
+        input_sr, input_channels = formats[0].sample_rate, formats[0].channels
+        output_sr = _resolve_output_sample_rate(
+            output_device,
             snapshot.audio_output_device_sample_rate,
             "output",
-            exclusive=output_device.uses_wasapi_exclusive(snapshot.audio_output_wasapi_exclusive),
+            exclusive=snapshot.audio_output_wasapi_exclusive,
         )
         monitor_sr: int | None = None
         if snapshot.audio_monitor_device_index != -1:
-            monitor_device = get_audio_output_device(snapshot.audio_monitor_device_index)
-            if snapshot.audio_monitor_device_index < 0 or monitor_device is None:
-                raise DomainApiError(
-                    422,
-                    "invalid_audio_device",
-                    f"Audio monitor device {snapshot.audio_monitor_device_index} is invalid or unavailable.",
-                    {"role": "monitor", "device_index": snapshot.audio_monitor_device_index},
-                )
-            monitor_sr = _resolve_device_sample_rate(
-                snapshot.audio_monitor_device_index,
-                "audiooutput",
+            monitor_device = _require_output_device(snapshot.audio_monitor_device_index, "monitor")
+            monitor_sr = _resolve_output_sample_rate(
+                monitor_device,
                 snapshot.audio_monitor_device_sample_rate,
                 "monitor",
-                exclusive=monitor_device.uses_wasapi_exclusive(snapshot.audio_monitor_wasapi_exclusive),
+                exclusive=snapshot.audio_monitor_wasapi_exclusive,
             )
     else:
         input_sr = output_sr = CLIENT_AUDIO_SAMPLE_RATE
         monitor_sr = None
 
     _validate_live_scalars(snapshot, input_sr)
-    return (slot_info, input_sr, output_sr, monitor_sr)
+    return (slot_info, input_sr, output_sr, monitor_sr, input_channels)
 
 
 def _error_from_exception(exc: Exception) -> ApiErrorResponse:
@@ -344,6 +369,7 @@ def _run_startup(
     input_sr: int,
     output_sr: int,
     monitor_sr: int | None,
+    input_channels: int | None,
 ) -> None:
     global _status, _active_snapshot, _input_sample_rate, _output_sample_rate, _monitor_sample_rate, _last_error
     global _pipeline_cache_key, _pipeline_cache_ref
@@ -445,7 +471,7 @@ def _run_startup(
             if snapshot.input_mode == "server":
                 local = LocalVoiceChangerInterface.get_instance()
                 local.vc = vc
-                local.start()
+                local.start(input_channels=input_channels)
                 native_started = True
         except Exception as exc:
             logger.error("Session startup failed while launching workers: %s", exc, exc_info=True)
@@ -566,7 +592,7 @@ def put_session(
             )
 
         if _status == "stopped":
-            slot_info, input_sr, output_sr, monitor_sr = validate_session_snapshot(snapshot)
+            slot_info, input_sr, output_sr, monitor_sr, input_channels = validate_session_snapshot(snapshot)
             _generation += 1
             gen = _generation
             _status = "starting"
@@ -580,7 +606,7 @@ def put_session(
             etag = compute_etag(state.model_dump())
             worker = threading.Thread(
                 target=_run_startup,
-                args=(gen, snapshot, slot_info, input_sr, output_sr, monitor_sr),
+                args=(gen, snapshot, slot_info, input_sr, output_sr, monitor_sr, input_channels),
                 daemon=True,
                 name=f"session-startup-{gen}",
             )

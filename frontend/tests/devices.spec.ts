@@ -24,8 +24,11 @@ test('rescans once while stopped and requires reselection if an index changes id
         },
       });
     }
-    requests.push('get');
-    return route.fulfill({ json: { inputs: inputDevices, outputs: outputDevices } });
+    if (path === '/api/devices/audio') {
+      requests.push('get');
+      return route.fulfill({ json: { inputs: inputDevices, outputs: outputDevices } });
+    }
+    return route.fallback();
   });
   await page.goto('/');
   await openControlSections(page);
@@ -217,7 +220,9 @@ test('matches sparse IDs and uses output devices for the monitor without request
     else await expect(field).toBeEnabled();
   }
   expect(requests.length).toBeGreaterThanOrEqual(5);
-  expect(requests.every(({ path, search }) => path !== '/api/devices/audio/reload' && (path.endsWith('/icon') || search === ''))).toBe(true);
+  expect(requests.every(({ path, search }) => path !== '/api/devices/audio/reload'
+    && (path.endsWith('/icon') || path === '/api/devices/audio/inputs/8/formats'
+      || /^\/api\/devices\/audio\/outputs\/(11|25)\/rates$/.test(path) || search === ''))).toBe(true);
 });
 
 test('missing and empty device lists retain configured IDs instead of selecting another device', async ({ page }) => {

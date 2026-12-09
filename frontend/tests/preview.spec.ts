@@ -67,8 +67,10 @@ test('initialization only reads backend data and keeps browser audio and device 
   for (const name of ['ピッチ調整', 'Index使用率']) await expect(page.getByRole('slider', { name, exact: true })).toBeDisabled();
   await page.getByRole('button', { name: '配色を切り替える' }).click();
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
-  expect([...new Set(backendRequests.map(url => new URL(url).pathname))].sort()).toEqual([
+  await expect.poll(() => [...new Set(backendRequests.map(url => new URL(url).pathname))].sort()).toEqual([
     '/api/devices/audio',
+    '/api/devices/audio/inputs/8/formats',
+    '/api/devices/audio/outputs/11/rates',
     '/api/devices/compute',
     '/api/models',
     '/api/models/model_b/icon',

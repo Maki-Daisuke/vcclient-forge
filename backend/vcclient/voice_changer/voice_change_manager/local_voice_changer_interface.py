@@ -68,6 +68,7 @@ class LocalVoiceChangerInterface(EventEmitter):
         self.local_voice_changer_enabled = False
         self.lifecycle_lock = RLock()
         self.stream_running = False
+        self.input_channels: int | None = None
         self.out_queue = Queue()
         self.monitor_queue = Queue()
         self.waveform_rest_output = np.array([], dtype=np.float32)
@@ -165,7 +166,7 @@ class LocalVoiceChangerInterface(EventEmitter):
             return (snap, True)
         return (ConfigurationManager.get_instance().get_voice_changer_configuration(), False)
 
-    def start(self) -> None:
+    def start(self, *, input_channels: int | None = None) -> None:
         with self.lifecycle_lock:
             cfg, is_session = self._get_active_config()
             if not is_session:
@@ -173,6 +174,7 @@ class LocalVoiceChangerInterface(EventEmitter):
                     raise VCClientError(ERROR_CODE_AUDIO_INPUT_DEVICE_NOT_SELECTED)
                 if cfg.audio_output_device_index == -1:
                     raise VCClientError(ERROR_CODE_AUDIO_OUTPUT_DEVICE_NOT_SELECTED)
+            self.input_channels = input_channels
             self.local_voice_changer_enabled = True
 
     def stop(self) -> None:
@@ -304,6 +306,8 @@ class LocalVoiceChangerInterface(EventEmitter):
             device=cfg.audio_input_device_index,
             callback=self.audio_input_callback,
             samplerate=self.audio_input_device_sample_rate,
+            channels=self.input_channels,
+            dtype="float32",
             blocksize=self.input_block_size,
             extra_settings=self.input_extra_settings,
         ) as input_stream:
@@ -311,6 +315,7 @@ class LocalVoiceChangerInterface(EventEmitter):
                 device=cfg.audio_output_device_index,
                 callback=self.audio_output_callback,
                 samplerate=self.audio_output_device_sample_rate,
+                dtype="float32",
                 blocksize=self.output_block_size,
                 extra_settings=self.output_extra_settings,
             ) as output_stream:
@@ -319,6 +324,7 @@ class LocalVoiceChangerInterface(EventEmitter):
                         device=cfg.audio_monitor_device_index,
                         callback=self.audio_monitor_callback,
                         samplerate=self.audio_monitor_device_sample_rate,
+                        dtype="float32",
                         blocksize=self.monitor_block_size,
                         extra_settings=self.monitor_extra_settings,
                     ) as monitor_stream:
@@ -391,7 +397,7 @@ class LocalVoiceChangerInterface(EventEmitter):
         cfg, is_session = self._get_active_config()
         gain = cfg.input_gain if is_session else cfg.audio_input_device_gain
         try:
-            indata = indata[:, 0].copy()
+            indata = indata[:, cfg.audio_input_device_channel - 1].copy()
             indata = indata * gain
             if cfg.realtime_output_status_enabled:
                 self.input_volume_calculation_buffer.append(indata)

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Query
 from pydantic import BaseModel
 
 from vcclient.device import DeviceConfig, get_device_catalog, recommend_compute_device, reload_device_catalog
@@ -10,7 +10,8 @@ from vcclient.voice_changer.audio_device_manager import (
     get_audio_output_devices,
     reload_audio_devices,
 )
-from vcclient.voice_changer.data_types.data_types import AudioDevice
+from vcclient.voice_changer.data_types.data_types import AudioDevice, AudioInputFormat
+from vcclient.voice_changer.session_manager.session_manager import list_input_formats, list_output_rates
 from vcclient.voice_changer.voice_change_manager.local_voice_changer_interface import LocalVoiceChangerInterface
 
 
@@ -35,6 +36,8 @@ class RestAPIDevices:
         self.router = APIRouter(route_class=DomainApiRoute)
         self.router.add_api_route("/api/devices/audio", self.get_audio_devices, methods=["GET"])
         self.router.add_api_route("/api/devices/audio/reload", self.post_audio_devices_reload, methods=["POST"])
+        self.router.add_api_route("/api/devices/audio/inputs/{device_index}/formats", self.get_input_formats)
+        self.router.add_api_route("/api/devices/audio/outputs/{device_index}/rates", self.get_output_rates)
         self.router.add_api_route("/api/devices/compute", self.get_compute_devices, methods=["GET"])
         self.router.add_api_route("/api/devices/compute/reload", self.post_compute_devices_reload, methods=["POST"])
         self.router.add_api_route("/api/devices/compute/auto-select", self.post_compute_auto_select, methods=["POST"])
@@ -54,6 +57,16 @@ class RestAPIDevices:
 
     def get_compute_devices(self) -> list[DeviceConfig]:
         return get_device_catalog()
+
+    def get_input_formats(
+        self, device_index: int, exclusive: bool = False, sample_rate: int | None = Query(default=None, gt=0)
+    ) -> list[AudioInputFormat]:
+        return list_input_formats(device_index, sample_rate, exclusive=exclusive)
+
+    def get_output_rates(
+        self, device_index: int, exclusive: bool = False, sample_rate: int | None = Query(default=None, gt=0)
+    ) -> list[int]:
+        return list_output_rates(device_index, sample_rate, exclusive=exclusive)
 
     def post_compute_devices_reload(self) -> list[DeviceConfig]:
         local = LocalVoiceChangerInterface.get_instance()

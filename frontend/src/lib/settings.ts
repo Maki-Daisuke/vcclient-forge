@@ -9,6 +9,7 @@ export interface ConfigurationSnapshot {
   inputGain: number | null;
   outputGain: number | null;
   inputDevice: number | null;
+  inputDeviceChannel: number;
   outputDevice: number | null;
   monitorDevice: number | null;
   inputDeviceRate: number | null;
@@ -52,6 +53,7 @@ export interface ConfigurationEdits {
   passThrough?: boolean;
   recording?: boolean;
   inputDevice?: number;
+  inputDeviceChannel?: number;
   outputDevice?: number;
   monitorDevice?: number;
   inputDeviceRate?: number;
@@ -108,6 +110,7 @@ export interface SessionSnapshotPayload {
   compute_device_id: number;
   input_mode: InputMode;
   audio_input_device_index: number;
+  audio_input_device_channel: number;
   audio_output_device_index: number;
   audio_monitor_device_index: number;
   audio_input_device_sample_rate: number;

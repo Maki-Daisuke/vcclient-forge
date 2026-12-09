@@ -26,6 +26,11 @@ class AudioDevice(BaseModel):
         return exclusive and "WASAPI" in self.host_api
 
 
+class AudioInputFormat(BaseModel):
+    sample_rate: int
+    channels: int
+
+
 def load_audio_settings_json(text: str) -> object:
     """Normalize legacy WASAPI flags and invalid sample rates when reading a settings file."""
     data = json.loads(text)
@@ -66,6 +71,7 @@ class VoiceChangerConfiguration(BaseModel):
     enable_low_pass_filter: bool = True
     low_pass_filter_cutoff: float = 12000
     audio_input_device_index: int = -1
+    audio_input_device_channel: int = Field(default=1, ge=1)
     audio_output_device_index: int = -1
     audio_monitor_device_index: int = -1
     audio_input_wasapi_exclusive: bool = False

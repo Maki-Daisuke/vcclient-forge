@@ -42,6 +42,7 @@ export const LOCKED_SESSION_FIELDS = [
   'compute_device_id',
   'input_mode',
   'audio_input_device_index',
+  'audio_input_device_channel',
   'audio_output_device_index',
   'audio_monitor_device_index',
   'audio_input_device_sample_rate',
@@ -58,6 +59,7 @@ export const configuration = {
   compute_device_id: 2,
   extra_frame_sec: 0.68,
   audio_input_device_index: 8,
+  audio_input_device_channel: 1,
   audio_output_device_index: 11,
   audio_monitor_device_index: -1,
   audio_input_device_sample_rate: 44100,
@@ -95,8 +97,8 @@ export const computeDevices = [
 ];
 
 export const inputDevices = [
-  { index: 11, name: 'Other microphone', host_api: 'MME' },
-  { index: 8, name: 'USB microphone', host_api: 'Windows WASAPI' },
+  { index: 11, name: 'Other microphone', host_api: 'MME', max_input_channels: 1 },
+  { index: 8, name: 'USB microphone', host_api: 'Windows WASAPI', max_input_channels: 2 },
 ];
 
 export const outputDevices = [
@@ -123,6 +125,16 @@ export async function fulfillCatalog(route: Route, data: unknown = slots, curren
     await route.fulfill({ json: computeDevices });
   } else if (path === '/api/devices/audio') {
     await route.fulfill({ json: { inputs: inputDevices, outputs: outputDevices } });
+  } else if (/^\/api\/devices\/audio\/inputs\/\d+\/formats$/.test(path)) {
+    const exclusive = new URL(route.request().url()).searchParams.get('exclusive') === 'true';
+    await route.fulfill({ json: [
+      { sample_rate: 48000, channels: exclusive ? 1 : 2 },
+      { sample_rate: 44100, channels: 2 },
+      { sample_rate: 96000, channels: 2 },
+    ] });
+  } else if (/^\/api\/devices\/audio\/outputs\/\d+\/rates$/.test(path)) {
+    const exclusive = new URL(route.request().url()).searchParams.get('exclusive') === 'true';
+    await route.fulfill({ json: exclusive ? [96000] : [48000, 96000] });
   } else if (/^\/api\/models\/[^/]+\/icon$/.test(path)) {
     await route.fulfill({
       contentType: 'image/svg+xml',

@@ -18,6 +18,7 @@ LOCKED_SESSION_FIELDS: tuple[str, ...] = (
     "compute_device_id",
     "input_mode",
     "audio_input_device_index",
+    "audio_input_device_channel",
     "audio_output_device_index",
     "audio_monitor_device_index",
     "audio_input_device_sample_rate",
@@ -49,6 +50,7 @@ class SessionSnapshot(BaseModel):
         validation_alias=AliasChoices("input_mode", "voice_changer_input_mode"),
     )
     audio_input_device_index: int = -1
+    audio_input_device_channel: int = Field(default=1, ge=1)
     audio_output_device_index: int = -1
     audio_monitor_device_index: int = -1
     audio_input_device_sample_rate: int = -1

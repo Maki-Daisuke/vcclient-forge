@@ -40,6 +40,7 @@ const stagedKeys: (keyof ConfigurationEdits)[] = [
   'currentModelId',
   'inputMode',
   'inputDevice',
+  'inputDeviceChannel',
   'outputDevice',
   'monitorDevice',
   'inputDeviceRate',
@@ -128,6 +129,7 @@ function buildSessionPayload(
     compute_device_id: computeDeviceId,
     input_mode: inputMode,
     audio_input_device_index: overrides.inputDevice ?? base.inputDevice ?? -1,
+    audio_input_device_channel: overrides.inputDeviceChannel ?? base.inputDeviceChannel,
     audio_output_device_index: overrides.outputDevice ?? base.outputDevice ?? -1,
     audio_monitor_device_index: overrides.monitorDevice ?? base.monitorDevice ?? -1,
     audio_input_device_sample_rate: overrides.inputDeviceRate ?? base.inputDeviceRate ?? -1,
@@ -647,24 +649,44 @@ export class NativeSession {
     const modeKey = `${key}Exclusive` as const;
     const deviceChanged = id !== this.settings[key] || this.devicesNeedingSelection.includes(key);
     this.devicesNeedingSelection = this.devicesNeedingSelection.filter(device => device !== key);
-    this.edit({ [key]: id, [modeKey]: exclusive, ...(deviceChanged ? { [rateKey]: -1 } : {}) }, true);
+    const edits: ConfigurationEdits = { [key]: id, [modeKey]: exclusive };
+    if (deviceChanged) {
+      edits[rateKey] = -1;
+    }
+    if (key === 'inputDevice' && (deviceChanged || exclusive !== this.settings.inputDeviceExclusive)) {
+      edits.inputDeviceChannel = 1;
+    }
+    this.edit(edits, true);
   }
 
-  setDeviceSampleRate(key: DeviceKey, rate: number) {
+  setInputDeviceChannel(channel: number) {
+    const settings = this.settings;
+    const state = this.catalog.deviceState;
+    if (!this.canConfigure || settings?.inputMode !== 'server' || state.status !== 'ready'
+      || this.devicesNeedingSelection.includes('inputDevice') || !Number.isSafeInteger(channel) || channel < 1) return;
+    const device = state.devices.input.find(device => device.id === settings.inputDevice);
+    if (device && channel <= device.maxInputChannels) this.edit({ inputDeviceChannel: channel });
+  }
+
+  setDeviceSampleRate(key: DeviceKey, rate: number, inputChannels?: number) {
     if (!this.canConfigure || this.settings?.inputMode !== 'server'
       || !Number.isSafeInteger(rate) || (rate !== -1 && rate <= 0)) return;
     const state = this.catalog.deviceState;
     const direction = key === 'inputDevice' ? 'input' : 'output';
     if (state.status !== 'ready' || this.devicesNeedingSelection.includes(key)
       || !state.devices[direction].some(device => device.id === this.settings?.[key])) return;
-    this.edit({ [`${key}Rate`]: rate });
+    const edits: ConfigurationEdits = { [`${key}Rate`]: rate };
+    if (key === 'inputDevice' && inputChannels !== undefined && this.settings.inputDeviceChannel > inputChannels) {
+      edits.inputDeviceChannel = 1;
+    }
+    this.edit(edits);
   }
 
   resetAdvancedAudioSettings() {
     const settings = this.settings;
     if (!this.canConfigure || settings?.inputMode !== 'server') return;
 
-    const edits: ConfigurationEdits = {};
+    const edits: ConfigurationEdits = { inputDeviceChannel: 1 };
     for (const key of ['inputDevice', 'outputDevice', 'monitorDevice'] as const) {
       const rateKey = `${key}Rate` as const;
       const modeKey = `${key}Exclusive` as const;
