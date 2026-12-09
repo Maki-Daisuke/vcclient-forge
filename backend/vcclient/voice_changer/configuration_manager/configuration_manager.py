@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import time
+from collections.abc import Callable
 
 from ...device import get_device
 from ...exception import (
@@ -13,9 +14,9 @@ from ...exception import (
     ERROR_CODE_LOCAL_VOICE_CHANGER_INTERFACE_ACTIVE,
     VCClientError,
 )
-from ..audio_device_manager import check_available_sample_rate
-from ..data_types.data_types import VoiceChangerConfiguration, load_audio_settings_json
-from ..voice_changer_const import ConfigFile
+from ..audio_device_manager import check_available_sample_rate, get_audio_input_device, get_audio_output_device
+from ..data_types.data_types import AudioDevice, VoiceChangerConfiguration, load_audio_settings_json
+from ..voice_changer_const import AudioDeviceType, ConfigFile
 
 
 class ConfigurationManager:
@@ -110,24 +111,41 @@ class ConfigurationManager:
                 time.sleep(local_voice_changer_loop_interval_sec * 2)
 
             try:
-                if conf.audio_input_device_index != -1 and conf.audio_input_device_sample_rate != -1:
-                    available = check_available_sample_rate(
-                        conf.audio_input_device_index, conf.audio_input_device_sample_rate, "audioinput"
-                    )
-                    if not available:
-                        raise VCClientError(ERROR_CODE_LOCAL_INPUT_DEVICE_SAMPLE_RATE_CHECK_FAILED)
-                if conf.audio_output_device_index != -1 and conf.audio_output_device_sample_rate != -1:
-                    available = check_available_sample_rate(
-                        conf.audio_output_device_index, conf.audio_output_device_sample_rate, "audiooutput"
-                    )
-                    if not available:
-                        raise VCClientError(ERROR_CODE_LOCAL_OUTPUT_DEVICE_SAMPLE_RATE_CHECK_FAILED)
-                if conf.audio_monitor_device_index != -1 and conf.audio_monitor_device_sample_rate != -1:
-                    available = check_available_sample_rate(
-                        conf.audio_monitor_device_index, conf.audio_monitor_device_sample_rate, "audiooutput"
-                    )
-                    if not available:
-                        raise VCClientError(ERROR_CODE_LOCAL_MONITOR_DEVICE_SAMPLE_RATE_CHECK_FAILED)
+                stream_checks: tuple[
+                    tuple[int, int, AudioDeviceType, Callable[[int], AudioDevice | None], bool, int],
+                    ...,
+                ] = (
+                    (
+                        conf.audio_input_device_index,
+                        conf.audio_input_device_sample_rate,
+                        "audioinput",
+                        get_audio_input_device,
+                        conf.audio_input_wasapi_exclusive,
+                        ERROR_CODE_LOCAL_INPUT_DEVICE_SAMPLE_RATE_CHECK_FAILED,
+                    ),
+                    (
+                        conf.audio_output_device_index,
+                        conf.audio_output_device_sample_rate,
+                        "audiooutput",
+                        get_audio_output_device,
+                        conf.audio_output_wasapi_exclusive,
+                        ERROR_CODE_LOCAL_OUTPUT_DEVICE_SAMPLE_RATE_CHECK_FAILED,
+                    ),
+                    (
+                        conf.audio_monitor_device_index,
+                        conf.audio_monitor_device_sample_rate,
+                        "audiooutput",
+                        get_audio_output_device,
+                        conf.audio_monitor_wasapi_exclusive,
+                        ERROR_CODE_LOCAL_MONITOR_DEVICE_SAMPLE_RATE_CHECK_FAILED,
+                    ),
+                )
+                for device_index, sample_rate, device_type, lookup, want_exclusive, error_code in stream_checks:
+                    if device_index != -1 and sample_rate != -1:
+                        device = lookup(device_index)
+                        exclusive = device is not None and device.uses_wasapi_exclusive(want_exclusive)
+                        if not check_available_sample_rate(device_index, sample_rate, device_type, exclusive=exclusive):
+                            raise VCClientError(error_code)
             finally:
                 if active_flag:
                     local_voice_changer_interface.setup()

@@ -186,7 +186,7 @@ def session_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generator[tu
     )
     monkeypatch.setattr(
         "vcclient.voice_changer.voice_change_manager.local_voice_changer_interface.get_default_sample_rate",
-        lambda idx, kind: 44100.0 if idx == 3 else 48000.0,
+        lambda idx, kind, *, exclusive=False: 44100.0 if idx == 3 else 48000.0,
     )
 
     session_manager.reset_session_state()

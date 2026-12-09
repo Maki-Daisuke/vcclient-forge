@@ -1,7 +1,13 @@
 import json
 
+import pytest
+
 from vcclient.voice_changer.configuration_manager.configuration_manager import ConfigurationManager
-from vcclient.voice_changer.data_types.data_types import VoiceChangerConfiguration
+from vcclient.voice_changer.data_types.data_types import (
+    AudioDevice,
+    VoiceChangerConfiguration,
+    load_audio_settings_json,
+)
 
 
 def test_transient_states_excluded_from_saved_config(tmp_path, monkeypatch):
@@ -167,3 +173,102 @@ def test_api_put_settings_accepts_legacy_removed_fields(tmp_path, monkeypatch):
     assert put_res.status_code == 200
     assert "wasapi_exclusive_enabled" not in put_res.json()
     assert put_res.json()["audio_input_wasapi_exclusive"] is False
+
+
+@pytest.mark.parametrize(
+    ("raw_payload", "expected"),
+    [
+        ({"wasapi_exclusive_enabled": None}, False),
+        ({"wasapi_exclusive_enabled": None, "wasapi_exclude_emabled": True}, True),
+    ],
+)
+def test_load_audio_settings_json_skips_none_legacy_exclusive(raw_payload: dict[str, object], expected: bool) -> None:
+    loaded = load_audio_settings_json(json.dumps(raw_payload))
+    conf = VoiceChangerConfiguration.model_validate(loaded)
+    assert conf.audio_input_wasapi_exclusive is expected
+    assert conf.audio_output_wasapi_exclusive is expected
+    assert conf.audio_monitor_wasapi_exclusive is expected
+
+
+@pytest.mark.parametrize(
+    ("host_api", "expected_exclusive"),
+    [("Windows WASAPI", [True, False, True]), ("MME", [False, False, False])],
+)
+def test_set_configuration_passes_effective_wasapi_exclusive_to_sample_rate_checks(
+    tmp_path, monkeypatch, host_api: str, expected_exclusive: list[bool]
+) -> None:
+    from vcclient.voice_changer import voice_changer_const
+    from vcclient.voice_changer.configuration_manager import configuration_manager as cm_mod
+
+    test_conf_path = tmp_path / "vc_conf.json"
+    monkeypatch.setattr(voice_changer_const, "ConfigFile", test_conf_path)
+    monkeypatch.setattr(cm_mod, "ConfigFile", str(test_conf_path))
+    monkeypatch.setattr(ConfigurationManager, "_instance", None)
+
+    in_dev = AudioDevice(kind="audioinput", index=1, name="Mic", host_api=host_api, default_samplerate=48000)
+    out_dev = AudioDevice(kind="audiooutput", index=2, name="Speaker", host_api=host_api, default_samplerate=48000)
+    mon_dev = AudioDevice(kind="audiooutput", index=3, name="Monitor", host_api=host_api, default_samplerate=48000)
+
+    recorded: list[tuple[int, int, str, bool]] = []
+
+    def fake_check(device_id: int, rate: int, kind: str, *, exclusive: bool = False) -> bool:
+        recorded.append((device_id, rate, kind, exclusive))
+        return True
+
+    monkeypatch.setattr(cm_mod, "get_audio_input_device", lambda idx: in_dev if idx == 1 else None)
+    monkeypatch.setattr(
+        cm_mod, "get_audio_output_device", lambda idx: out_dev if idx == 2 else (mon_dev if idx == 3 else None)
+    )
+    monkeypatch.setattr(cm_mod, "check_available_sample_rate", fake_check)
+
+    cm = ConfigurationManager.get_instance()
+    updated = VoiceChangerConfiguration(
+        audio_input_device_index=1,
+        audio_output_device_index=2,
+        audio_monitor_device_index=3,
+        audio_input_device_sample_rate=48000,
+        audio_output_device_sample_rate=48000,
+        audio_monitor_device_sample_rate=44100,
+        audio_input_wasapi_exclusive=True,
+        audio_output_wasapi_exclusive=False,
+        audio_monitor_wasapi_exclusive=True,
+    )
+    cm.set_voice_changer_configuration(updated)
+
+    assert recorded == [
+        (1, 48000, "audioinput", expected_exclusive[0]),
+        (2, 48000, "audiooutput", expected_exclusive[1]),
+        (3, 44100, "audiooutput", expected_exclusive[2]),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("raw_rates", "expected_rates"),
+    [
+        ((0, 0, 0), (-1, -1, -1)),
+        ((-2, -1, 48000), (-1, -1, 48000)),
+        ((44100, 96000, 48000), (44100, 96000, 48000)),
+    ],
+)
+def test_load_audio_settings_json_normalizes_nonpositive_sample_rates(
+    raw_rates: tuple[int, int, int],
+    expected_rates: tuple[int, int, int],
+) -> None:
+    payload = {
+        "audio_input_device_sample_rate": raw_rates[0],
+        "audio_output_device_sample_rate": raw_rates[1],
+        "audio_monitor_device_sample_rate": raw_rates[2],
+    }
+    loaded = load_audio_settings_json(json.dumps(payload))
+    conf = VoiceChangerConfiguration.model_validate(loaded)
+    assert (
+        conf.audio_input_device_sample_rate,
+        conf.audio_output_device_sample_rate,
+        conf.audio_monitor_device_sample_rate,
+    ) == expected_rates
+
+
+def test_load_audio_settings_json_does_not_coerce_bool_sample_rate() -> None:
+    loaded = load_audio_settings_json(json.dumps({"audio_input_device_sample_rate": False}))
+    assert isinstance(loaded, dict)
+    assert loaded["audio_input_device_sample_rate"] is False

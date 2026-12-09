@@ -221,12 +221,25 @@ class LocalVoiceChangerInterface(EventEmitter):
         self.output_preroll_needed = True
         self.monitor_preroll_needed = True
 
+        input_audio_device = get_audio_input_device(cfg.audio_input_device_index)
+        output_audio_device = get_audio_output_device(cfg.audio_output_device_index)
+        monitor_audio_device = get_audio_output_device(cfg.audio_monitor_device_index)
+        input_exclusive = input_audio_device is not None and input_audio_device.uses_wasapi_exclusive(
+            cfg.audio_input_wasapi_exclusive
+        )
+        output_exclusive = output_audio_device is not None and output_audio_device.uses_wasapi_exclusive(
+            cfg.audio_output_wasapi_exclusive
+        )
+        monitor_exclusive = monitor_audio_device is not None and monitor_audio_device.uses_wasapi_exclusive(
+            cfg.audio_monitor_wasapi_exclusive
+        )
+
         if cfg.audio_input_device_sample_rate == -1:
             if is_session and self.vc_info.input_sample_rate > 0:
                 self.audio_input_device_sample_rate = self.vc_info.input_sample_rate
             else:
                 self.audio_input_device_sample_rate = get_default_sample_rate(
-                    cfg.audio_input_device_index, "audioinput"
+                    cfg.audio_input_device_index, "audioinput", exclusive=input_exclusive
                 )
         else:
             self.audio_input_device_sample_rate = cfg.audio_input_device_sample_rate
@@ -236,7 +249,7 @@ class LocalVoiceChangerInterface(EventEmitter):
                 self.audio_output_device_sample_rate = self.vc_info.output_sample_rate
             else:
                 self.audio_output_device_sample_rate = get_default_sample_rate(
-                    cfg.audio_output_device_index, "audiooutput"
+                    cfg.audio_output_device_index, "audiooutput", exclusive=output_exclusive
                 )
         else:
             self.audio_output_device_sample_rate = cfg.audio_output_device_sample_rate
@@ -246,7 +259,7 @@ class LocalVoiceChangerInterface(EventEmitter):
                 self.audio_monitor_device_sample_rate = self.vc_info.monitor_sample_rate
             else:
                 self.audio_monitor_device_sample_rate = get_default_sample_rate(
-                    cfg.audio_monitor_device_index, "audiooutput"
+                    cfg.audio_monitor_device_index, "audiooutput", exclusive=monitor_exclusive
                 )
         else:
             self.audio_monitor_device_sample_rate = cfg.audio_monitor_device_sample_rate
@@ -273,29 +286,9 @@ class LocalVoiceChangerInterface(EventEmitter):
         )
         logger.info("block size:%s, %s, %s", self.input_block_size, self.output_block_size, self.monitor_block_size)
 
-        input_audio_device = get_audio_input_device(cfg.audio_input_device_index)
-        if input_audio_device is not None and input_audio_device.uses_wasapi_exclusive(
-            cfg.audio_input_wasapi_exclusive
-        ):
-            self.input_extra_settings = sd.WasapiSettings(exclusive=True)
-        else:
-            self.input_extra_settings = None
-
-        output_audio_device = get_audio_output_device(cfg.audio_output_device_index)
-        if output_audio_device is not None and output_audio_device.uses_wasapi_exclusive(
-            cfg.audio_output_wasapi_exclusive
-        ):
-            self.output_extra_settings = sd.WasapiSettings(exclusive=True)
-        else:
-            self.output_extra_settings = None
-
-        monitor_audio_device = get_audio_output_device(cfg.audio_monitor_device_index)
-        if monitor_audio_device is not None and monitor_audio_device.uses_wasapi_exclusive(
-            cfg.audio_monitor_wasapi_exclusive
-        ):
-            self.monitor_extra_settings = sd.WasapiSettings(exclusive=True)
-        else:
-            self.monitor_extra_settings = None
+        self.input_extra_settings = sd.WasapiSettings(exclusive=True) if input_exclusive else None
+        self.output_extra_settings = sd.WasapiSettings(exclusive=True) if output_exclusive else None
+        self.monitor_extra_settings = sd.WasapiSettings(exclusive=True) if monitor_exclusive else None
 
         if monitor_audio_device is not None:
             self.vc.set_monitor_enable(True)

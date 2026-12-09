@@ -121,9 +121,9 @@ Implemented in [`vcserver_rest_api_models.py`](../backend/vcclient/server/vcserv
 Implemented in [`vcserver_rest_api_settings.py`](../backend/vcclient/server/vcserver_rest_api_settings.py) and [`settings_manager/`](../backend/vcclient/voice_changer/settings_manager/settings_manager.py). Persists `settings/vc_conf.json` without triggering pipelines or audio devices.
 
 - **`GET /api/settings`**: Returns `200 UserSettings` (`ETag`).
-- **`PUT /api/settings`**: Validates domain bounds (`compute_device_id`, positive gains, filter cutoffs/Nyquist, `noise_gate`, `extra_frame_sec`) before atomically writing `settings/vc_conf.json`, and returns `200 UserSettings` (`ETag`). Extra legacy fields are ignored on parse; legacy field aliases are accepted on input.
+- **`PUT /api/settings`**: Validates domain bounds (`compute_device_id`, positive or `-1` sample rates, positive gains, filter cutoffs/Nyquist, `noise_gate`, `extra_frame_sec`) before atomically writing `settings/vc_conf.json`, and returns `200 UserSettings` (`ETag`). Extra legacy fields are ignored on parse; legacy field aliases are accepted on input.
 
-WASAPI uses the same three per-device flags as `SessionSnapshot`. When loading an older settings file, the old global flag supplies the value for each missing or null per-device flag.
+WASAPI uses the same three per-device flags as `SessionSnapshot`. When loading an older settings file, the old global flag supplies the value for each missing or null per-device flag, and any non-positive saved device sample rate (e.g., `0` or `-2`) is normalized to `-1` (Auto) while `PUT /api/settings` keeps validating new requests strictly.
 
 ---
 

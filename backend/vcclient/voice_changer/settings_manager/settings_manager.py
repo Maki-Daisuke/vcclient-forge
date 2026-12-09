@@ -102,6 +102,19 @@ def validate_user_settings(settings: UserSettings) -> None:
             "high_pass_filter_cutoff must be strictly less than low_pass_filter_cutoff.",
         )
 
+    for role, rate in (
+        ("input", settings.audio_input_device_sample_rate),
+        ("output", settings.audio_output_device_sample_rate),
+        ("monitor", settings.audio_monitor_device_sample_rate),
+    ):
+        if rate != -1 and rate <= 0:
+            raise DomainApiError(
+                422,
+                "invalid_audio_device",
+                f"Invalid {role} sample rate {rate}; specify a positive rate or -1 for default.",
+                {"role": role, "sample_rate": rate},
+            )
+
     input_rate = (
         voice_changer_const.CLIENT_AUDIO_SAMPLE_RATE
         if settings.input_mode == "client"

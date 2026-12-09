@@ -465,6 +465,66 @@ def test_settings_validation_etag_and_no_side_effects(
     pipeline_spy.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "field",
+    [
+        "audio_input_device_sample_rate",
+        "audio_output_device_sample_rate",
+        "audio_monitor_device_sample_rate",
+    ],
+)
+@pytest.mark.parametrize("bad_rate", [0, -2])
+def test_settings_rejects_invalid_sample_rates(
+    domain_env: tuple[TestClient, Path, Path],
+    field: str,
+    bad_rate: int,
+) -> None:
+    client, _, _ = domain_env
+    initial = client.get("/api/settings").json()
+    res = client.put("/api/settings", json={**initial, field: bad_rate})
+    assert res.status_code == 422
+    assert res.json()["code"] == "invalid_audio_device"
+
+
+def test_settings_normalizes_legacy_nonpositive_sample_rates_on_read(
+    domain_env: tuple[TestClient, Path, Path],
+) -> None:
+    client, _, config_file = domain_env
+    config_file.parent.mkdir(parents=True, exist_ok=True)
+    config_file.write_text(
+        json.dumps(
+            {
+                "input_mode": "server",
+                "audio_input_device_sample_rate": -2,
+                "audio_output_device_sample_rate": 0,
+                "audio_monitor_device_sample_rate": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    get_res = client.get("/api/settings")
+    assert get_res.status_code == 200
+    body = get_res.json()
+    assert body["audio_input_device_sample_rate"] == -1
+    assert body["audio_output_device_sample_rate"] == -1
+    assert body["audio_monitor_device_sample_rate"] == -1
+
+    put_res = client.put(
+        "/api/settings",
+        json={**body, "input_mode": "client"},
+        headers={"If-Match": get_res.headers["ETag"]},
+    )
+    assert put_res.status_code == 200
+    updated = put_res.json()
+    assert updated["input_mode"] == "client"
+    assert updated["audio_input_device_sample_rate"] == -1
+    assert updated["audio_output_device_sample_rate"] == -1
+    assert updated["audio_monitor_device_sample_rate"] == -1
+    persisted = json.loads(config_file.read_text(encoding="utf-8"))
+    assert persisted["audio_output_device_sample_rate"] == -1
+
+
 def test_voice_changer_uses_model_catalog_nanoid(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import json
     import time

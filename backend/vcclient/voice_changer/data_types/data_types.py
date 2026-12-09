@@ -27,16 +27,25 @@ class AudioDevice(BaseModel):
 
 
 def load_audio_settings_json(text: str) -> object:
-    """Translate the old global WASAPI flag when reading a settings file."""
+    """Normalize legacy WASAPI flags and invalid sample rates when reading a settings file."""
     data = json.loads(text)
     if isinstance(data, dict):
-        legacy_exclusive = data.get(
-            "wasapi_exclusive_enabled", data.get("wasapi_exclude_emabled", data.get("wasapi_exclusive", False))
+        legacy_exclusive = next(
+            (
+                data[key]
+                for key in ("wasapi_exclusive_enabled", "wasapi_exclude_emabled", "wasapi_exclusive")
+                if data.get(key) is not None
+            ),
+            False,
         )
         for role in ("input", "output", "monitor"):
             field = f"audio_{role}_wasapi_exclusive"
             if data.get(field) is None:
                 data[field] = legacy_exclusive
+            rate_field = f"audio_{role}_device_sample_rate"
+            rate = data.get(rate_field)
+            if isinstance(rate, int) and not isinstance(rate, bool) and rate <= 0:
+                data[rate_field] = -1
     return data
 
 
