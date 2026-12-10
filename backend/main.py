@@ -114,6 +114,10 @@ def start_server(
         signal.signal(signal.SIGBREAK, handle_shutdown_signal)
 
     init_logger()
+    from vcclient.process_priority import disable_power_throttling, set_above_normal_priority
+
+    disable_power_throttling()
+    set_above_normal_priority()
     logger.info("VCClient Forge v%s", VERSION)
     print(f"VCClient Forge v{VERSION}", flush=True)
 

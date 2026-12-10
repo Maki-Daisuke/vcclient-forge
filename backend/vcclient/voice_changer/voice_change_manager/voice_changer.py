@@ -10,6 +10,7 @@ from scipy import signal
 from scipy.io import wavfile
 
 from vcclient.logger import logger
+from vcclient.process_priority import realtime_audio_thread
 
 from ...const import SERVER_IO_RECORDING_FILE_OUT
 from ...exception import (
@@ -564,42 +565,43 @@ class VoiceChanger(EventEmitter):
             raise e
 
     def convert_chunk_bulk_internal(self) -> None:
-        if isinstance(self.vc_pipeline, RVCPipeline):
-            self.vc_pipeline.apply_faiss_thread_count()
-        silent_input_samples = 0
-        monitor_silent_input_samples = 0
-        while True:
-            try:
-                if self.vc_info.bulk_process_start_flag is False:
-                    logger.debug("bulk conversion process awared the stop operation.")
-                    self.convert_chunk_bulk_queue_in = Queue()
-                    self.convert_chunk_bulk_queue_out = Queue()
-                    self.convert_chunk_bulk_queue_monitor = Queue()
-                    return None
-                w = self.convert_chunk_bulk_queue_in.get(timeout=0.5)
-                converted, converted_for_monitor = self.convert_chunk(w)
-                silence_delay_samples = round(self.input_sample_rate * SILENCE_SKIP_DELAY_SEC)
-                if np.any(converted):
-                    silent_input_samples = 0
-                    self.convert_chunk_bulk_queue_out.put(converted)
-                else:
-                    if silent_input_samples < silence_delay_samples:
+        with realtime_audio_thread():
+            if isinstance(self.vc_pipeline, RVCPipeline):
+                self.vc_pipeline.apply_faiss_thread_count()
+            silent_input_samples = 0
+            monitor_silent_input_samples = 0
+            while True:
+                try:
+                    if self.vc_info.bulk_process_start_flag is False:
+                        logger.debug("bulk conversion process awared the stop operation.")
+                        self.convert_chunk_bulk_queue_in = Queue()
+                        self.convert_chunk_bulk_queue_out = Queue()
+                        self.convert_chunk_bulk_queue_monitor = Queue()
+                        return None
+                    w = self.convert_chunk_bulk_queue_in.get(timeout=0.5)
+                    converted, converted_for_monitor = self.convert_chunk(w)
+                    silence_delay_samples = round(self.input_sample_rate * SILENCE_SKIP_DELAY_SEC)
+                    if np.any(converted):
+                        silent_input_samples = 0
                         self.convert_chunk_bulk_queue_out.put(converted)
-                    silent_input_samples += len(w)
+                    else:
+                        if silent_input_samples < silence_delay_samples:
+                            self.convert_chunk_bulk_queue_out.put(converted)
+                        silent_input_samples += len(w)
 
-                if converted_for_monitor is None:
-                    monitor_silent_input_samples = 0
-                elif np.any(converted_for_monitor):
-                    monitor_silent_input_samples = 0
-                    self.convert_chunk_bulk_queue_monitor.put(converted_for_monitor)
-                else:
-                    if monitor_silent_input_samples < silence_delay_samples:
+                    if converted_for_monitor is None:
+                        monitor_silent_input_samples = 0
+                    elif np.any(converted_for_monitor):
+                        monitor_silent_input_samples = 0
                         self.convert_chunk_bulk_queue_monitor.put(converted_for_monitor)
-                    monitor_silent_input_samples += len(w)
-            except Empty:
-                pass
-            except Exception as e:
-                logger.warning("Failed to convert_chunk_bulk_internal: %s", e, exc_info=True)
+                    else:
+                        if monitor_silent_input_samples < silence_delay_samples:
+                            self.convert_chunk_bulk_queue_monitor.put(converted_for_monitor)
+                        monitor_silent_input_samples += len(w)
+                except Empty:
+                    pass
+                except Exception as e:
+                    logger.warning("Failed to convert_chunk_bulk_internal: %s", e, exc_info=True)
 
     def convert_chunk(self, waveform: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
         """Convert waveform.

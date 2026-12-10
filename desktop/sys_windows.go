@@ -4,10 +4,13 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os/exec"
 	"strconv"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -19,7 +22,22 @@ var (
 	procAllocConsole             = kernel32.NewProc("AllocConsole")
 	procShowWindow               = user32.NewProc("ShowWindow")
 	procGenerateConsoleCtrlEvent = kernel32.NewProc("GenerateConsoleCtrlEvent")
+	procGetCurrentProcess        = kernel32.NewProc("GetCurrentProcess")
+	procSetProcessInformation    = kernel32.NewProc("SetProcessInformation")
 )
+
+const (
+	processPowerThrottlingInfoClass             = 4
+	processPowerThrottlingCurrentVersion        = 1
+	processPowerThrottlingExecutionSpeed        = 0x1
+	processPowerThrottlingIgnoreTimerResolution = 0x4
+)
+
+type processPowerThrottlingState struct {
+	Version     uint32
+	ControlMask uint32
+	StateMask   uint32
+}
 
 // init allocates a console if missing (required for GenerateConsoleCtrlEvent)
 // and immediately hides the console window to keep the GUI clean.
@@ -72,4 +90,35 @@ func stopProcess(cmd *exec.Cmd) error {
 		CreationFlags: windows.CREATE_NO_WINDOW,
 	}
 	return killCmd.Run()
+}
+
+func disablePowerThrottling() error {
+	if err := procGetCurrentProcess.Find(); err != nil {
+		return err
+	}
+	if err := procSetProcessInformation.Find(); err != nil {
+		return err
+	}
+	processHandle, _, _ := procGetCurrentProcess.Call()
+	var errs []error
+	for _, flag := range []uint32{
+		processPowerThrottlingExecutionSpeed,
+		processPowerThrottlingIgnoreTimerResolution,
+	} {
+		state := processPowerThrottlingState{
+			Version:     processPowerThrottlingCurrentVersion,
+			ControlMask: flag,
+			StateMask:   0,
+		}
+		r1, _, callErr := procSetProcessInformation.Call(
+			processHandle,
+			uintptr(processPowerThrottlingInfoClass),
+			uintptr(unsafe.Pointer(&state)),
+			unsafe.Sizeof(state),
+		)
+		if r1 == 0 {
+			errs = append(errs, fmt.Errorf("SetProcessInformation(mask=0x%x): %w", flag, callErr))
+		}
+	}
+	return errors.Join(errs...)
 }

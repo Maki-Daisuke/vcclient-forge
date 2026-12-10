@@ -52,6 +52,10 @@ func enableZoomKeys(window *application.WebviewWindow) {
 }
 
 func main() {
+	if err := disablePowerThrottling(); err != nil {
+		log.Printf("Warning: failed to disable power throttling: %v", err)
+	}
+
 	var (
 		cleanupMu sync.Mutex
 		cleanup   func()

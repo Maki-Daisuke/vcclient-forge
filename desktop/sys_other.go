@@ -44,3 +44,7 @@ func stopProcess(cmd *exec.Cmd) error {
 		return err
 	}
 }
+
+func disablePowerThrottling() error {
+	return nil
+}

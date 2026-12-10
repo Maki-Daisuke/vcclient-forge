@@ -17,3 +17,9 @@ func TestResolveBackendCommand(t *testing.T) {
 		t.Errorf("expected non-empty directory")
 	}
 }
+
+func TestDisablePowerThrottling(t *testing.T) {
+	if err := disablePowerThrottling(); err != nil {
+		t.Fatalf("disablePowerThrottling failed: %v", err)
+	}
+}
