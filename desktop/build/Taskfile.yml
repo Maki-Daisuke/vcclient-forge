@@ -16,14 +16,28 @@ tasks:
     cmds:
       - wails3 generate bindings -ts -clean=true
 
+  install:frontend:
+    summary: Installs locked frontend dependencies when missing or outdated
+    internal: true
+    dir: frontend
+    run: once
+    method: timestamp
+    sources:
+      - package.json
+      - package-lock.json
+    generates:
+      - node_modules/.package-lock.json
+    cmds:
+      - npm ci --prefer-offline
+
   build:frontend:
     summary: Builds the Vite frontend
     dir: frontend
     run: once
     deps:
       - task: generate:bindings
+      - task: install:frontend
     cmds:
-      - npm ci --prefer-offline
       - npm run build
 
   dev:frontend:
