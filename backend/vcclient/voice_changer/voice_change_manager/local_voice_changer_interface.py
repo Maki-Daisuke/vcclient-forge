@@ -68,6 +68,7 @@ class LocalVoiceChangerInterface(EventEmitter):
         self.local_voice_changer_enabled = False
         self.lifecycle_lock = RLock()
         self.stream_running = False
+        self.input_channels: int | None = None
         self.out_queue = Queue()
         self.monitor_queue = Queue()
         self.waveform_rest_output = np.array([], dtype=np.float32)
@@ -165,7 +166,7 @@ class LocalVoiceChangerInterface(EventEmitter):
             return (snap, True)
         return (ConfigurationManager.get_instance().get_voice_changer_configuration(), False)
 
-    def start(self) -> None:
+    def start(self, *, input_channels: int | None = None) -> None:
         with self.lifecycle_lock:
             cfg, is_session = self._get_active_config()
             if not is_session:
@@ -173,6 +174,7 @@ class LocalVoiceChangerInterface(EventEmitter):
                     raise VCClientError(ERROR_CODE_AUDIO_INPUT_DEVICE_NOT_SELECTED)
                 if cfg.audio_output_device_index == -1:
                     raise VCClientError(ERROR_CODE_AUDIO_OUTPUT_DEVICE_NOT_SELECTED)
+            self.input_channels = input_channels
             self.local_voice_changer_enabled = True
 
     def stop(self) -> None:
@@ -221,12 +223,25 @@ class LocalVoiceChangerInterface(EventEmitter):
         self.output_preroll_needed = True
         self.monitor_preroll_needed = True
 
+        input_audio_device = get_audio_input_device(cfg.audio_input_device_index)
+        output_audio_device = get_audio_output_device(cfg.audio_output_device_index)
+        monitor_audio_device = get_audio_output_device(cfg.audio_monitor_device_index)
+        input_exclusive = input_audio_device is not None and input_audio_device.uses_wasapi_exclusive(
+            cfg.audio_input_wasapi_exclusive
+        )
+        output_exclusive = output_audio_device is not None and output_audio_device.uses_wasapi_exclusive(
+            cfg.audio_output_wasapi_exclusive
+        )
+        monitor_exclusive = monitor_audio_device is not None and monitor_audio_device.uses_wasapi_exclusive(
+            cfg.audio_monitor_wasapi_exclusive
+        )
+
         if cfg.audio_input_device_sample_rate == -1:
             if is_session and self.vc_info.input_sample_rate > 0:
                 self.audio_input_device_sample_rate = self.vc_info.input_sample_rate
             else:
                 self.audio_input_device_sample_rate = get_default_sample_rate(
-                    cfg.audio_input_device_index, "audioinput"
+                    cfg.audio_input_device_index, "audioinput", exclusive=input_exclusive
                 )
         else:
             self.audio_input_device_sample_rate = cfg.audio_input_device_sample_rate
@@ -236,7 +251,7 @@ class LocalVoiceChangerInterface(EventEmitter):
                 self.audio_output_device_sample_rate = self.vc_info.output_sample_rate
             else:
                 self.audio_output_device_sample_rate = get_default_sample_rate(
-                    cfg.audio_output_device_index, "audiooutput"
+                    cfg.audio_output_device_index, "audiooutput", exclusive=output_exclusive
                 )
         else:
             self.audio_output_device_sample_rate = cfg.audio_output_device_sample_rate
@@ -246,7 +261,7 @@ class LocalVoiceChangerInterface(EventEmitter):
                 self.audio_monitor_device_sample_rate = self.vc_info.monitor_sample_rate
             else:
                 self.audio_monitor_device_sample_rate = get_default_sample_rate(
-                    cfg.audio_monitor_device_index, "audiooutput"
+                    cfg.audio_monitor_device_index, "audiooutput", exclusive=monitor_exclusive
                 )
         else:
             self.audio_monitor_device_sample_rate = cfg.audio_monitor_device_sample_rate
@@ -273,26 +288,9 @@ class LocalVoiceChangerInterface(EventEmitter):
         )
         logger.info("block size:%s, %s, %s", self.input_block_size, self.output_block_size, self.monitor_block_size)
 
-        exclusive_mode = cfg.wasapi_exclusive_enabled
-        logger.info("wasapi_exclusive_enabled:%s", exclusive_mode)
-
-        input_audio_device = get_audio_input_device(cfg.audio_input_device_index)
-        if input_audio_device is not None and "WASAPI" in input_audio_device.host_api and exclusive_mode is True:
-            self.input_extra_settings = sd.WasapiSettings(exclusive=True)
-        else:
-            self.input_extra_settings = None
-
-        output_audio_device = get_audio_output_device(cfg.audio_output_device_index)
-        if output_audio_device is not None and "WASAPI" in output_audio_device.host_api and exclusive_mode is True:
-            self.output_extra_settings = sd.WasapiSettings(exclusive=True)
-        else:
-            self.output_extra_settings = None
-
-        monitor_audio_device = get_audio_output_device(cfg.audio_monitor_device_index)
-        if monitor_audio_device is not None and "WASAPI" in monitor_audio_device.host_api and exclusive_mode is True:
-            self.monitor_extra_settings = sd.WasapiSettings(exclusive=True)
-        else:
-            self.monitor_extra_settings = None
+        self.input_extra_settings = sd.WasapiSettings(exclusive=True) if input_exclusive else None
+        self.output_extra_settings = sd.WasapiSettings(exclusive=True) if output_exclusive else None
+        self.monitor_extra_settings = sd.WasapiSettings(exclusive=True) if monitor_exclusive else None
 
         if monitor_audio_device is not None:
             self.vc.set_monitor_enable(True)
@@ -308,6 +306,8 @@ class LocalVoiceChangerInterface(EventEmitter):
             device=cfg.audio_input_device_index,
             callback=self.audio_input_callback,
             samplerate=self.audio_input_device_sample_rate,
+            channels=self.input_channels,
+            dtype="float32",
             blocksize=self.input_block_size,
             extra_settings=self.input_extra_settings,
         ) as input_stream:
@@ -315,6 +315,7 @@ class LocalVoiceChangerInterface(EventEmitter):
                 device=cfg.audio_output_device_index,
                 callback=self.audio_output_callback,
                 samplerate=self.audio_output_device_sample_rate,
+                dtype="float32",
                 blocksize=self.output_block_size,
                 extra_settings=self.output_extra_settings,
             ) as output_stream:
@@ -323,6 +324,7 @@ class LocalVoiceChangerInterface(EventEmitter):
                         device=cfg.audio_monitor_device_index,
                         callback=self.audio_monitor_callback,
                         samplerate=self.audio_monitor_device_sample_rate,
+                        dtype="float32",
                         blocksize=self.monitor_block_size,
                         extra_settings=self.monitor_extra_settings,
                     ) as monitor_stream:
@@ -395,7 +397,7 @@ class LocalVoiceChangerInterface(EventEmitter):
         cfg, is_session = self._get_active_config()
         gain = cfg.input_gain if is_session else cfg.audio_input_device_gain
         try:
-            indata = indata[:, 0].copy()
+            indata = indata[:, cfg.audio_input_device_channel - 1].copy()
             indata = indata * gain
             if cfg.realtime_output_status_enabled:
                 self.input_volume_calculation_buffer.append(indata)

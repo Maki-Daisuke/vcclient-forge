@@ -24,8 +24,11 @@ test('rescans once while stopped and requires reselection if an index changes id
         },
       });
     }
-    requests.push('get');
-    return route.fulfill({ json: { inputs: inputDevices, outputs: outputDevices } });
+    if (path === '/api/devices/audio') {
+      requests.push('get');
+      return route.fulfill({ json: { inputs: inputDevices, outputs: outputDevices } });
+    }
+    return route.fallback();
   });
   await page.goto('/');
   await openControlSections(page);
@@ -65,7 +68,7 @@ test('preserves the selection when device identities do not change', async ({ pa
   await page.getByRole('button', { name: 'デバイス再検出' }).click();
   await reloaded;
   await expect(page.getByRole('button', { name: 'デバイス再検出' })).toBeEnabled();
-  await expect(microphone(page).locator('option:checked')).toHaveText('USB microphone (Windows WASAPI)');
+  await expect(microphone(page).locator('option:checked')).toHaveText('USB microphone (WASAPI・共有)');
   await expect(page.getByRole('button', { name: '開始', exact: true })).toHaveAttribute('aria-disabled', 'false');
   expect(state.writes).toHaveLength(0);
 });
@@ -95,7 +98,7 @@ test('allows explicitly choosing a new device that reused the old index', async 
   await page.getByRole('button', { name: 'デバイス再検出' }).click();
   await expect(microphone(page).locator('option:checked')).toHaveText('未選択');
   await microphone(page).selectOption('8');
-  await expect(microphone(page).locator('option:checked')).toHaveText('Replacement microphone (Windows WASAPI)');
+  await expect(microphone(page).locator('option:checked')).toHaveText('Replacement microphone (WASAPI・共有)');
   await expect(page.getByRole('button', { name: '開始', exact: true })).toHaveAttribute('aria-disabled', 'false');
   expect(state.writes).toHaveLength(0);
 });
@@ -207,17 +210,19 @@ test('matches sparse IDs and uses output devices for the monitor without request
   }));
   await page.goto('/');
   await openControlSections(page);
-  await expect(microphone(page).locator('option:checked')).toHaveText('USB microphone (Windows WASAPI)');
+  await expect(microphone(page).locator('option:checked')).toHaveText('USB microphone (WASAPI・共有)');
   const dialog = page;
-  await expect(dialog.getByRole('combobox', { name: '入力デバイス（マイク）', exact: true }).locator('option:checked')).toHaveText('USB microphone (Windows WASAPI)');
-  await expect(dialog.getByRole('combobox', { name: '出力デバイス（スピーカー）', exact: true }).locator('option:checked')).toHaveText('USB speakers (Windows WASAPI)');
-  await expect(dialog.getByRole('combobox', { name: 'モニター用出力デバイス（スピーカー）', exact: true }).locator('option:checked')).toHaveText('Monitor headphones (Windows WASAPI)');
+  await expect(dialog.getByRole('combobox', { name: '入力デバイス（マイク）', exact: true }).locator('option:checked')).toHaveText('USB microphone (WASAPI・共有)');
+  await expect(dialog.getByRole('combobox', { name: '出力デバイス（スピーカー）', exact: true }).locator('option:checked')).toHaveText('USB speakers (WASAPI・共有)');
+  await expect(dialog.getByRole('combobox', { name: 'モニター用出力デバイス（スピーカー）', exact: true }).locator('option:checked')).toHaveText('Monitor headphones (WASAPI・共有)');
   for (const field of await dialog.locator('.device-row select').all()) {
     if (await field.getAttribute('aria-label')) await expect(field).toBeDisabled();
     else await expect(field).toBeEnabled();
   }
   expect(requests.length).toBeGreaterThanOrEqual(5);
-  expect(requests.every(({ path, search }) => path !== '/api/devices/audio/reload' && (path.endsWith('/icon') || search === ''))).toBe(true);
+  expect(requests.every(({ path, search }) => path !== '/api/devices/audio/reload'
+    && (path.endsWith('/icon') || path === '/api/devices/audio/inputs/8/formats'
+      || /^\/api\/devices\/audio\/outputs\/(11|25)\/rates$/.test(path) || search === ''))).toBe(true);
 });
 
 test('missing and empty device lists retain configured IDs instead of selecting another device', async ({ page }) => {
@@ -259,7 +264,7 @@ test('slow device lists do not block settings, time out, and recover on reload',
   await expect(microphone(page)).toContainText('一覧を取得できません');
   await page.unroute('**/api/devices/audio');
   await page.getByRole('button', { name: '再読み込み', exact: true }).click();
-  await expect(microphone(page).locator('option:checked')).toHaveText('USB microphone (Windows WASAPI)');
+  await expect(microphone(page).locator('option:checked')).toHaveText('USB microphone (WASAPI・共有)');
 });
 
 for (const invalid of [

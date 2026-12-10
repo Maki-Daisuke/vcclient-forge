@@ -14,6 +14,7 @@ ModuleDir = Path("modules")
 SLOT_PARAM_FILE = "params.json"
 MAX_SLOT_INDEX = 199
 GET_GPU_DEVICE_ID_IS_NOT_AVAILABLE = -100
+CLIENT_AUDIO_SAMPLE_RATE = 48000
 
 OpenVinoCacheDir = Path(tempfile.gettempdir()) / "vcclient" / "openvino_cache"
 OpenVinoCacheDir.mkdir(parents=True, exist_ok=True)

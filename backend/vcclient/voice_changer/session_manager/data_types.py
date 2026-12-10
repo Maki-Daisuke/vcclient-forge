@@ -18,12 +18,15 @@ LOCKED_SESSION_FIELDS: tuple[str, ...] = (
     "compute_device_id",
     "input_mode",
     "audio_input_device_index",
+    "audio_input_device_channel",
     "audio_output_device_index",
     "audio_monitor_device_index",
     "audio_input_device_sample_rate",
     "audio_output_device_sample_rate",
     "audio_monitor_device_sample_rate",
-    "wasapi_exclusive_enabled",
+    "audio_input_wasapi_exclusive",
+    "audio_output_wasapi_exclusive",
+    "audio_monitor_wasapi_exclusive",
 )
 
 
@@ -47,15 +50,15 @@ class SessionSnapshot(BaseModel):
         validation_alias=AliasChoices("input_mode", "voice_changer_input_mode"),
     )
     audio_input_device_index: int = -1
+    audio_input_device_channel: int = Field(default=1, ge=1)
     audio_output_device_index: int = -1
     audio_monitor_device_index: int = -1
     audio_input_device_sample_rate: int = -1
     audio_output_device_sample_rate: int = -1
     audio_monitor_device_sample_rate: int = -1
-    wasapi_exclusive_enabled: bool = Field(
-        default=False,
-        validation_alias=AliasChoices("wasapi_exclusive_enabled", "wasapi_exclude_emabled", "wasapi_exclusive"),
-    )
+    audio_input_wasapi_exclusive: bool = False
+    audio_output_wasapi_exclusive: bool = False
+    audio_monitor_wasapi_exclusive: bool = False
     input_gain: float = Field(
         default=2.0,
         validation_alias=AliasChoices("input_gain", "audio_input_device_gain"),

@@ -60,13 +60,16 @@ function parseSettingsFields(config: Record<string, unknown>): ConfigurationSnap
     inputGain: numeric(config.input_gain),
     outputGain: numeric(config.output_gain),
     inputDevice: numeric(config.audio_input_device_index),
+    inputDeviceChannel: numeric(config.audio_input_device_channel) ?? 1,
     outputDevice: numeric(config.audio_output_device_index),
     monitorDevice: numeric(config.audio_monitor_device_index),
     inputDeviceRate: numeric(config.audio_input_device_sample_rate),
     outputDeviceRate: numeric(config.audio_output_device_sample_rate),
     monitorDeviceRate: numeric(config.audio_monitor_device_sample_rate),
     gpuDevice: numeric(config.compute_device_id),
-    wasapiExclusive: boolean(config.wasapi_exclusive_enabled),
+    inputDeviceExclusive: boolean(config.audio_input_wasapi_exclusive) ?? false,
+    outputDeviceExclusive: boolean(config.audio_output_wasapi_exclusive) ?? false,
+    monitorDeviceExclusive: boolean(config.audio_monitor_wasapi_exclusive) ?? false,
     highPassEnabled: boolean(config.enable_high_pass_filter),
     highPassCutoff: numeric(config.high_pass_filter_cutoff),
     lowPassEnabled: boolean(config.enable_low_pass_filter),
@@ -370,7 +373,9 @@ function parseDevices(value: unknown): AudioDevice[] {
     ids.add(id);
     if (typeof device.name !== 'string' || !device.name.trim()) invalidResponse();
     if (typeof device.host_api !== 'string') invalidResponse();
-    return { id, name: device.name, host: device.host_api };
+    const maxInputChannels = numeric(device.max_input_channels) ?? 1;
+    if (!Number.isSafeInteger(maxInputChannels) || maxInputChannels < 0) invalidResponse();
+    return { id, name: device.name, host: device.host_api, maxInputChannels };
   });
 }
 
@@ -380,6 +385,42 @@ export async function loadAudioDevices(signal: AbortSignal, rescan = false): Pro
     : await getJson('/api/devices/audio', signal);
   const response = object(payload);
   return { input: parseDevices(response.inputs), output: parseDevices(response.outputs) };
+}
+
+export interface AudioInputFormat { sampleRate: number; channels: number }
+
+export async function loadAudioInputFormats(
+  deviceId: number, exclusive: boolean, sampleRate: number, signal: AbortSignal,
+): Promise<AudioInputFormat[]> {
+  const query = new URLSearchParams({ exclusive: String(exclusive) });
+  if (sampleRate > 0) query.set('sample_rate', String(sampleRate));
+  const data = await getJson(`/api/devices/audio/inputs/${deviceId}/formats?${query}`, signal);
+  if (!Array.isArray(data)) invalidResponse();
+  const rates = new Set<number>();
+  return data.map(item => {
+    const format = object(item);
+    const sampleRate = numeric(format.sample_rate);
+    const channels = numeric(format.channels);
+    if (sampleRate === null || channels === null || !Number.isSafeInteger(sampleRate) || sampleRate < 1
+      || !Number.isSafeInteger(channels) || channels < 1 || rates.has(sampleRate)) invalidResponse();
+    rates.add(sampleRate);
+    return { sampleRate, channels };
+  });
+}
+
+export async function loadAudioOutputRates(
+  deviceId: number, exclusive: boolean, sampleRate: number, signal: AbortSignal,
+): Promise<number[]> {
+  const query = new URLSearchParams({ exclusive: String(exclusive) });
+  if (sampleRate > 0) query.set('sample_rate', String(sampleRate));
+  const data = await getJson(`/api/devices/audio/outputs/${deviceId}/rates?${query}`, signal);
+  if (!Array.isArray(data)) invalidResponse();
+  const rates = data.map(value => {
+    const rate = numeric(value);
+    if (rate === null || !Number.isSafeInteger(rate) || rate < 1) invalidResponse();
+    return rate;
+  });
+  return [...new Set(rates)].sort((a, b) => a - b);
 }
 
 export interface ComputeDevice { id: number; name: string }
@@ -412,13 +453,16 @@ const settingsEditFields: Partial<Record<keyof ConfigurationEdits, string>> = {
   currentModelId: 'model_id',
   inputMode: 'input_mode',
   inputDevice: 'audio_input_device_index',
+  inputDeviceChannel: 'audio_input_device_channel',
   outputDevice: 'audio_output_device_index',
   monitorDevice: 'audio_monitor_device_index',
   inputDeviceRate: 'audio_input_device_sample_rate',
   outputDeviceRate: 'audio_output_device_sample_rate',
   monitorDeviceRate: 'audio_monitor_device_sample_rate',
   gpuDevice: 'compute_device_id',
-  wasapiExclusive: 'wasapi_exclusive_enabled',
+  inputDeviceExclusive: 'audio_input_wasapi_exclusive',
+  outputDeviceExclusive: 'audio_output_wasapi_exclusive',
+  monitorDeviceExclusive: 'audio_monitor_wasapi_exclusive',
   extraSeconds: 'extra_frame_sec',
   ioAnalysisEnabled: 'realtime_output_status_enabled',
   processAnalysisEnabled: 'realtime_process_status_enabled',

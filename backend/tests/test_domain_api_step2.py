@@ -192,7 +192,10 @@ def test_legacy_slot_and_config_migration(domain_env: tuple[TestClient, Path, Pa
     assert settings_body["model_id"] == second["id"]
     assert settings_body["input_mode"] == "server"
     assert settings_body["compute_device_id"] == 1
-    assert settings_body["wasapi_exclusive_enabled"] is True
+    assert "wasapi_exclusive_enabled" not in settings_body
+    assert settings_body["audio_input_wasapi_exclusive"] is True
+    assert settings_body["audio_output_wasapi_exclusive"] is True
+    assert settings_body["audio_monitor_wasapi_exclusive"] is True
     assert settings_body["input_gain"] == 1.5
     assert settings_body["output_gain"] == 0.75
 
@@ -430,6 +433,7 @@ def test_settings_validation_etag_and_no_side_effects(
         "/api/settings",
         json={
             **initial,
+            "input_mode": "server",
             "audio_input_device_sample_rate": 16000,
             "enable_low_pass_filter": True,
             "low_pass_filter_cutoff": 9000,
@@ -440,16 +444,85 @@ def test_settings_validation_etag_and_no_side_effects(
 
     ok_res = client.put(
         "/api/settings",
-        json={**initial, "input_gain": 1.25, "noise_gate": -45.0, "wasapi_exclusive_enabled": True},
+        json={
+            **initial,
+            "input_gain": 1.25,
+            "noise_gate": -45.0,
+            "audio_input_wasapi_exclusive": True,
+            "audio_input_device_sample_rate": 16000,
+            "enable_low_pass_filter": True,
+            "low_pass_filter_cutoff": 9000,
+        },
         headers={"If-Match": etag},
     )
     assert ok_res.status_code == 200
     assert ok_res.headers["ETag"] != etag
     assert ok_res.json()["input_gain"] == 1.25
     assert ok_res.json()["noise_gate"] == -45.0
-    assert ok_res.json()["wasapi_exclusive_enabled"] is True
+    assert ok_res.json()["audio_input_wasapi_exclusive"] is True
+    assert ok_res.json()["audio_input_device_sample_rate"] == 16000
     assert config_file.is_file()
     pipeline_spy.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "audio_input_device_sample_rate",
+        "audio_output_device_sample_rate",
+        "audio_monitor_device_sample_rate",
+    ],
+)
+@pytest.mark.parametrize("bad_rate", [0, -2])
+def test_settings_rejects_invalid_sample_rates(
+    domain_env: tuple[TestClient, Path, Path],
+    field: str,
+    bad_rate: int,
+) -> None:
+    client, _, _ = domain_env
+    initial = client.get("/api/settings").json()
+    res = client.put("/api/settings", json={**initial, field: bad_rate})
+    assert res.status_code == 422
+    assert res.json()["code"] == "invalid_audio_device"
+
+
+def test_settings_normalizes_legacy_nonpositive_sample_rates_on_read(
+    domain_env: tuple[TestClient, Path, Path],
+) -> None:
+    client, _, config_file = domain_env
+    config_file.parent.mkdir(parents=True, exist_ok=True)
+    config_file.write_text(
+        json.dumps(
+            {
+                "input_mode": "server",
+                "audio_input_device_sample_rate": -2,
+                "audio_output_device_sample_rate": 0,
+                "audio_monitor_device_sample_rate": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    get_res = client.get("/api/settings")
+    assert get_res.status_code == 200
+    body = get_res.json()
+    assert body["audio_input_device_sample_rate"] == -1
+    assert body["audio_output_device_sample_rate"] == -1
+    assert body["audio_monitor_device_sample_rate"] == -1
+
+    put_res = client.put(
+        "/api/settings",
+        json={**body, "input_mode": "client"},
+        headers={"If-Match": get_res.headers["ETag"]},
+    )
+    assert put_res.status_code == 200
+    updated = put_res.json()
+    assert updated["input_mode"] == "client"
+    assert updated["audio_input_device_sample_rate"] == -1
+    assert updated["audio_output_device_sample_rate"] == -1
+    assert updated["audio_monitor_device_sample_rate"] == -1
+    persisted = json.loads(config_file.read_text(encoding="utf-8"))
+    assert persisted["audio_output_device_sample_rate"] == -1
 
 
 def test_voice_changer_uses_model_catalog_nanoid(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -687,7 +760,7 @@ def test_user_settings_and_voice_changer_configuration_roundtrip_and_delete_pres
         compute_device_id=3,
         input_gain=7.0,
         output_gain=1.5,
-        wasapi_exclusive_enabled=True,
+        audio_input_wasapi_exclusive=True,
     )
     for conf in (
         VoiceChangerConfiguration.model_validate(user_settings.model_dump()),
@@ -698,7 +771,7 @@ def test_user_settings_and_voice_changer_configuration_roundtrip_and_delete_pres
         assert conf.gpu_device_id_int == 3
         assert conf.audio_input_device_gain == 7.0
         assert conf.audio_output_device_gain == 1.5
-        assert conf.wasapi_exclusive_enabled is True
+        assert conf.audio_input_wasapi_exclusive is True
 
     vc_conf = VoiceChangerConfiguration(
         model_id="test_model_id",
@@ -706,7 +779,7 @@ def test_user_settings_and_voice_changer_configuration_roundtrip_and_delete_pres
         gpu_device_id_int=3,
         audio_input_device_gain=7.0,
         audio_output_device_gain=1.5,
-        wasapi_exclusive_enabled=True,
+        audio_input_wasapi_exclusive=True,
     )
     for rt_settings in (
         UserSettings.model_validate(vc_conf.model_dump()),
@@ -717,7 +790,7 @@ def test_user_settings_and_voice_changer_configuration_roundtrip_and_delete_pres
         assert rt_settings.compute_device_id == 3
         assert rt_settings.input_gain == 7.0
         assert rt_settings.output_gain == 1.5
-        assert rt_settings.wasapi_exclusive_enabled is True
+        assert rt_settings.audio_input_wasapi_exclusive is True
 
     # 2. Deleting selected model preserves existing VoiceChangerConfiguration fields and keys on reload
     model_dir = tmp_path / "model_dir"
@@ -773,7 +846,7 @@ def test_user_settings_and_voice_changer_configuration_roundtrip_and_delete_pres
         gpu_device_id_int=3,
         audio_input_device_gain=7.0,
         audio_output_device_gain=1.5,
-        wasapi_exclusive_enabled=True,
+        audio_input_wasapi_exclusive=True,
     )
     config_file.write_text(persisted_conf.model_dump_json(indent=4), encoding="utf-8")
 
@@ -787,7 +860,7 @@ def test_user_settings_and_voice_changer_configuration_roundtrip_and_delete_pres
     assert raw_after["gpu_device_id_int"] == 3
     assert raw_after["audio_input_device_gain"] == 7.0
     assert raw_after["audio_output_device_gain"] == 1.5
-    assert raw_after["wasapi_exclusive_enabled"] is True
+    assert raw_after["audio_input_wasapi_exclusive"] is True
 
     ConfigurationManager._instance = None
     reloaded = ConfigurationManager.get_instance().get_voice_changer_configuration()
@@ -796,4 +869,4 @@ def test_user_settings_and_voice_changer_configuration_roundtrip_and_delete_pres
     assert reloaded.gpu_device_id_int == 3
     assert reloaded.audio_input_device_gain == 7.0
     assert reloaded.audio_output_device_gain == 1.5
-    assert reloaded.wasapi_exclusive_enabled is True
+    assert reloaded.audio_input_wasapi_exclusive is True

@@ -78,8 +78,8 @@ test('existing configuration and selected model values populate controls without
   await expect(page.getByRole('slider', { name: 'Extraフレーム（秒）', exact: true })).toHaveAttribute('aria-valuetext', '0.68 s');
   await expect(page.getByRole('slider', { name: 'Extraフレーム（秒）', exact: true })).toBeEnabled();
   await expect(page.getByRole('radio', { name: 'サーバーモード' })).toBeChecked();
-  await expect(page.getByRole('combobox', { name: '入力デバイス（マイク）', exact: true })).toContainText('USB microphone (Windows WASAPI)');
-  await expect(page.getByRole('combobox', { name: '出力デバイス（スピーカー）', exact: true })).toContainText('USB speakers (Windows WASAPI)');
+  await expect(page.getByRole('combobox', { name: '入力デバイス（マイク）', exact: true })).toContainText('USB microphone (WASAPI・共有)');
+  await expect(page.getByRole('combobox', { name: '出力デバイス（スピーカー）', exact: true })).toContainText('USB speakers (WASAPI・共有)');
   await expect(page.getByRole('combobox', { name: 'モニター用出力デバイス（スピーカー）', exact: true })).toContainText('未選択');
   await expect(page.getByRole('combobox', { name: '優先デバイス', exact: true })).toHaveValue('2');
   await expect(page.getByRole('combobox', { name: '優先デバイス', exact: true }).locator('option:checked')).toHaveText('[DirectML] Test GPU');

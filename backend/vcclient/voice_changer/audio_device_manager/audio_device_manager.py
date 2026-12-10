@@ -11,13 +11,15 @@ import numpy as np
 from vcclient.logger import logger
 
 from ...exception import ERROR_CODE_LOCAL_AUDIO_DEVICE_QUERY_FAILED, VCClientError
-from ..data_types.data_types import AudioDevice
+from ..data_types.data_types import AudioDevice, AudioInputFormat
+from ..sounddevice_loader import is_port_audio_error
 from ..sounddevice_loader import sounddevice as sd
 from ..voice_changer_const import AudioDeviceType
 
 _worker_init_lock = threading.Lock()
 _worker_queue: queue.Queue[tuple[Callable[[], Any], concurrent.futures.Future[Any]]] = queue.Queue()
 _worker_thread: threading.Thread | None = None
+_SAMPLE_RATE_CANDIDATES = (48000, 44100, 16000, 24000, 32000, 88200, 96000, 176400, 192000)
 
 
 def _audio_device_worker_loop() -> None:
@@ -96,11 +98,64 @@ def _list_device() -> tuple[list[AudioDevice], list[AudioDevice]]:
     return run_on_audio_device_thread(_do_list)
 
 
+def _candidate_sample_rates(device: AudioDevice, sample_rate: int | None, first_supported: bool) -> list[int]:
+    default_rates = (round(device.default_samplerate), *_SAMPLE_RATE_CANDIDATES)
+    rates = (sample_rate,) if first_supported and sample_rate is not None else (*default_rates, sample_rate)
+    return [rate for rate in dict.fromkeys(rates) if rate is not None and rate > 0]
+
+
+def probe_input_formats(
+    device: AudioDevice, sample_rate: int | None, *, exclusive: bool, first_supported: bool = False
+) -> list[AudioInputFormat]:
+    def probe() -> list[AudioInputFormat]:
+        extra_settings = sd.WasapiSettings(exclusive=True) if device.uses_wasapi_exclusive(exclusive) else None
+        formats = []
+        for rate in _candidate_sample_rates(device, sample_rate, first_supported):
+            for channels in range(device.max_input_channels, 0, -1):
+                try:
+                    sd.check_input_settings(
+                        device.index, channels=channels, dtype="float32", samplerate=rate, extra_settings=extra_settings
+                    )
+                except Exception as exc:
+                    if not is_port_audio_error(exc):
+                        raise
+                else:
+                    formats.append(AudioInputFormat(sample_rate=rate, channels=channels))
+                    break
+            if first_supported and formats:
+                break
+        return formats
+
+    return run_on_audio_device_thread(probe)
+
+
+def probe_output_rates(
+    device: AudioDevice, sample_rate: int | None, *, exclusive: bool, first_supported: bool = False
+) -> list[int]:
+    def probe() -> list[int]:
+        extra_settings = sd.WasapiSettings(exclusive=True) if device.uses_wasapi_exclusive(exclusive) else None
+        supported = []
+        for rate in _candidate_sample_rates(device, sample_rate, first_supported):
+            try:
+                sd.check_output_settings(device.index, dtype="float32", samplerate=rate, extra_settings=extra_settings)
+            except Exception as exc:
+                if not is_port_audio_error(exc):
+                    raise
+            else:
+                supported.append(rate)
+                if first_supported:
+                    break
+        return supported
+
+    return run_on_audio_device_thread(probe)
+
+
 def _probe_stream_sample_rate(
     device_id: int,
     device_type: AudioDeviceType,
     *,
     samplerate: int | None = None,
+    exclusive: bool = False,
 ) -> float:
     def _probe() -> float:
         def dummy_callback(data: np.ndarray, frames: Any, times: Any, status: Any) -> None:
@@ -114,24 +169,26 @@ def _probe_stream_sample_rate(
         }
         if samplerate is not None:
             kwargs["samplerate"] = samplerate
+        if exclusive:
+            kwargs["extra_settings"] = sd.WasapiSettings(exclusive=True)
         with stream_cls(**kwargs) as stream:
             return float(stream.samplerate)
 
     return run_on_audio_device_thread(_probe)
 
 
-def _check_sample_rate(device_id: int, desired_sampling_rate: int, type: AudioDeviceType) -> bool:
+def _check_sample_rate(device_id: int, desired_sampling_rate: int, type: AudioDeviceType, *, exclusive: bool) -> bool:
     try:
-        _probe_stream_sample_rate(device_id, type, samplerate=desired_sampling_rate)
+        _probe_stream_sample_rate(device_id, type, samplerate=desired_sampling_rate, exclusive=exclusive)
         return True
     except Exception as e:
         logger.error("Failed to check_sampling_rate: %s", e)
         return False
 
 
-def _get_default_sample_rate(device_id: int, type: AudioDeviceType) -> float:
+def _get_default_sample_rate(device_id: int, type: AudioDeviceType, *, exclusive: bool) -> float:
     try:
-        return _probe_stream_sample_rate(device_id, type)
+        return _probe_stream_sample_rate(device_id, type, exclusive=exclusive)
     except Exception as e:
         direction = "input" if type == "audioinput" else "output"
         logger.error("Failed to get default sampling rate(%s): %s", direction, e)
@@ -205,9 +262,11 @@ def get_audio_output_device(index: int) -> AudioDevice | None:
     return None
 
 
-def check_available_sample_rate(device_id: int, desired_sampling_rate: int, type: AudioDeviceType) -> bool:
-    return _check_sample_rate(device_id, desired_sampling_rate, type)
+def check_available_sample_rate(
+    device_id: int, desired_sampling_rate: int, type: AudioDeviceType, *, exclusive: bool = False
+) -> bool:
+    return _check_sample_rate(device_id, desired_sampling_rate, type, exclusive=exclusive)
 
 
-def get_default_sample_rate(device_id: int, type: AudioDeviceType) -> float:
-    return _get_default_sample_rate(device_id, type)
+def get_default_sample_rate(device_id: int, type: AudioDeviceType, *, exclusive: bool = False) -> float:
+    return _get_default_sample_rate(device_id, type, exclusive=exclusive)

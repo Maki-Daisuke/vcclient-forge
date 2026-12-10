@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
@@ -21,6 +22,37 @@ class AudioDevice(BaseModel):
     max_output_channels: int = 0
     default_samplerate: int = 0
 
+    def uses_wasapi_exclusive(self, exclusive: bool) -> bool:
+        return exclusive and "WASAPI" in self.host_api
+
+
+class AudioInputFormat(BaseModel):
+    sample_rate: int
+    channels: int
+
+
+def load_audio_settings_json(text: str) -> object:
+    """Normalize legacy WASAPI flags and invalid sample rates when reading a settings file."""
+    data = json.loads(text)
+    if isinstance(data, dict):
+        legacy_exclusive = next(
+            (
+                data[key]
+                for key in ("wasapi_exclusive_enabled", "wasapi_exclude_emabled", "wasapi_exclusive")
+                if data.get(key) is not None
+            ),
+            False,
+        )
+        for role in ("input", "output", "monitor"):
+            field = f"audio_{role}_wasapi_exclusive"
+            if data.get(field) is None:
+                data[field] = legacy_exclusive
+            rate_field = f"audio_{role}_device_sample_rate"
+            rate = data.get(rate_field)
+            if isinstance(rate, int) and not isinstance(rate, bool) and rate <= 0:
+                data[rate_field] = -1
+    return data
+
 
 class VoiceChangerConfiguration(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
@@ -39,12 +71,12 @@ class VoiceChangerConfiguration(BaseModel):
     enable_low_pass_filter: bool = True
     low_pass_filter_cutoff: float = 12000
     audio_input_device_index: int = -1
+    audio_input_device_channel: int = Field(default=1, ge=1)
     audio_output_device_index: int = -1
     audio_monitor_device_index: int = -1
-    wasapi_exclusive_enabled: bool = Field(
-        default=False,
-        validation_alias=AliasChoices("wasapi_exclusive_enabled", "wasapi_exclude_emabled", "wasapi_exclusive"),
-    )
+    audio_input_wasapi_exclusive: bool = False
+    audio_output_wasapi_exclusive: bool = False
+    audio_monitor_wasapi_exclusive: bool = False
     audio_input_device_sample_rate: int = -1
     audio_output_device_sample_rate: int = -1
     audio_monitor_device_sample_rate: int = -1

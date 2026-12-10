@@ -22,6 +22,12 @@ class LazySoundDevice:
     def query_devices(self, *args: Any, **kwargs: Any) -> Any:
         return _load_sounddevice().query_devices(*args, **kwargs)
 
+    def check_input_settings(self, *args: Any, **kwargs: Any) -> Any:
+        return _load_sounddevice().check_input_settings(*args, **kwargs)
+
+    def check_output_settings(self, *args: Any, **kwargs: Any) -> Any:
+        return _load_sounddevice().check_output_settings(*args, **kwargs)
+
     def query_hostapis(self, *args: Any, **kwargs: Any) -> Any:
         return _load_sounddevice().query_hostapis(*args, **kwargs)
 

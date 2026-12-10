@@ -12,6 +12,7 @@ from vcclient.device import get_device_catalog
 from vcclient.server.api_common import DomainApiError, compute_etag, verify_if_match
 
 from .. import voice_changer_const
+from ..data_types.data_types import load_audio_settings_json
 from ..voice_changer_const import VoiceChangerInputMode
 
 
@@ -31,15 +32,15 @@ class UserSettings(BaseModel):
     )
     extra_frame_sec: float = 0.5
     audio_input_device_index: int = -1
+    audio_input_device_channel: int = Field(default=1, ge=1)
     audio_output_device_index: int = -1
     audio_monitor_device_index: int = -1
     audio_input_device_sample_rate: int = -1
     audio_output_device_sample_rate: int = -1
     audio_monitor_device_sample_rate: int = -1
-    wasapi_exclusive_enabled: bool = Field(
-        default=False,
-        validation_alias=AliasChoices("wasapi_exclusive_enabled", "wasapi_exclude_emabled", "wasapi_exclusive"),
-    )
+    audio_input_wasapi_exclusive: bool = False
+    audio_output_wasapi_exclusive: bool = False
+    audio_monitor_wasapi_exclusive: bool = False
     input_gain: float = Field(
         default=2.0,
         validation_alias=AliasChoices("input_gain", "audio_input_device_gain"),
@@ -102,8 +103,26 @@ def validate_user_settings(settings: UserSettings) -> None:
             "high_pass_filter_cutoff must be strictly less than low_pass_filter_cutoff.",
         )
 
-    if settings.audio_input_device_sample_rate > 0:
-        nyquist = settings.audio_input_device_sample_rate / 2.0
+    for role, rate in (
+        ("input", settings.audio_input_device_sample_rate),
+        ("output", settings.audio_output_device_sample_rate),
+        ("monitor", settings.audio_monitor_device_sample_rate),
+    ):
+        if rate != -1 and rate <= 0:
+            raise DomainApiError(
+                422,
+                "invalid_audio_device",
+                f"Invalid {role} sample rate {rate}; specify a positive rate or -1 for default.",
+                {"role": role, "sample_rate": rate},
+            )
+
+    input_rate = (
+        voice_changer_const.CLIENT_AUDIO_SAMPLE_RATE
+        if settings.input_mode == "client"
+        else settings.audio_input_device_sample_rate
+    )
+    if input_rate > 0:
+        nyquist = input_rate / 2.0
         if settings.enable_high_pass_filter and settings.high_pass_filter_cutoff >= nyquist:
             raise DomainApiError(
                 422,
@@ -141,7 +160,7 @@ def _read_settings_locked() -> UserSettings:
     config_path = _config_path()
     if not config_path.exists():
         return UserSettings()
-    settings = UserSettings.model_validate_json(config_path.read_text(encoding="utf-8"))
+    settings = UserSettings.model_validate(load_audio_settings_json(config_path.read_text(encoding="utf-8")))
     catalog = get_device_catalog()
     if not (0 <= settings.compute_device_id < len(catalog)):
         settings.compute_device_id = 0
