@@ -23,6 +23,7 @@ tasks:
     deps:
       - task: generate:bindings
     cmds:
+      - npm ci --prefer-offline
       - npm run build
 
   dev:frontend:

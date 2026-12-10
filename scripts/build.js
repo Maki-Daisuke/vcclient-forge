@@ -10,7 +10,8 @@ const tasks = ["build:frontend", "build:desktop", "build:backend"];
 
 for (const task of tasks) {
   const args = task === "build:backend" ? process.argv.slice(2) : [];
-  const result = spawnSync(process.execPath, [npmCli, "run", task, "--", ...args], { stdio: "inherit" });
+  const npmArgs = args.length > 0 ? ["run", task, "--", ...args] : ["run", task];
+  const result = spawnSync(process.execPath, [npmCli, ...npmArgs], { stdio: "inherit" });
   if (result.error) {
     console.error(result.error.message);
     process.exit(1);

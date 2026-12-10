@@ -57,9 +57,10 @@ npm run build -- --edition standard  # See README.md for the platform-specific p
 npm run build -- --edition nvidia     # NVIDIA Turing or newer (CUDA 13.x / cuDNN 9)
 ```
 
-* `npm run build` builds all supported components (`standard` by default): the Svelte UI in `frontend/dist`, the Wails v3 desktop executable in `desktop/bin/`, and synchronizes backend dependencies.
+* `npm run build` builds all supported components (`standard` by default): synchronizes locked frontend, desktop frontend, Go, and Python backend dependencies, builds the Svelte UI in `frontend/dist`, and builds the Wails v3 desktop executable in `desktop/bin/`.
 * `npm run setup:dev` installs the locked root, Svelte frontend, and desktop frontend npm dependencies, downloads Go modules, and synchronizes backend dependencies for the selected edition. It does not install system prerequisites such as Node.js, uv, Go, Wails, or Linux system libraries.
-* `npm run build -- --edition <edition>` selects the hardware edition (`standard` or `nvidia`). `npm run build:frontend`, `npm run build:desktop`, and `npm run build:backend -- --edition <edition>` build individual components; `build:backend` synchronizes backend dependencies for the specified edition.
+* `npm run build -- --edition <edition>` selects the hardware edition (`standard` or `nvidia`). `npm run build:frontend`, `npm run build:desktop`, and `npm run build:backend -- --edition <edition>` synchronize dependencies and build individual components.
+* `npm run clean` removes generated build artifacts, virtual environments (`backend/.venv`, `.venv`), `node_modules` directories (`node_modules`, `frontend/node_modules`, `desktop/frontend/node_modules`), downloaded `modules/`, and caches while preserving `model_dir/`.
 * Python 3.14 is automatically downloaded, isolated, and pinned via `.python-version`.
 * The lockfile (`backend/uv.lock`) records dependency versions for supported platforms and editions.
 * Advanced: You can also synchronize the Python backend directly using `uv sync --project backend --extra <edition>`.

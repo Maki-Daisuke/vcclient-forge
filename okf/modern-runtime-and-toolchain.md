@@ -48,9 +48,9 @@ To bridge developer experience between the Node.js/Web frontend ecosystem and Py
 | `npm run lint:fix`       | Auto-fix lints                                         | `uv run --project backend ruff check --fix backend`                 |
 | `npm run format`         | Format backend Python and desktop Go                   | `uv run --project backend ruff format backend && gofmt -w desktop`  |
 | `npm run format:check`   | Check backend Python formatting without modifying      | `uv run --project backend ruff format --check backend`              |
-| `npm run clean`          | Clean build artifacts, venv, and caches                | `node scripts/clean.js`                                             |
+| `npm run clean`          | Clean build artifacts, venv, `node_modules`, and caches | `node scripts/clean.js`                                             |
 | `npm run build`          | Invoke frontend, desktop, and backend npm tasks        | `node scripts/build.js`                                             |
-| `npm run build:frontend` | Build production Svelte 5 assets                       | `npm --prefix frontend run build`                  |
+| `npm run build:frontend` | Install locked frontend deps and build Svelte 5 assets | `npm --prefix frontend ci --prefer-offline && npm --prefix frontend run build --` |
 | `npm run test:frontend`  | Run Playwright browser tests                           | `npm --prefix frontend test`                                        |
 | `npm run build:backend`  | Sync backend dependencies for target edition           | `uv run --no-project --python 3.14 python scripts/build_backend.py` |
 | `npm run package`        | Freeze backend (onedir) and package standalone archive | `uv run --no-project --python 3.14 python scripts/build_package.py` |

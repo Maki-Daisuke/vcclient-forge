@@ -25,9 +25,7 @@ jobs:
           node-version: "26"
 
       - name: Install frontend dependencies and build assets
-        run: |
-          npm --prefix frontend ci
-          npm run build:frontend
+        run: npm run build:frontend
 
       - name: Install Playwright Chromium
         if: runner.os == 'Windows' || runner.os == 'macOS'
@@ -113,9 +111,7 @@ jobs:
           node-version: "26"
 
       - name: Build frontend
-        run: |
-          npm --prefix frontend ci
-          npm run build:frontend
+        run: npm run build:frontend
 
       - name: Install uv
         uses: astral-sh/setup-uv@v10.3.2

@@ -115,7 +115,7 @@ In Python on Windows, attempting to delete the active `.venv` from a Python-base
 ### The Decoupled Node.js Solution
 
 - `scripts/clean.js` runs externally via Node.js, out-of-process from Python.
-- It safely tears down `dist/`, `backend/.venv`, `frontend/dist/`, `modules/`, and internal caches.
+- It safely tears down `dist/`, `build/`, `desktop/bin/`, `desktop/.task/`, `desktop/frontend/dist/`, `desktop/frontend/node_modules/`, `backend/.venv`, `node_modules/`, `frontend/dist/`, `frontend/node_modules/`, `modules/`, and internal caches.
 - **User Safety**: It intentionally leaves `model_dir/` untouched, protecting the user's imported voice models from accidental destruction during development resets.
 
 ---
