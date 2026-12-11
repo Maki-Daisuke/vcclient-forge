@@ -2,7 +2,7 @@ import { expect, test } from './test-fixtures';
 import { openControlSections } from './catalog-fixtures';
 import { mockSession } from './session-fixtures';
 
-test('aligns the three sample rate selectors on wide and narrow screens', async ({ page }) => {
+test('uses the same label and alignment for all three sample rate selectors', async ({ page }) => {
   await mockSession(page);
   await page.goto('/');
   await openControlSections(page);
@@ -10,6 +10,7 @@ test('aligns the three sample rate selectors on wide and narrow screens', async 
 
   const rates = page.getByRole('combobox', { name: /デバイスのサンプルレート \(Hz\)$/ });
   await expect(rates).toHaveCount(3);
+  await expect(page.getByText('サンプルレート (Hz)', { exact: true })).toHaveCount(3);
   for (const width of [1280, 400]) {
     await page.setViewportSize({ width, height: 800 });
     const [input, output, monitor] = await rates.evaluateAll(selects =>
@@ -19,6 +20,8 @@ test('aligns the three sample rate selectors on wide and narrow screens', async 
       expect(rate.left).toBeCloseTo(input.left);
     }
   }
+  await page.getByRole('combobox', { name: '表示言語', exact: true }).selectOption('en');
+  await expect(page.getByText('Sample rate (Hz)', { exact: true })).toHaveCount(3);
 });
 
 test('keeps input format choices stable during session polling', async ({ page }) => {

@@ -102,6 +102,7 @@
   {#each serverFields as { key, direction, label, rateLabel, otherOutput } (key)}
     {@const id = settings?.[key]}
     {@const rate = settings?.[`${key}Rate`]}
+    {@const rateName = `${ui.t(`forge.${rateLabel}`)} (Hz)`}
     {@const needsSelection = session.devicesNeedingSelection.includes(key)}
     <div class="server-device-row" class:with-rate={showAdvanced} class:with-channel={showAdvanced && key === 'inputDevice'}>
       <DeviceField label={ui.t(`common.settings_dialog.${label}`)} {id} {direction}
@@ -127,8 +128,8 @@
         </label>
       {/if}
       {#if showAdvanced && key === 'inputDevice'}<label class="select-field">
-        <span>{ui.t(`forge.${rateLabel}`)} (Hz)</span>
-          <select value={String(inputRate)}
+        <span>{ui.t('forge.sample_rate')} (Hz)</span>
+          <select aria-label={rateName} value={String(inputRate)}
             disabled={!canEditServerDevices || needsSelection || !inputFormats?.length}
             onchange={event => {
               const rate = Number(event.currentTarget.value);
@@ -145,7 +146,7 @@
           </select>
       </label>
       {:else if showAdvanced}
-        <OutputSampleRate label={ui.t(`forge.${rateLabel}`)}
+        <OutputSampleRate ariaLabel={rateName}
           device={needsSelection ? undefined : devices?.output.find(device => device.id === id)}
           exclusive={settings?.[`${key}Exclusive`] ?? false}
           savedRate={catalog.settings?.[key] === id ? catalog.settings?.[`${key}Rate`] ?? -1 : -1}

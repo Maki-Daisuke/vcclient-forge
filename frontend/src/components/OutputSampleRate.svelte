@@ -3,8 +3,8 @@
   import type { AudioDevice } from '../lib/audio-devices';
   import { useUi } from '../lib/ui.svelte';
 
-  let { label, device, exclusive, savedRate, rate, canProbe, disabled, onchange }: {
-    label: string;
+  let { ariaLabel, device, exclusive, savedRate, rate, canProbe, disabled, onchange }: {
+    ariaLabel: string;
     device: AudioDevice | undefined;
     exclusive: boolean;
     savedRate: number;
@@ -37,8 +37,8 @@
 </script>
 
 <label class="select-field">
-  <span>{label} (Hz)</span>
-  <select value={String(rate)} disabled={disabled || !rates.length}
+  <span>{ui.t('forge.sample_rate')} (Hz)</span>
+  <select aria-label={ariaLabel} value={String(rate)} disabled={disabled || !rates.length}
     onchange={event => onchange(Number(event.currentTarget.value))}>
     <option value="-1">{ui.t('forge.sample_rate_auto')}</option>
     {#if rate > 0 && !rates.includes(rate)}
