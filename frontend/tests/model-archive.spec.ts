@@ -43,7 +43,8 @@ test('drops a ZIP, extracts model and index, and imports their bytes', async ({ 
   await expect(dialog.getByLabel('ZIP内のモデル')).toHaveValue('0');
   await expect(dialog.getByLabel('ZIP内のIndex')).toHaveValue('1');
   await dialog.getByRole('button', { name: 'アップロード', exact: true }).click();
-  await expect(dialog.getByRole('status')).toHaveText('モデルを追加しました。');
+  await expect(dialog).toBeHidden();
+  await expect(page.getByRole('button', { name: 'voice', exact: true })).toBeVisible();
   expect(submissions).toEqual([{
     name: 'voice',
     modelBytes: 'model bytes',

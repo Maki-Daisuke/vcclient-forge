@@ -6,6 +6,7 @@
   import type { ModelArchive } from '../lib/model-archive';
   const ui = useUi();
   const session = useSession();
+  let open = $state(false);
   let model = $state<File | null>(null);
   let index = $state<File | null>(null);
   let modelInput = $state<HTMLInputElement>();
@@ -45,25 +46,31 @@
   }
   async function submit() {
     if (!valid || !session.canManageModels || inspecting || extracting) return;
-    if (!archive) { if (model) await session.uploadModel(model, index); return; }
-    extracting = true; archiveError = '';
-    try {
-      const { extractModelArchive } = await import('../lib/model-archive');
-      const files = await extractModelArchive(archive, Number(archiveModel), archiveIndex === '' ? null : Number(archiveIndex));
-      if (!session.canManageModels) { archiveError = 'upload_not_ready'; return; }
-      extracting = false;
-      await session.uploadModel(files.model, files.index);
-    } catch { archiveError = 'upload_zip_extract_failed'; }
-    finally { extracting = false; }
+    let modelFile = model;
+    let indexFile = index;
+    if (archive) {
+      extracting = true; archiveError = '';
+      try {
+        const { extractModelArchive } = await import('../lib/model-archive');
+        const files = await extractModelArchive(archive, Number(archiveModel), archiveIndex === '' ? null : Number(archiveIndex));
+        if (!session.canManageModels) { archiveError = 'upload_not_ready'; return; }
+        modelFile = files.model;
+        indexFile = files.index;
+      } catch { archiveError = 'upload_zip_extract_failed'; return; }
+      finally { extracting = false; }
+    }
+    if (!modelFile) return;
+    await session.uploadModel(modelFile, indexFile);
+    if (session.uploadStatus === 'success') {
+      open = false;
+      reset();
+    }
   }
 </script>
 
-<PreviewDialog title={ui.t('common.model_upload.title')} disabled={!session.canManageModels && !session.importing} showCloseButton={false}>
+<PreviewDialog title={ui.t('common.model_upload.title')} disabled={!session.canManageModels && !session.importing} showCloseButton={false} bind:open>
   {#snippet trigger()}<Upload size={16} />{ui.t('common.model.upload.button')}{/snippet}
-  {#if session.uploadStatus === 'success'}
-    <p role="status">{ui.t('forge.upload_success')}</p>
-    <button class="button" onclick={reset}>{ui.t('forge.upload_another')}</button>
-  {:else if session.uploadStatus === 'refresh_failed' || session.uploadStatus === 'uncertain'}
+  {#if session.uploadStatus === 'refresh_failed' || session.uploadStatus === 'uncertain'}
     <p role="alert">{ui.t(session.uploadStatus === 'uncertain' ? 'forge.upload_uncertain' : 'forge.upload_refresh_failed')}</p>
     <button class="button" onclick={review}>{ui.t('forge.reload_models')}</button>
   {:else}

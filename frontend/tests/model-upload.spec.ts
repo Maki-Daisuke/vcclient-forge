@@ -44,7 +44,7 @@ async function openUpload(page: Page) {
   return page.getByRole('dialog', { name: 'モデルアップロード' });
 }
 
-test('uploads model and optional index in one multipart request and reloads the model list', async ({ page }) => {
+test('uploads model and optional index in one request, updates the list and closes the dialog', async ({ page }) => {
   const state = await mockSession(page);
   const requests: { name: FormDataEntryValue | null; modelName: string; modelSize: number; indexName: string | null; indexBytes: string | null }[] = [];
   await page.route('**/api/models', async route => {
@@ -69,7 +69,7 @@ test('uploads model and optional index in one multipart request and reloads the 
   await dialog.getByLabel('モデルファイルを選択').setInputFiles({ name: 'voice.PTH', mimeType: 'application/octet-stream', buffer: Buffer.alloc(4 * 1024 * 1024 + 1, 42) });
   await dialog.getByLabel('インデックスファイルを選択 (任意)').setInputFiles({ name: 'voice.index', mimeType: 'application/octet-stream', buffer: Buffer.from('index') });
   await dialog.getByRole('button', { name: 'アップロード', exact: true }).click();
-  await expect(dialog.getByRole('status')).toHaveText('モデルを追加しました。');
+  await expect(dialog).toBeHidden();
   expect(requests).toEqual([{
     name: 'voice',
     modelName: 'voice.PTH',
@@ -77,8 +77,11 @@ test('uploads model and optional index in one multipart request and reloads the 
     indexName: 'voice.index',
     indexBytes: 'index',
   }]);
-  await dialog.getByRole('button', { name: '閉じる', exact: true }).last().click();
   await expect(page.getByRole('button', { name: 'voice', exact: true })).toBeVisible();
+  await openUpload(page);
+  await expect(dialog.getByLabel('モデルファイルを選択')).toHaveValue('');
+  await expect(dialog.getByLabel('インデックスファイルを選択 (任意)')).toHaveValue('');
+  await expect(dialog.getByRole('button', { name: 'アップロード', exact: true })).toBeDisabled();
 });
 
 test('reports HTTP error when multipart upload fails', async ({ page }) => {
@@ -163,7 +166,11 @@ test('allows uploading a model while native audio is running', async ({ page }) 
 test('blocks start and changes while registration is running', async ({ page }) => {
   const emitProgress = await trackMultipartUpload(page);
   const state = await mockSession(page);
-  const { intercepted, release } = await pauseSlotPost(page, route => route.fulfill({ json: state.models[2] }));
+  const { intercepted, release } = await pauseSlotPost(page, async route => {
+    const created = { ...state.models[0], id: 'model_c', name: 'voice' };
+    state.models.push(created);
+    await route.fulfill({ status: 201, json: created });
+  });
   await page.goto('/');
   const dialog = await openUpload(page);
   await dialog.getByLabel('モデルファイルを選択').setInputFiles({ name: 'voice.onnx', mimeType: 'application/octet-stream', buffer: Buffer.from('data') });
@@ -173,8 +180,12 @@ test('blocks start and changes while registration is running', async ({ page }) 
   await expect(dialog.getByRole('status')).toContainText('登録しています');
   await expect(dialog.getByLabel('モデルファイルを選択')).toBeDisabled();
   await dialog.getByRole('button', { name: '閉じる', exact: true }).last().click();
+  await expect(dialog).toBeHidden();
+  const models = page.getByRole('region', { name: 'モデル選択' });
+  const reload = models.getByRole('button', { name: '再読み込み', exact: true });
   await expect(page.getByRole('button', { name: '開始', exact: true })).toHaveAttribute('aria-disabled', 'true');
-  await expect(page.getByRole('button', { name: '再読み込み', exact: true })).toBeDisabled();
+  await expect(reload).toBeDisabled();
   release();
-  await expect(page.getByRole('button', { name: '再読み込み', exact: true })).toBeEnabled();
+  await expect(reload).toBeEnabled();
+  await expect(models.getByRole('button', { name: 'voice', exact: true })).toBeVisible();
 });
