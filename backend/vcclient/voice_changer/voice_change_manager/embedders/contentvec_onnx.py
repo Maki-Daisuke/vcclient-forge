@@ -51,6 +51,13 @@ class ContentvecOnnx(Embedder):
         else:
             self.isHalf = None
 
+        logger.info(
+            "Embedder ONNX model loaded: %s (embedder_type=%s, layer=%d, providers=%s)",
+            self.model_file,
+            self.embedder_type,
+            self.layer,
+            self.onnx_session.get_providers(),
+        )
         return self
 
     def extract_features(self, audio: np.ndarray) -> np.ndarray:

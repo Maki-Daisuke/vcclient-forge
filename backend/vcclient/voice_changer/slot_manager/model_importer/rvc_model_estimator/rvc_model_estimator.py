@@ -80,27 +80,26 @@ def onnx_v3_x(metadata: dict[str, Any], model_path: Path) -> RVCSlotInfo:
 
 def onnx_v2_x(metadata: dict[str, Any], model_path: Path) -> RVCSlotInfo:
     embedder: EmbedderType
+    raw_embedder = metadata["embedder"]
     if metadata["embChannels"] == 256 and metadata["embOutputLayer"] == 9 and metadata["useFinalProj"] is True:
-        if metadata["embedder"] == "hubert-base-japanese":
+        if raw_embedder in ("hubert-base-japanese", "hubert_base_japanese_l9fp"):
             embedder = "hubert_base_japanese_l9fp"
         else:
             embedder = "hubert_base_l9fp"
     elif metadata["embChannels"] == 768 and metadata["embOutputLayer"] == 12 and metadata["useFinalProj"] is False:
-        if metadata["embedder"] == "hubert-base-japanese":
+        if raw_embedder in ("hubert-base-japanese", "hubert_base_japanese_l12"):
             embedder = "hubert_base_japanese_l12"
         else:
             embedder = "hubert_base_l12"
     else:
-        logger.error(
-            "Invalid embedder: %s, emb_channels: %s", metadata.get("embedder_name"), metadata.get("embChannels")
-        )
+        embedder_label = metadata.get("embedder") or metadata.get("embedder_name")
+        logger.error("Invalid embedder: %s, emb_channels: %s", embedder_label, metadata.get("embChannels"))
         raise VCClientError(
             ERROR_CODE_RVC_INVALID_ONNX_MODEL,
-            f"Invalid embedder: {metadata.get('embedder_name')}, emb_channels: {metadata.get('embChannels')}",
+            f"Invalid embedder: {embedder_label}, emb_channels: {metadata.get('embChannels')}",
         )
 
-    embedder_legacy = metadata["embedder"]
-    logger.info("Trying to import onnx model ---------- embedder_legacy: %s", embedder_legacy)
+    logger.info("Trying to import onnx model ---------- embedder_legacy: %s", raw_embedder)
 
     version = "v1"
     if metadata["embChannels"] == 256:

@@ -75,11 +75,12 @@ class RVCPipeline(VCPipeline):
         self.gpu_device_id = target_device.id
         self.pitch_estimator_type = slot_info.pitch_estimator
         logger.info(
-            "construct new pipelinepitch: slot_index:%s, model_id:%s, gpu_device_id:%s pitch_estimator: %s",
+            "construct new pipelinepitch: slot_index:%s, model_id:%s, gpu_device_id:%s pitch_estimator: %s, embedder: %s",
             self.slot_index,
             self.model_id,
             self.gpu_device_id,
             self.pitch_estimator_type,
+            slot_info.embedder,
         )
         self.pitch_estimator = PitchEstimatorManager.get_pitch_estimator(slot_info.pitch_estimator, self.device)
         self.embedder = EmbedderManager.get_embedder(slot_info.embedder, self.device)
