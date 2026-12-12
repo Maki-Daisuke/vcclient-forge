@@ -1,16 +1,17 @@
 import type { ModelCatalog, ModelSummary } from './catalog';
 import { ApiError, type ApiErrorCode } from './api-error';
-import type {
-  ConfigurationEdits,
-  ConfigurationSnapshot,
-  ConfirmedConfiguration,
-  ConfirmedSession,
-  ModelEdits,
-  SessionLastError,
-  SessionRuntimeSnapshot,
-  SessionSnapshotPayload,
-  SessionStateSnapshot,
-  SessionStatus,
+import {
+  formatEmbedderLabel,
+  type ConfigurationEdits,
+  type ConfigurationSnapshot,
+  type ConfirmedConfiguration,
+  type ConfirmedSession,
+  type ModelEdits,
+  type SessionLastError,
+  type SessionRuntimeSnapshot,
+  type SessionSnapshotPayload,
+  type SessionStateSnapshot,
+  type SessionStatus,
 } from './settings';
 import type { AudioDevice, AudioDevices } from './audio-devices';
 
@@ -151,11 +152,12 @@ function parseModel(entry: Record<string, unknown>): ModelSummary {
     ? (entry.icon_revision as number) : 0;
   const version = text(entry.version);
   const embedder = text(entry.embedder);
+  const embedderLabel = formatEmbedderLabel(embedder || null);
   const tags = [
     'RVC',
     version ? `onnx ${version}` : 'onnx',
     entry.supports_f0 ? 'f0' : 'non-f0',
-    ...(embedder ? [embedder] : []),
+    ...(embedderLabel ? [embedderLabel] : []),
   ];
   return {
     id,
@@ -602,17 +604,20 @@ export async function readModel(id: string, signal: AbortSignal): Promise<ModelS
 
 export async function updateModelInfo(
   id: string,
-  updates: { name?: string; icon?: File | null },
+  updates: { name?: string; embedder?: string; icon?: File | null },
   signal: AbortSignal,
 ): Promise<ModelSummary> {
   if (!id.trim()) invalidResponse();
   let latestRaw: Record<string, unknown> | null = null;
-  if (updates.name !== undefined) {
+  const payload: Record<string, string> = {};
+  if (updates.name !== undefined) payload.name = updates.name;
+  if (updates.embedder !== undefined) payload.embedder = updates.embedder;
+  if (Object.keys(payload).length > 0) {
     latestRaw = object(await responseJson(await fetch(`/api/models/${encodeURIComponent(id)}`, {
       method: 'PUT',
       signal,
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: updates.name }),
+      body: JSON.stringify(payload),
     }), signal));
   }
   if (updates.icon) {
@@ -629,6 +634,7 @@ export async function updateModelInfo(
   const model = parseModel(latestRaw);
   if (model.id !== id) invalidResponse();
   if (updates.name !== undefined && model.name !== updates.name.trim()) throw new ApiError('not_applied');
+  if (updates.embedder !== undefined && model.settings?.embedder !== updates.embedder) throw new ApiError('not_applied');
   if (updates.icon && !model.imageUrl) throw new ApiError('not_applied');
   return model;
 }

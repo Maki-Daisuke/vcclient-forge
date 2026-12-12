@@ -86,6 +86,7 @@ class ModelUpdate(BaseModel):
     """Mutable catalog metadata and per-model conversion defaults accepted by `PUT /api/models/{id}`."""
 
     name: str | None = None
+    embedder: EmbedderType | None = None
     pitch_shift: int | None = None
     index_ratio: float | None = None
     chunk_sec: float | None = None

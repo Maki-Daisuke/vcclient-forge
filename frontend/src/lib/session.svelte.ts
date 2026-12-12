@@ -371,21 +371,24 @@ export class NativeSession {
     }
   }
 
-  async saveModelInfo(id: string, name: string, icon: File | null): Promise<boolean> {
+  async saveModelInfo(id: string, name: string, icon: File | null, embedder?: string | null): Promise<boolean> {
     const model = this.currentModel;
     if (!this.canManageModels || !model || model.id !== id || model.status !== 'ready' || !name.trim()) return false;
     const extension = icon ? /\.(png|jpe?g|webp|gif|avif|bmp)$/i.exec(icon.name)?.[0].toLowerCase() : null;
     if (icon && (!extension || !icon.size || (icon.type && !icon.type.startsWith('image/')))) return false;
+    const embedderChanged = embedder != null && embedder !== '' && embedder !== model.settings?.embedder;
     this.modelInfoSaving = true;
     this.modelInfoError = null;
     try {
       await this.request(async signal => {
         const { session } = await readSessionState(signal);
         if (session.status === 'starting') throw new ApiError('starting');
-        const updates: { name?: string; icon?: File } = {};
+        if (embedderChanged && session.status !== 'stopped') throw new ApiError('active');
+        const updates: { name?: string; embedder?: string; icon?: File } = {};
         if (icon && extension) updates.icon = icon;
         if (name !== model.name) updates.name = name;
-        if (!updates.icon && updates.name === undefined) return;
+        if (embedderChanged) updates.embedder = embedder;
+        if (!updates.icon && updates.name === undefined && updates.embedder === undefined) return;
         this.catalog.applyModel(await updateModelInfo(id, updates, signal));
       }, 120_000);
       return true;

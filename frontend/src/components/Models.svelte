@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Trash2, Pencil, RefreshCw } from '@lucide/svelte';
+  import { Trash2, SlidersHorizontal, RefreshCw } from '@lucide/svelte';
   import { Dialog, Tooltip } from 'bits-ui';
   import { untrack } from 'svelte';
   import PreviewDialog from './PreviewDialog.svelte';
@@ -11,6 +11,7 @@
   import { useUi } from '../lib/ui.svelte';
   import { useCatalog } from '../lib/catalog.svelte';
   import { useSession } from '../lib/session.svelte';
+  import { compatibleEmbedderOptions, formatEmbedderLabel } from '../lib/settings';
   import type { ApiError } from '../lib/api-error';
   import type { ModelSummary } from '../lib/catalog';
   const ui = useUi();
@@ -20,6 +21,7 @@
   let editOpen = $state(false);
   let editModelId = $state<string | null>(null);
   let editName = $state('');
+  let editEmbedder = $state('');
   let editIcon = $state<File | null>(null);
   let iconPreviewUrl = $state<string | null>(null);
   let confirmOpen = $state(false);
@@ -31,15 +33,21 @@
     : catalog.models);
   const selectedPosition = $derived(currentModel ? displayedModels.findIndex(model => model.id === currentModel.id) : -1);
   const deleteReason = $derived(session.active === true ? ui.t('forge.delete_stop_first') : ui.t('forge.model_operation_wait'));
+  const embedderOptions = $derived(compatibleEmbedderOptions(currentModel?.settings?.embedder ?? null));
+  const embedderChanged = $derived(editEmbedder !== '' && editEmbedder !== (currentModel?.settings?.embedder ?? ''));
+  const embedderDisabled = $derived(
+    !session.canManageModels || currentModel?.status !== 'ready' || session.active === true || embedderOptions.length === 0,
+  );
   const validIcon = $derived(!editIcon || (editIcon.size > 0 && /\.(png|jpe?g|webp|gif|avif|bmp)$/i.test(editIcon.name)
     && (!editIcon.type || editIcon.type.startsWith('image/'))));
-  const editChanged = $derived(editName !== (currentModel?.name ?? '') || editIcon !== null);
+  const editChanged = $derived(editName !== (currentModel?.name ?? '') || editIcon !== null || embedderChanged);
 
   $effect(() => {
     if (editOpen) {
       const model = untrack(() => session.currentModel);
       editModelId = model?.id ?? null;
       editName = model?.name ?? '';
+      editEmbedder = model?.settings?.embedder ?? '';
       editIcon = null;
       session.modelInfoError = null;
     }
@@ -54,7 +62,8 @@
 
   async function saveModelInfo() {
     if (editModelId === null || !validIcon || !editChanged || !editName.trim()) return;
-    if (await session.saveModelInfo(editModelId, editName, editIcon)) editOpen = false;
+    if (embedderChanged && session.active === true) return;
+    if (await session.saveModelInfo(editModelId, editName, editIcon, editEmbedder)) editOpen = false;
   }
 
   function beginReorder() {
@@ -180,10 +189,21 @@
     </div>
   {/if}
   <PreviewDialog title={ui.t('forge.edit_model_info')} disabled={!currentModel} showCloseButton={false} preventClose={session.modelInfoSaving} bind:open={editOpen}>
-    {#snippet trigger()}<Pencil size={15} />{ui.t('common.model.edit.button')}{/snippet}
+    {#snippet trigger()}<SlidersHorizontal size={15} />{ui.t('common.advanced_area.advanced_settings')}{/snippet}
     <label class="select-field"><span>{ui.t('common.voice_character_editor.name')}</span><input bind:value={editName} disabled={!session.canManageModels || currentModel?.status !== 'ready'} /></label>
     <label class="select-field"><span>{ui.t('common.voice_character_editor.select_icon')}</span><input type="file" accept=".png,.jpg,.jpeg,.webp,.gif,.avif,.bmp" disabled={!session.canManageModels || currentModel?.status !== 'ready'} onchange={event => { editIcon = event.currentTarget.files?.[0] ?? null; }} /></label>
     {#if iconPreviewUrl}<img class="model-icon-preview" src={iconPreviewUrl} alt={ui.t('common.voice_character_edit_dialog.new_icon')} />{/if}
+    <label class="select-field">
+      <span>{ui.t('forge.embedder')}</span>
+      <select bind:value={editEmbedder} disabled={embedderDisabled}>
+        {#if embedderOptions.length > 0}
+          {#each embedderOptions as option}<option value={option.value}>{option.label}</option>{/each}
+        {:else if editEmbedder}
+          <option value={editEmbedder}>{formatEmbedderLabel(editEmbedder) ?? editEmbedder}</option>
+        {/if}
+      </select>
+    </label>
+    <p class="muted field-hint">{ui.t(session.active === true ? 'forge.embedder_stopped' : 'forge.embedder_hint')}</p>
     {#if !validIcon}<p role="alert">{ui.t('forge.model_icon_invalid')}</p>{/if}
     {#if session.modelInfoError}<p role="alert">{ui.t('forge.model_info_save_failed')}</p>{/if}
     {#if session.modelInfoSaving}<p role="status">{ui.t('forge.model_info_saving')}</p>{/if}
@@ -210,7 +230,7 @@
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>
-    <button class="button primary action-primary" disabled={!session.canManageModels || currentModel?.status !== 'ready' || !editChanged || !editName.trim() || !validIcon} onclick={saveModelInfo}>{ui.t('common.voice_character_editor.save')}</button>
+    <button class="button primary action-primary" disabled={!session.canManageModels || currentModel?.status !== 'ready' || !editChanged || !editName.trim() || !validIcon || (embedderChanged && session.active === true)} onclick={saveModelInfo}>{ui.t('common.voice_character_editor.save')}</button>
     <Dialog.Close class="button" disabled={session.modelInfoSaving}>{ui.t('forge.cancel')}</Dialog.Close>
     {/snippet}
   </PreviewDialog>
@@ -219,3 +239,7 @@
   </div>
 </div>
 </section>
+
+<style>
+  .field-hint { margin: -6px 0 4px; font-size: .78rem; }
+</style>

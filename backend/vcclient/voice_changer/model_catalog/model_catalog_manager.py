@@ -29,6 +29,7 @@ from vcclient.server.api_common import (
 from .. import voice_changer_const
 from ..data_types.slot_manager_data_types import RVCSlotInfo
 from ..settings_manager import clear_model_id_if_matches
+from ..slot_manager.embedder_metadata import get_embedder_channels
 from ..slot_manager.model_importer.rvc_model_estimator.rvc_model_estimator import estimate_rvc_model
 from ..voice_changer_const import EmbedderType, InferencerType
 from .data_types import Model, ModelUpdate, StoredModelParams
@@ -725,6 +726,22 @@ def update_model(
             not math.isfinite(update.chunk_sec) or not (0.05 <= update.chunk_sec <= 5.0)
         ):
             raise DomainApiError(422, "validation_error", "chunk_sec must be between 0.05 and 5.0.")
+        if update.embedder is not None and update.embedder != stored.embedder:
+            try:
+                expected_channels = get_embedder_channels(stored.embedder)
+                target_channels = get_embedder_channels(update.embedder)
+            except ValueError as exc:
+                raise DomainApiError(422, "validation_error", str(exc)) from exc
+            if target_channels != expected_channels:
+                raise DomainApiError(
+                    422,
+                    "validation_error",
+                    f"Embedder '{update.embedder}' is incompatible with this model's {expected_channels}-channel architecture.",
+                )
+            ensure_model_not_in_use(
+                model_id,
+                f"Cannot change embedder for model '{model_id}' while it is in use by an active session.",
+            )
 
         target_dir = entry_dir
         renamed = False
@@ -754,6 +771,8 @@ def update_model(
                 renamed = True
 
         stored.name = next_name
+        if update.embedder is not None:
+            stored.embedder = update.embedder
         if update.pitch_shift is not None:
             stored.pitch_shift = update.pitch_shift
         if update.index_ratio is not None:

@@ -88,7 +88,7 @@ test('existing configuration and selected model values populate controls without
   await expect(page.getByRole('slider', { name: 'ハイパスのカットオフ', exact: true })).toHaveAttribute('aria-valuetext', '140 Hz');
   await expect(page.getByRole('slider', { name: 'ローパスのカットオフ', exact: true })).toHaveAttribute('aria-valuetext', '9500 Hz');
   await expect(page.getByRole('slider', { name: 'ノイズゲートのしきい値', exact: true })).toHaveAttribute('aria-valuetext', '-55 dB');
-  await page.getByRole('button', { name: '詳細設定', exact: true }).click();
+  await page.getByRole('navigation', { name: '詳細設定' }).getByRole('button', { name: '詳細設定', exact: true }).click();
   const realtime = page.getByRole('dialog').getByRole('checkbox', { name: 'リアルタイム表示' });
   await expect(realtime).toBeEnabled();
   expect(await realtime.evaluate(element => (element as HTMLInputElement).indeterminate)).toBe(true);

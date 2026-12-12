@@ -1,6 +1,42 @@
 export type SessionStatus = 'stopped' | 'starting' | 'running';
 export type InputMode = 'server' | 'client';
 export type PitchEstimator = 'rmvpe' | 'fcpe';
+export type EmbedderType =
+  | 'hubert_base_l9fp'
+  | 'hubert_base_l12'
+  | 'hubert_base_japanese_l9fp'
+  | 'hubert_base_japanese_l12';
+
+const EMBEDDER_LABELS: Record<EmbedderType, string> = {
+  hubert_base_l9fp: 'ContentVec',
+  hubert_base_l12: 'ContentVec',
+  hubert_base_japanese_l9fp: 'Japanese HuBERT (rinna)',
+  hubert_base_japanese_l12: 'Japanese HuBERT (rinna)',
+};
+
+export function formatEmbedderLabel(embedder: string | null): string | null {
+  if (!embedder) return null;
+  if (Object.hasOwn(EMBEDDER_LABELS, embedder)) return EMBEDDER_LABELS[embedder as EmbedderType];
+  return embedder;
+}
+
+export function compatibleEmbedderOptions(
+  currentEmbedder: string | null,
+): Array<{ value: EmbedderType; label: string }> {
+  if (currentEmbedder === 'hubert_base_l9fp' || currentEmbedder === 'hubert_base_japanese_l9fp') {
+    return [
+      { value: 'hubert_base_l9fp', label: EMBEDDER_LABELS.hubert_base_l9fp },
+      { value: 'hubert_base_japanese_l9fp', label: EMBEDDER_LABELS.hubert_base_japanese_l9fp },
+    ];
+  }
+  if (currentEmbedder === 'hubert_base_l12' || currentEmbedder === 'hubert_base_japanese_l12') {
+    return [
+      { value: 'hubert_base_l12', label: EMBEDDER_LABELS.hubert_base_l12 },
+      { value: 'hubert_base_japanese_l12', label: EMBEDDER_LABELS.hubert_base_japanese_l12 },
+    ];
+  }
+  return [];
+}
 
 export interface ConfigurationSnapshot {
   inputMode: InputMode | null;

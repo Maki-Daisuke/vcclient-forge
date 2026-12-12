@@ -870,3 +870,49 @@ def test_user_settings_and_voice_changer_configuration_roundtrip_and_delete_pres
     assert reloaded.audio_input_device_gain == 7.0
     assert reloaded.audio_output_device_gain == 1.5
     assert reloaded.audio_input_wasapi_exclusive is True
+
+
+def test_model_embedder_update_validation_persistence_and_active_guard(
+    domain_env: tuple[TestClient, Path, Path],
+) -> None:
+    from vcclient.server.api_common import set_active_model_id_getter
+    from vcclient.voice_changer.model_catalog import get_slot_info_by_model_id
+
+    client, model_dir, _ = domain_env
+    create_res = _upload_model(
+        client,
+        name="EmbedderTest",
+        model_name="embedder_test.onnx",
+        embedder="hubert_base_l12",
+    )
+    assert create_res.status_code == 201
+    model_id = create_res.json()["id"]
+    entry_dir = model_dir / f"EmbedderTest - {model_id}"
+
+    # Switch between compatible 768-channel embedders while stopped.
+    ok_put = client.put(f"/api/models/{model_id}", json={"embedder": "hubert_base_japanese_l12"})
+    assert ok_put.status_code == 200
+    assert ok_put.json()["embedder"] == "hubert_base_japanese_l12"
+    params = json.loads((entry_dir / "params.json").read_text(encoding="utf-8"))
+    assert params["embedder"] == "hubert_base_japanese_l12"
+    slot_info = get_slot_info_by_model_id(model_id)
+    assert slot_info is not None and slot_info.embedder == "hubert_base_japanese_l12"
+
+    # Reject channel-incompatible embedder change (256ch on 768ch model).
+    bad_channel = client.put(f"/api/models/{model_id}", json={"embedder": "hubert_base_l9fp"})
+    assert bad_channel.status_code == 422
+    assert bad_channel.json()["code"] == "validation_error"
+
+    # Block embedder change while active, while still allowing unchanged embedder + rename.
+    set_active_model_id_getter(lambda: model_id)
+    blocked_put = client.put(f"/api/models/{model_id}", json={"embedder": "hubert_base_l12"})
+    assert blocked_put.status_code == 409
+    assert blocked_put.json()["code"] == "model_in_use"
+
+    noop_embedder_put = client.put(
+        f"/api/models/{model_id}",
+        json={"name": "EmbedderStillActive", "embedder": "hubert_base_japanese_l12"},
+    )
+    assert noop_embedder_put.status_code == 200
+    assert noop_embedder_put.json()["name"] == "EmbedderStillActive"
+    assert noop_embedder_put.json()["embedder"] == "hubert_base_japanese_l12"

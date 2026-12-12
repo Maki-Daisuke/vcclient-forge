@@ -111,3 +111,11 @@ def resolve_rvc_embedder(raw_embedder: object, emb_channels: int) -> ResolvedEmb
         return ResolvedEmbedder(cast(EmbedderType, normalized), output_layer, use_final_proj, fallback=False)
 
     return ResolvedEmbedder(family_map["contentvec"], output_layer, use_final_proj, fallback=True)
+
+
+def get_embedder_channels(embedder: EmbedderType) -> int:
+    """Return the expected feature channel count (256 or 768) for a canonical embedder."""
+    for channels, members in _CANONICAL_BY_CHANNEL.items():
+        if embedder in members:
+            return channels
+    raise ValueError(f"Unknown embedder: {embedder!r}")
