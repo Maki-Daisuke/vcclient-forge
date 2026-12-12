@@ -14,6 +14,7 @@ from .....exception import (
 )
 from ....data_types.slot_manager_data_types import RVCSlotInfo
 from ....voice_changer_const import EmbedderType, InferencerType
+from ...embedder_metadata import VALID_EMBEDDERS, resolve_rvc_embedder
 
 
 def estimate_rvc_model(model_path: Path) -> RVCSlotInfo:
@@ -41,7 +42,7 @@ def estimate_rvc_model_onnx(model_path: Path) -> RVCSlotInfo:
         logger.info("Input shapes: %s", input_shapes)
         logger.info("Output shapes: %s", output_shapes)
         if metadata["version"] == "3.0":
-            return onnx_v3_x(metadata, model_path)
+            return onnx_v3_x(metadata, model_path, input_shapes=input_shapes)
         else:
             return onnx_v2_x(metadata, model_path)
     except Exception as e:
@@ -49,7 +50,11 @@ def estimate_rvc_model_onnx(model_path: Path) -> RVCSlotInfo:
         raise VCClientError(ERROR_CODE_RVC_INVALID_ONNX_MODEL, f"Failed to load metadata: {e}")
 
 
-def onnx_v3_x(metadata: dict[str, Any], model_path: Path) -> RVCSlotInfo:
+def onnx_v3_x(
+    metadata: dict[str, Any],
+    model_path: Path,
+    input_shapes: list[list[Any]] | None = None,
+) -> RVCSlotInfo:
     if metadata["version"] == "3.0":
         version = "v3.0"
     else:
@@ -58,6 +63,23 @@ def onnx_v3_x(metadata: dict[str, Any], model_path: Path) -> RVCSlotInfo:
 
     is_f0 = True if metadata["f0"] == 1 else False
     inferencer_type: InferencerType = "onnxRVC" if metadata["f0"] == 1 else "onnxRVCNono"
+    raw_embedder = metadata.get("embedder")
+    if isinstance(raw_embedder, str) and raw_embedder in VALID_EMBEDDERS:
+        embedder = cast(EmbedderType, raw_embedder)
+    else:
+        emb_channels = 256 if (input_shapes and len(input_shapes[0]) >= 3 and input_shapes[0][-1] == 256) else 768
+        try:
+            resolved = resolve_rvc_embedder(raw_embedder, emb_channels)
+        except ValueError as exc:
+            logger.error("Invalid embedder in v3.0 onnx model: %s (%s)", raw_embedder, exc)
+            raise VCClientError(ERROR_CODE_RVC_INVALID_ONNX_MODEL, f"Invalid embedder: {raw_embedder}") from exc
+        if resolved.fallback:
+            logger.warning(
+                "Unsupported embedder %r in v3.0 ONNX metadata; falling back to %s.",
+                raw_embedder,
+                resolved.embedder,
+            )
+        embedder = resolved.embedder
 
     return RVCSlotInfo(
         slot_index=-1,
@@ -69,7 +91,7 @@ def onnx_v3_x(metadata: dict[str, Any], model_path: Path) -> RVCSlotInfo:
         inferencer_type=inferencer_type,
         sample_rate=metadata["samplingRate"],
         is_f0=is_f0,
-        embedder=cast(EmbedderType, metadata["embedder"]),
+        embedder=embedder,
         pitch_estimator="rmvpe",
         version=version,
         chunk_sec=0.5,
@@ -79,26 +101,31 @@ def onnx_v3_x(metadata: dict[str, Any], model_path: Path) -> RVCSlotInfo:
 
 
 def onnx_v2_x(metadata: dict[str, Any], model_path: Path) -> RVCSlotInfo:
-    embedder: EmbedderType
     raw_embedder = metadata["embedder"]
-    if metadata["embChannels"] == 256 and metadata["embOutputLayer"] == 9 and metadata["useFinalProj"] is True:
-        if raw_embedder in ("hubert-base-japanese", "hubert_base_japanese_l9fp"):
-            embedder = "hubert_base_japanese_l9fp"
-        else:
-            embedder = "hubert_base_l9fp"
-    elif metadata["embChannels"] == 768 and metadata["embOutputLayer"] == 12 and metadata["useFinalProj"] is False:
-        if raw_embedder in ("hubert-base-japanese", "hubert_base_japanese_l12"):
-            embedder = "hubert_base_japanese_l12"
-        else:
-            embedder = "hubert_base_l12"
-    else:
+    emb_channels = metadata["embChannels"]
+    try:
+        resolved = resolve_rvc_embedder(raw_embedder, emb_channels)
+        if (
+            metadata["embOutputLayer"] != resolved.emb_output_layer
+            or metadata["useFinalProj"] is not resolved.use_final_proj
+        ):
+            raise ValueError(
+                f"Embedder layer/proj mismatch: layer={metadata['embOutputLayer']}, useFinalProj={metadata['useFinalProj']}"
+            )
+    except ValueError as exc:
         embedder_label = metadata.get("embedder") or metadata.get("embedder_name")
-        logger.error("Invalid embedder: %s, emb_channels: %s", embedder_label, metadata.get("embChannels"))
+        logger.error("Invalid embedder: %s, emb_channels: %s (%s)", embedder_label, emb_channels, exc)
         raise VCClientError(
             ERROR_CODE_RVC_INVALID_ONNX_MODEL,
-            f"Invalid embedder: {embedder_label}, emb_channels: {metadata.get('embChannels')}",
-        )
+            f"Invalid embedder: {embedder_label}, emb_channels: {emb_channels}",
+        ) from exc
 
+    if resolved.fallback:
+        logger.warning(
+            "Unsupported embedder %r in ONNX metadata; falling back to %s.",
+            raw_embedder,
+            resolved.embedder,
+        )
     logger.info("Trying to import onnx model ---------- embedder_legacy: %s", raw_embedder)
 
     version = "v1"
@@ -130,7 +157,7 @@ def onnx_v2_x(metadata: dict[str, Any], model_path: Path) -> RVCSlotInfo:
         inferencer_type=inferencer_type,
         sample_rate=metadata["samplingRate"],
         is_f0=is_f0,
-        embedder=embedder,
+        embedder=resolved.embedder,
         pitch_estimator="rmvpe",
         version=version,
         chunk_sec=0.5,
