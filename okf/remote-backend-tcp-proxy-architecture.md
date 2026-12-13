@@ -132,7 +132,7 @@ flowchart LR
 
 Because the webview connects to `127.0.0.1`, it classifies the origin as secure. `navigator.mediaDevices.getUserMedia` and WebAudio initialize without certificate warnings or manual certificate installation; the normal OS/browser microphone permission prompt still applies.
 
-### 2. Complete Origin Invariance
+### 2. Origin Invariance
 
 Because the embedded frontend always loads from and connects to `http://127.0.0.1:18888`, the webview and client code do not need to know the actual remote server address. Webview configuration, WebSocket connections, and REST API calls are identical between local and remote execution.
 

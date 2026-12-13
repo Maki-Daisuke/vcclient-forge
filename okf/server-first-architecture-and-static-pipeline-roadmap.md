@@ -1,7 +1,7 @@
 ---
 type: architecture
 title: "Server-First Audio Architecture & Static-Shape Pipeline Roadmap"
-description: "Server-first roadmap for fixed-chunk processing, pitch-estimation and RVC integration, retrieval-free full integration, and measured ONNX retrieval experiments."
+description: "Server-first roadmap for fixed-chunk stream processing, bounded buffering, and concurrent hybrid CPU-GPU pipelining."
 tags: [architecture, audio-dsp, inference, latency, optimization, roadmap]
 timestamp: 2026-10-18T05:12:00Z
 ---
@@ -16,11 +16,11 @@ The deployment assumption is **one user and one active audio client on a local m
 
 The roadmap has three priorities:
 
-- Make **Server Mode** (native OS audio devices) the default, retaining Client Mode as a fallback.
+- Evaluate making **Server Mode** (native OS audio devices) the default for new configurations while retaining Client Mode as a fallback.
 - Reorganize the existing inference worker into a one-way, event-driven stream pipeline with fixed-size inference windows, bounded buffer age, and direct delivery of completed audio to output.
-- Integrate **pitch estimation + RVC first**, then add ContentVec without retrieval, and evaluate ONNX retrieval before attempting retrieval-enabled full integration.
+- Evaluate **concurrent hybrid pipelining** (overlapping host CPU/NPU preparation with GPU vocoder synthesis) alongside fixed runtime shapes and per-device graph optimization (building on `NvTensorRTRTXExecutionProvider`'s internal CUDA Graph capture already shipped in `nvidia` editions).
 
-The local end-to-end latency target is **100 ms or less on documented hardware/model configurations**, subject to measurement and audio-quality checks. CUDA Graph capture is a separate, CUDA-specific optimization gate, not an automatic consequence of integration or fixed shapes.
+The local end-to-end latency target is **100 ms or less on documented hardware/model configurations**, subject to measurement and audio-quality checks.
 
 ---
 
@@ -32,7 +32,7 @@ Upstream `voice-changer` was initially conceived in an era where deep learning m
 
 - **Browser and Network Boundaries**: Web Audio render blocks, transport messages, and inference chunks have different boundaries. Network arrival timing can fluctuate even when message sizes are fixed.
 - **Defensive Variable-Length Design**: The backend's `RVCPipeline` was designed defensively to accept any arbitrary chunk size (`audio.shape[0]`).
-- **Client-First Defaults**: `voice_changer_input_mode` defaults to `"client"`. Server Mode already uses audio callbacks and a conversion worker; its lifecycle polling is not the audio delivery clock.
+- **Client-First Defaults**: `UserSettings.input_mode` (legacy `voice_changer_input_mode`) currently defaults to `"client"`. Server Mode already uses audio callbacks and a conversion worker; its lifecycle polling is not the audio delivery clock.
 
 ### 2.2 Why Fixed-Length Inference Chunks Are the Design Choice
 
@@ -67,7 +67,7 @@ Input callback --> accumulate/split --> input Queue --> inference worker
    +--> split for playback --> output Queue --> output callback
 ```
 
-The existing design has pipeline concurrency, but completed audio must wait for another input callback to collect and forward it. That callback also performs settings/reload checks, allocation, result aggregation, playback splitting, and performance notification. Continuous input normally makes collection recur, but output delivery should follow inference completion rather than depend on the next input arrival.
+The existing design has pipeline concurrency, and active sessions now read immutable runtime snapshots (`_active_snapshot`) without polling `ConfigurationManager` inside callbacks, but completed audio still waits for another input callback to collect and forward it. That callback still performs input channel extraction, gain scaling, meter buffer appends, `convert_chunk_bulk()` accumulation/draining, and playback block splitting into `out_queue` / `monitor_queue`. Continuous input normally makes collection recur, but output delivery should follow inference completion rather than depend on the next input arrival.
 
 ### 3.2 Target: One-Way Stream Processing
 
@@ -103,14 +103,14 @@ Native input callback / WebSocket (`/api/ws/audio`) audio receiver
 - **Inference Ownership and Order**: Keep pitch estimation, feature extraction, and RVC calls serial in one inference worker initially. Their histories and accelerator resources are stateful/shared; parallelize these calls only after defining state ownership and measuring actual device contention.
 - **Post-Inference Path**: Initially run SOLA/crossfade in the inference worker after RVC and publish the result directly to the output slot. This avoids another inter-stage handoff. Measure whether postprocessing delays the following inference before introducing a separate output-processing stage.
 - **Event-Driven Scheduling**: Wake stages when a slot is ready and pass slot identifiers/metadata through bounded queues. This requires a preparation worker and a serial inference worker, not a separate thread for every individual operation.
-- **Defaulting to `"server"` Mode**: New configurations default to `voice_changer_input_mode = "server"`; preserve an existing user's explicit mode and require device selection before starting audio.
-- **Callback Boundary**: Input callbacks copy samples into an available owned, pre-allocated slot and signal readiness before returning; output callbacks fill the supplied `outdata` from completed audio. Move accumulation/splitting, result collection, settings/reload checks, allocation-heavy processing, logging, and notifications out of callbacks.
+- **Defaulting to `"server"` Mode**: Evaluate defaulting new configurations to `input_mode = "server"`, while preserving an existing user's explicit mode and requiring device selection before starting audio.
+- **Callback Boundary**: Input callbacks copy samples into an available owned, pre-allocated slot and signal readiness before returning; output callbacks fill the supplied `outdata` from completed audio. Move accumulation/splitting, result collection, allocation-heavy processing, logging, and notifications out of callbacks.
 - **Preparation Boundary**: A preparation worker owns input accumulation and fixed-window assembly, independently of device block size or WebSocket audio frame boundaries. It may prepare chunk N+1 while inference handles chunk N, while preserving order for stateful filters/resamplers.
 - **Inference Boundary**: The serial inference worker owns pitch/feature/RVC histories and model calls, then applies initial SOLA/crossfade postprocessing and publishes to output. Keep profile changes at safe processing boundaries.
 
 ### 3.3 Output Buffers: Bridge Production and Playback, Not Extra Batch Waiting
 
-**Current experiment:** The existing bulk worker retains digital silence chunks (`0.0`) for at least 200 ms of consecutive silence, then skips them until nonzero output resumes. Main and monitor audio are tracked independently. The threshold is applied at chunk boundaries, so the retained silence can exceed 200 ms by up to one chunk. Playback callbacks fill shortages with silence; this allows queued audio to drain during silent periods, and does not drain backlog during sustained speech. To absorb inference-time jitter when playback resumes from an empty or drained buffer without retaining stale speech tails, both Server Mode (`LocalVoiceChangerInterface`) and Client Mode (`ClientAudio`) insert a chunk-relative silence preroll (`max(0.02, chunk_sec * 0.1)` s) when nonzero audio resumes after silence. Performance-only entries are retained for notifications. In Client Mode, a request with no converted audio ready receives no audio response; compatibility during extended silence still needs verification. This can shorten recorded silence and does not preserve timing between the two output streams. Latency and audio effects still need end-to-end measurement with real devices. The RVC input gate holds open for at least 200 ms below its close threshold. Before skipping inference, it also checks 10 ms RMS windows across the current input chunk so an onset in the crossfade region can reopen the gate. Short noise bursts above the opening threshold can also trigger inference.
+**Current implementation:** The existing bulk worker retains digital silence chunks (`0.0`) for at least 200 ms of consecutive silence, then skips them until nonzero output resumes. Main and monitor audio are tracked independently. The threshold is applied at chunk boundaries, so the retained silence can exceed 200 ms by up to one chunk. Playback callbacks fill shortages with silence; this allows queued audio to drain during silent periods, and does not drain backlog during sustained speech. To absorb inference-time jitter when playback resumes from an empty or drained buffer without retaining stale speech tails, both Server Mode (`LocalVoiceChangerInterface`) and Client Mode (`ClientAudio`) insert a chunk-relative silence preroll (`max(0.02, chunk_sec * 0.1)` s) when nonzero audio resumes after silence. Performance-only entries are retained for notifications. In Client Mode, a request with no converted audio ready receives no audio response; compatibility during extended silence still needs verification. This can shorten recorded silence and does not preserve timing between the two output streams. Latency and audio effects still need end-to-end measurement with real devices. Input DSP runs RNNoise (`enable_noise_suppression`) and high-pass/low-pass filters ahead of the shared hysteresis noise gate (`noise_gate.py`, applied to both `RVCPipeline` conversion and passthrough output), which holds open for at least 200 ms below its close threshold and checks 10 ms RMS windows across the current input chunk so an onset in the crossfade region reopens the gate immediately. Short noise bursts above the opening threshold can also reopen the gate.
 
 #### 3.3.1 Silence-Skip Underrun Mechanism and Relative Preroll Cushion
 
@@ -228,7 +228,7 @@ The upstream RVC [real-time GUI](https://github.com/RVC-Project/Retrieval-based-
 
 Control-plane architecture—decoupling the snapshot-driven session lifecycle (`GET` / `PUT` / `DELETE .../session`, backed by engine `run(snapshot)` / `stop()` with `409 Conflict` active guards and snapshot-controlled recording), pure configuration storage, and explicit compute-device auto-selection—is defined in **[Snapshot-Driven Conversion Engine & Decoupled Storage/Device APIs](./snapshot-driven-pipeline-and-stateless-control-api.md)**. That document is the single source of truth for configuration handling and session control, replacing the earlier `ConfigurationManager` acceptance/notification/application draft.
 
-From the **audio-pipeline perspective**, this separation relies on explicit audio-format, routing, and state-ownership contracts between interchangeable input/output adapters and inference components (`RVCPipeline` / proposed `BoostModePipeline`):
+From the **audio-pipeline perspective**, this separation relies on explicit audio-format, routing, and state-ownership contracts between interchangeable input/output adapters and inference components (`RVCPipeline` and candidate pipelined/single-graph variants):
 
 - **Input/Output Adapter Independence**: The Svelte 5 UI now supports both Server Mode (native audio) and Client Mode (browser audio over `/api/ws/audio`) and has replaced the legacy `web_front/` bundles. As future work, browser audio may use independently selectable WebSocket-backed input/output adapters rather than a coupled "Client Mode" switch: first reproducing the native/native and browser/browser combinations (already working), and later evaluating native input with browser output or browser input with native output. The earlier Server/Client Mode descriptions specify the initial paired configurations, not a permanent coupling between input and output; mode names could remain as presets. Mixed routing requires explicit format conversion, clock-drift and network-jitter handling, and disconnect/recovery policies before it is supported; it does not introduce multiple simultaneous inputs or multi-user sessions.
 - **Routing and Monitor Output Contract**: Preserve the existing monitor capability: the minimum routing contract is **one selected input, one main output, and one optional monitor output**, not a single output only. Keep the monitor's signal source distinct from its destination adapter. Each enabled output needs independently owned bounded buffering/read positions, rate conversion and gain as required, and its own overflow/underflow and failure policy. Outputs must not compete to consume one queue, and a slow or disconnected output must not block inference or the other output. Account for independent playback clocks and define safe buffer lifetime if audio storage is shared. Arbitrary output counts are not required for the initial modularization.
@@ -280,10 +280,10 @@ This eliminates vocoder latency from the perceived pipeline time without requiri
 
 ### 4.3 GPU IO Binding and Scoped CUDA Graphs
 
-Rather than capturing an entire heterogeneous graph, CUDA optimization is scoped exclusively to the standalone vocoder stage:
-- Pre-allocate device memory for ContentVec/F0 input tensors and audio output waveforms using ONNX Runtime IO Binding.
-- Tensor shapes for the vocoder remain static for a given chunk size (`[1, 512, D]` or equivalent).
-- CUDA Graph capture may be evaluated conditionally for the isolated vocoder session, where kernel launch overhead can be eliminated without multi-stage synchronization hazards.
+In `nvidia` editions, `NvTensorRTRTXExecutionProvider` (Ampere / RTX 30 series and newer) already executes all three pipeline sessions (`pitch_estimator`, `embedder`, and `rvc`) with internal CUDA Graph capture enabled through standard `session.run()` calls (see [TensorRT-RTX & CUDA Graph Evaluation](./tensorrt-rtx-and-cuda-graph-evaluation.md)). For `CUDAExecutionProvider` (used on Turing GPUs or when comparing a dedicated GPU vocoder stage in the concurrent hybrid pipeline), `RMVPE` and `FCPE` cannot be graph-captured under `CUDAExecutionProvider` and `session.run()` returns empty outputs on run 2+, so any `CUDAExecutionProvider`-level graph optimization remains scoped exclusively to the standalone vocoder stage via `IOBinding`:
+- Pre-allocate device memory for feature/F0 input tensors and audio output waveforms using ONNX Runtime `IOBinding`.
+- Tensor shapes for the vocoder remain static for a given chunk size (`[1, T, D]`).
+- Scoped `CUDAExecutionProvider` graph capture may be evaluated conditionally for the isolated vocoder session if measurements show a benefit beyond standard execution.
 
 ---
 

@@ -78,7 +78,7 @@ TypeError: VCServer.start() got an unexpected keyword argument 'host'
 ```
 
 ### Root Cause
-[`vcserver.py`](../backend/vcclient/server/vcserver.py) accepts `host`, `port`, `https`, and `allow_origins` in its `__init__()` constructor, while `start()` takes zero arguments. The decompiler mistakenly placed all constructor keyword arguments onto `vcserver.start(...)`.
+At the time of reconstruction, [`vcserver.py`](../backend/vcclient/server/vcserver.py) accepted `host`, `port`, `https`, and `allow_origins` in its `__init__()` constructor, while `start()` took no arguments (`https` and `allow_origins` were later removed when self-signed HTTPS was dropped). The decompiler mistakenly placed all constructor keyword arguments onto `vcserver.start(...)`.
 
 ### Fix
 Instantiated `VCServer` with arguments and called `vcserver.start()` without parameters, wrapping `allow_origins` in a list as expected by `VCServer.__init__`.
@@ -88,7 +88,7 @@ Instantiated `VCServer` with arguments and called `vcserver.start()` without par
 ## 4. Web UI Collapse via Pydantic 422 (`VCClientError` as Return Value)
 
 ### Symptom
-When a model failed to load, subsequent HTTP requests to `GET /api/voice-changer-manager/information` returned HTTP 422 Unprocessable Entity, crashing the frontend state machine.
+When a model failed to load, subsequent HTTP requests to the legacy `GET /api/voice-changer-manager/information` endpoint (later replaced by `GET /api/session`) returned HTTP 422 Unprocessable Entity, crashing the frontend state machine.
 
 ### Root Cause
 In the reconstructed `voice_changer.py` (now maintained in [`voice_changer.py`](../backend/vcclient/voice_changer/voice_change_manager/voice_changer.py)):

@@ -22,9 +22,9 @@ VCClient Forge fundamentally redesigns the relationship between the client UI an
 
 Forge **inverts this control hierarchy**:
 
-1. **Pure HTTP/WebSocket Server**: The Python backend does one thing only—it serves voice-conversion endpoints and audio streaming. It never launches browsers, spawns UIs, or monitors `stdin`.
-2. **Client-Driven Lifecycle**: The user-facing launcher (the Wails desktop binary on Windows, or `start.bat` / `start.sh` for browser/headless environments) owns and manages the backend process.
-3. **Standard OS Signals and Two-Stage Shutdown**: Custom stdin polling loops are replaced by standard OS signals (`SIGINT`, `SIGTERM`, and Windows `SIGBREAK`), backed by a fail-safe two-stage Ctrl+C handler that guarantees instantaneous force-exit if cleanup ever hangs.
+1. **Pure HTTP/WebSocket Server**: The Python backend serves voice-conversion endpoints and audio streaming (plus an isolated `export-onnx` CLI subcommand used in a short-lived subprocess during `.pth` import). It never launches browsers, spawns UIs, or monitors `stdin`.
+2. **Client-Driven Lifecycle**: The user-facing launcher—the Wails v3 desktop binary (`vcclient-forge.exe` on Windows, `vcclient-forge` / `MacStart.command` on Linux and macOS) or `start.bat` / `start.sh` for web-browser and headless workflows—owns and manages the backend process.
+3. **Standard OS Signals and Two-Stage Shutdown**: Custom stdin polling loops are replaced by standard OS signals (`SIGINT`, `SIGTERM`, and Windows `SIGBREAK`), backed by a two-stage Ctrl+C handler that forces immediate process exit via `os._exit(1)` if cleanup hangs.
 
 This architectural inversion removed hundreds of lines of dead weight, eliminated unneeded external dependencies (`fire`), and established clean, standardized process lifecycle management.
 
@@ -67,14 +67,13 @@ Forge establishes strict boundaries: **Python is strictly a server; launchers ar
 ```
 [Forge Architecture: Client-Driven Lifecycle]
 
-   Windows Desktop User                    Linux / Mac / Browser User
-  ┌───────────────────────┐               ┌──────────────────────────┐
-  │  vcclient-forge.exe   │               │   start.sh / start.bat   │
-  │     (Wails App)       │               │     (Shell Script)       │
-  └──────────┬────────────┘               └────────────┬─────────────┘
-             │ Spawns & monitors                       │ Spawns backend &
-             │ child process                           │ opens default browser
-             ▼                                         ▼
+    Desktop App User (Win / macOS / Linux)        Web Browser / Headless User
+  ┌─────────────────────────────────┐           ┌──────────────────────────┐
+  │ vcclient-forge(.exe) (Wails v3) │           │   start.sh / start.bat   │
+  └────────────────┬────────────────┘           └────────────┬─────────────┘
+                   │ Spawns & monitors                       │ Spawns backend &
+                   │ child process                           │ opens default browser
+                   ▼                                         ▼
   ┌──────────────────────────────────────────────────────────────────┐
   │                     Python Backend (main.py)                     │
   │       - Parses CLI with standard argparse (--host, --port)       │
@@ -87,34 +86,34 @@ Forge establishes strict boundaries: **Python is strictly a server; launchers ar
 
 | Component | Responsibility | Does NOT Do |
 | :--- | :--- | :--- |
-| **Wails Desktop (`vcclient-forge.exe`)** | Supervise backend child process; display bootstrap loading screen with xterm.js terminal; navigate WebView to server URL upon readiness; kill child on window close. | Implement audio DSP or model inference directly. |
+| **Wails Desktop (`vcclient-forge.exe` / `vcclient-forge`)** | Supervise backend child process (or proxy `--remote`); display bootstrap loading screen with xterm.js terminal; navigate WebView to server URL upon readiness; terminate child on window close. | Implement audio DSP or model inference directly. |
 | **Shell Launchers (`start.bat`, `start.sh`)** | Start backend binary; wait briefly; launch system default browser pointing to `http://127.0.0.1:18888/`. | Contain application logic or Python wrappers. |
-| **Python Backend (`main.py`)** | Initialize audio devices; load ONNX pipelines; bind HTTP/WebSocket server; handle graceful OS signals. | Launch browsers; manage UI windows; poll stdin; generate SSL keys. |
+| **Python Backend (`main.py`)** | Initialize audio devices; load ONNX pipelines; bind HTTP/WebSocket server; handle graceful OS signals; run isolated `export-onnx` subprocesses on `.pth` import. | Launch browsers; manage UI windows; poll stdin; generate SSL keys. |
 
 ---
 
 ## 3. User Entry Points
 
-With control inverted, user interactions become intuitive and single-action:
+With control inverted, each launch mode has a single entry point:
 
-### Windows Desktop (Standard User)
-- **Action**: Double-click `vcclient-forge.exe`.
+### Desktop App (Windows / macOS / Linux)
+- **Action**: Double-click `vcclient-forge.exe` (Windows), run `MacStart.command` (macOS), or run `./vcclient-forge` (Linux).
 - **What happens**:
   1. Wails launches immediately and shows a lightweight native bootstrap screen with an embedded xterm.js terminal.
-  2. Wails spawns the backend process (`python backend/main.py` in dev or `main.exe` in package) with stdout/stderr pipes.
+  2. Wails spawns the backend process (`python backend/main.py` in dev or `main.exe` / `main` in package) with stdout/stderr pipes.
   3. Wails captures stdout/stderr, pushes real-time `backend-log` events, and displays them via xterm.js with ANSI formatting.
-  4. Once stdout outputs `Application: http://localhost:18888`, Wails triggers `backend-ready` and automatically navigates its WebView to the application.
+  4. Once stdout outputs `Application: http://localhost:18888`, Wails triggers `backend-ready` and navigates its WebView to the application.
 
-### Linux / macOS / Headless Windows (Browser Workflow)
-- **Action**: Run `./start.sh` (or `start.bat` on Windows without Wails).
+### Web Browser Workflow (Windows / macOS / Linux)
+- **Action**: Run `start.bat` (Windows) or `./start.sh` (Linux / macOS).
 - **What happens**:
-  1. The script initiates background browser opening (`xdg-open`, `open`, or `start http://127.0.0.1:18888/`).
-  2. The script executes the backend executable (`exec "$SCRIPT_DIR/main" "$@"`).
+  1. The script initiates background browser opening (`start`, `open`, or `xdg-open` targeting `http://localhost:18888/`).
+  2. The script executes the bundled backend executable (`main.exe` or `main`).
   3. The launcher opens the browser at the default URL. If the backend is still initializing, reload the page once the server is ready.
 
 ### Developers / Advanced Automation
 - **Action**: `uv run --project backend python backend/main.py [--host 0.0.0.0] [--port 18888]`
-- Standard CLI argument parsing (`argparse`) with zero external dependency overhead.
+- Standard CLI argument parsing (`argparse`) without external CLI framework dependencies (also providing `main.py export-onnx` for isolated `.pth` conversion).
 
 ### Headless Linux
 

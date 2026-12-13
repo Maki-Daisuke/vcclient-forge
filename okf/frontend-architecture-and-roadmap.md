@@ -1,13 +1,13 @@
 ---
 type: architecture
-title: "Next-Gen Frontend Architecture: Svelte 5, Native WebSocket, and Native Desktop Packaging"
-description: "Server-Mode-first Svelte 5 UI replacement, native WebSocket notifications (/api/ws/status), and Client Mode audio streaming (/api/ws/audio)."
+title: "Frontend Architecture: Svelte 5, Native WebSocket, and Desktop Packaging"
+description: "Svelte 5 UI replacement, native WebSocket notifications (/api/ws/status), and Client Mode audio streaming (/api/ws/audio)."
 tags:
   [frontend, svelte, websocket, wails, i18n, performance, architecture, desktop]
-timestamp: 2026-10-18T06:30:00Z
+timestamp: 2026-12-13T00:00:00Z
 ---
 
-# Next-Gen Frontend Architecture: Svelte 5, Native WebSocket, and Native Desktop Packaging
+# Frontend Architecture: Svelte 5, Native WebSocket, and Desktop Packaging
 
 **Transport decision (2026-11-19):** Replace Socket.IO (`python-socketio` and `socket.io-client`) with two purpose-specific native FastAPI WebSocket endpoints (`/api/ws/status` for realtime telemetry JSON frames and `/api/ws/audio` for raw `<f4` binary PCM audio streaming). This reverses the earlier 2026-11-09 decision to retain Socket.IO once old `web_front/` client compatibility was formally dropped, removing unneeded framing/tuple-packing overhead, `asyncio.run()` per-thread emissions, and third-party socket dependencies. The historical 2026-11-09 echo benchmark measurements below are preserved for reference.
 
@@ -19,7 +19,7 @@ The UI uses Svelte 5 and TypeScript with a layout based on v2.1.4. Bits UI provi
 
 ### Frontend API integration
 
-- [Model catalog](../frontend/src/lib/catalog.svelte.ts) and [upload](../frontend/src/lib/model-upload.ts) use NanoID model IDs. Icon URLs include the icon revision. Dropped ZIP files are unpacked in the browser before uploading model and index files. Uploads, reordering, and display/default edits can run during conversion, while the Model Advanced Settings dialog ([`Models.svelte`](../frontend/src/components/Models.svelte)) also lets users switch compatible same-channel embedders (`ContentVec` / `Japanese HuBERT (rinna)`) while stopped (`409 model_in_use` if active). The backend protects the active model from deletion.
+- [Model catalog](../frontend/src/lib/catalog.svelte.ts) and [upload](../frontend/src/lib/model-upload.ts) use NanoID model IDs. Icon URLs include the icon revision. Dropped ZIP files are unpacked in the browser before uploading model and index files. Uploads, reordering, and display/default edits can run during conversion, while the Model Advanced Settings dialog ([`Models.svelte`](../frontend/src/components/Models.svelte)) lets users select the per-model embedder (`Auto`, `ContentVec`, or `Japanese HuBERT (rinna)`, resolved against the model's `256`- or `768`-channel input at session startup) while stopped (`409 model_in_use` if active). The backend protects the active model from deletion.
 - [Session state](../frontend/src/lib/session.svelte.ts) and the [API client](../frontend/src/lib/api.ts) coordinate persisted settings, device discovery, and active conversion. Device auto-selection recommends a target while stopped, and the UI stages the choice for Start. The client polls session state during startup, serializes live edits with a 100 ms throttle, and stops through `DELETE /api/session`, which finalizes an active recording.
 - [Client audio](../frontend/src/lib/client-audio.svelte.ts) uses `AudioWorklet` and sends float32 mono PCM over `/api/ws/audio`. Reloading the UI can reconnect to an active Client Mode session. When a connection is superseded (`4001`), the previous client releases capture and the backend session continues.
 - [Server Mode meters](../frontend/src/lib/audio-meters.svelte.ts) read `/api/ws/status`. Client Mode meters use Web Audio `AnalyserNode`s. The UI downloads the latest recording from `/api/recordings/latest`, and the [log viewer](../frontend/src/components/LogWindow.svelte) polls `/api/logs`.
@@ -32,6 +32,7 @@ See the [developer guide](../README_dev.md#svelte-frontend-development) for comm
 - **Shared output gain in Server Mode.** The main and monitor output callbacks both use the same output gain. The UI exposes one output volume control for both. See the [native audio callbacks](../backend/vcclient/voice_changer/voice_change_manager/local_voice_changer_interface.py).
 - **WASAPI mode, probed formats, and device selection in Server Mode.** Server Mode exposes individual WASAPI shared/exclusive selections for input, output, and monitor, probed supported sample rates (`/api/devices/audio/inputs/{device_index}/formats`, `/api/devices/audio/outputs/{device_index}/rates`), and input channel selection under the Advanced Device Settings toggle, while hiding duplicate output/monitor picks in the default device list. See the [browser regression test](../frontend/tests/wasapi.spec.ts).
 - **Browser microphone processing in Client Mode.** Echo cancellation, noise suppression, and automatic gain control default to off. The UI stores the user's selections in browser local storage and applies them when opening the microphone. See the [browser audio handler](../frontend/src/lib/client-audio.svelte.ts).
+- **Backend RNNoise, filters, noise gate, and passthrough DSP.** [`NoiseSettings.svelte`](../frontend/src/components/NoiseSettings.svelte) exposes the live-adjustable RNNoise toggle (`enable_noise_suppression`) alongside high-pass/low-pass filters and the noise gate in both Server Mode and Client Mode. Enabling passthrough (`pass_through`) runs all enabled input DSP stages on output, monitor, and recording streams while bypassing voice conversion.
 
 ### Hands-on checks during the Svelte migration
 
@@ -72,9 +73,7 @@ Forge replaced `web_front/` with the Svelte 5 UI (`frontend/`) and deprecated le
 While Forge prioritizes **Server Mode** (native OS audio devices) for low latency, browser-based audio streaming (Client Mode) remains an invaluable capability:
 
 - **Cross-Platform Portability**: Web Audio capture remains available without installing Forge's native audio backend on the client device.
-- **Instant Fallback**: A reliable safety net when host audio drivers (WASAPI/CoreAudio/PortAudio) fail or conflict.
-
-Client Mode is developed incrementally and is not a prerequisite for replacing the old UI.
+- **Fallback Path**: Provides browser-managed capture and playback when host audio drivers (WASAPI/CoreAudio/PortAudio) fail or conflict.
 
 ### 3.2 Historical Socket.IO Transport (Replaced 2026-11-19)
 
@@ -171,21 +170,19 @@ The framework decision followed the settings investigation, rather than precedin
 2. The new UI therefore needs a fresh interaction/state/synchronization design. React could implement that design correctly, but the legacy UI's use of React is not a requirement to choose React again.
 3. For this local audio-control application, Forge chooses **Svelte 5 + Vite** as a lightweight fit for reactive settings, localized meter updates, and desktop packaging. The aim is a smaller, simpler frontend, not a claim that React is inherently unsuitable or that Svelte automatically fixes synchronization bugs.
 
-This is a deliberate framework choice after deciding to redesign the UI, rather than a like-for-like React rewrite. Bundle size, CPU/memory usage, and responsiveness will still be measured in this application.
+This is a deliberate framework choice after deciding to redesign the UI, rather than a like-for-like React rewrite.
 
-| Dimension                   | Legacy Frontend (`web_front` / `client`)   | Next-Gen Forge Frontend (`frontend/`)                                               |
+| Dimension                   | Legacy Frontend (`web_front` / `client`)   | Forge Frontend (`frontend/`)                                                        |
 | --------------------------- | ------------------------------------------ | ----------------------------------------------------------------------------------- |
 | **Framework**               | React 18/19 SPA                            | **Svelte 5** (Runes: `$state`, `$derived`, `$effect`)                               |
 | **Rendering Engine**        | Virtual DOM (Varying diffing overhead)     | **No Virtual DOM** (Direct DOM updates)                                             |
-| **Audio Meter Performance** | Frequent updates can cause broad rerenders | Localized updates, measured at the display refresh rate                             |
-| **Bundler**                 | Webpack 5 (~2.6MB bundle)                  | **Vite**, with build time and bundle size measured in this project                  |
-| **State Management**        | UI values closely coupled to API responses | **SSOT Reactive Store** with optimistic updates, debounced sync, and ordered writes |
+| **Audio Meter Performance** | Frequent updates can cause broad rerenders | Localized updates driven by `/api/ws/status` (Server Mode) or `AnalyserNode` (Client Mode) |
+| **Bundler**                 | Webpack 5 (~2.6MB bundle)                  | **Vite** (`frontend/dist`)                                                          |
+| **State Management**        | UI values closely coupled to API responses | **SSOT Reactive Store** with optimistic draft updates, throttled sync, and ordered writes |
 
 ### Settings Redesign: Decouple Interaction from REST Synchronization
 
-This is a redesign prompted by the verified legacy behavior in Section 1, not merely a recommendation to adopt a reactive store. Pitch/index change handlers mutate shared slot state and start an asynchronous update without awaiting it. The downstream code awaits a REST PUT, then starts a GET to reload the slot list; the displayed value has no independent local draft state. This creates per-change request traffic and makes normal visual updates depend on server synchronization. Failed or out-of-order synchronization is a plausible contributor to the reported unresponsive sliders, not a browser-reproduced root cause. The underlying problem is the coupling of interaction and synchronization, not the use of `await` or React itself.
-
-**Decision: UI interaction must not depend on a REST roundtrip.** Replacing React with Svelte, or adding a store around the same request-per-change handlers, would preserve the underlying design problem. Component handlers update local draft settings synchronously; a separate settings coordinator owns communication, ordering, and recovery.
+Prompted by the legacy behavior in Section 1, [`session.svelte.ts`](../frontend/src/lib/session.svelte.ts) decouples UI interaction from REST roundtrips. Component handlers update local draft settings synchronously, while the session coordinator owns communication, ordering, and recovery:
 
 ```text
 [Slider / Settings Component]
@@ -195,22 +192,20 @@ This is a redesign prompted by the verified legacy behavior in Section 1, not me
     |
     | latest pending values
     v
-[Settings Coordinator: Debounce + Coalesce + Serialize]
+[Settings Coordinator: 100 ms Throttle + Coalesce + Serialize]
     |                             ^
-    | REST settings write         | acknowledgement / error
+    | PUT /api/settings (stopped) | acknowledgement / error
+    | PUT /api/session  (running) |
     v                             |
-[Python Backend: Confirmed Settings]-+
+[Python Backend: Confirmed State]-+
 ```
 
-The shared frontend settings model gives components one consistent view, but distinguishes **the user's current draft** from **the backend's confirmed settings**. Server acknowledgements must not overwrite newer local edits or gate slider movement.
+The frontend settings model distinguishes **the user's current draft** from **the backend's confirmed state** so server acknowledgements do not overwrite newer local edits or block slider movement:
 
-- **Interaction**: No REST calls or waits for server completion in slider change handlers. Local feedback remains available while a save is pending or has failed.
-- **Synchronization**: Debounce intermediate edits (initial target: 100 ms), coalesce pending changes to their latest values, and serialize settings writes through one coordinator rather than queuing every input event.
-- **Final Value**: Flush the latest pending value on interaction completion, including keyboard interaction. If a write is already in flight, send it next rather than starting a concurrent write.
-- **Acknowledgements**: Track local edit generations; reconcile server-normalized values only when they correspond to the current edit. A stale acknowledgement cannot replace a newer draft.
-- **Recovery**: Show pending/error state and support retry or explicit reload of confirmed settings. A failed save must not silently discard edits or disable the slider.
-- **Application**: Keep scalar changes separate from model/profile changes. Apply changes at inference chunk boundaries and avoid recompilation for ordinary scalar updates.
-- **Acceptance**: Simulate rapid dragging, slow responses, stale acknowledgements, and failed saves. Slider movement must remain immediate, writes must be bounded/coalesced, and the latest value must reach the backend after successful synchronization. Also verify keyboard completion and model changes during conversion.
+- **Immediate local interaction**: Slider and toggle handlers mutate local draft state without awaiting HTTP completion, keeping controls responsive while a write is in flight or after a save error.
+- **Throttled, serialized writes**: Intermediate edits coalesce over a 100 ms throttle window through a single serialized write queue, flushing the latest pending value when an interaction finishes (including keyboard adjustments) instead of issuing overlapping `PUT` requests.
+- **Stale-response protection & recovery**: Local edit generations prevent older acknowledgements from overwriting newer drafts, while failed writes surface error state without silently discarding user edits.
+- **Stopped vs. active application**: While stopped, edits persist through `PUT /api/settings` and `PUT /api/models/{id}` without constructing pipelines; while running, live-safe DSP/model scalar changes apply at chunk boundaries via `PUT /api/session` (`200 OK`), while locked topology controls remain disabled until Stop.
 
 ---
 

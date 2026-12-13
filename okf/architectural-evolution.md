@@ -10,7 +10,7 @@ timestamp: 2026-10-14T12:26:00Z
 
 ## 1. Evolution from 1.x to 2.x
 
-Upstream `voice-changer` underwent a radical architectural overhaul that was never publicly committed to Git:
+Upstream `voice-changer` underwent a major architectural overhaul that was never publicly committed to Git:
 
 | Dimension | 1.x Series (GitHub Master) | 2.x Series (`v2.0.78-beta`) |
 |---|---|---|
@@ -24,9 +24,9 @@ Forge's later removal of PyTorch from the real-time inference path is a separate
 
 ## 2. Anatomy of the Upstream "Chimera Monorepo"
 
-The upstream repository grew organically as a multi-purpose monorepo housing unrelated sub-projects (all five upstream directories below were removed in Forge, with `frontend/` replacing `web_front/`, `desktop/` replacing `client/`, and `docs/` now holding only the user-facing `README.txt` and `README_ja.txt` quick-start guides):
+The upstream repository grew organically as a multi-purpose monorepo housing unrelated sub-projects (all five upstream directories below were removed in Forge, with `frontend/` replacing `web_front/`, `desktop/` replacing `client/`, and `docs/` now holding only user-facing quick-start and troubleshooting documentation):
 
-* **`docs/` (Upstream Voice Recorder, Removed)**: Not documentation, but a standalone client-side Web application ("Voice Recorder") hosted on GitHub Pages (`https://w-okada.github.io/voice-changer/`). Used in 2022 to record reading scripts (including Natsume Soseki's *I Am a Cat* and the ITA corpus) to build training datasets for MMVC. Not used by VCClient. (In Forge, `docs/` contains only `README.txt` and `README_ja.txt`.)
+* **`docs/` (Upstream Voice Recorder, Removed)**: Not documentation, but a standalone client-side Web application ("Voice Recorder") hosted on GitHub Pages (`https://w-okada.github.io/voice-changer/`). Used in 2022 to record reading scripts (including Natsume Soseki's *I Am a Cat* and the ITA corpus) to build training datasets for MMVC. Not used by VCClient. (In Forge, `docs/` contains `README.txt`, `README_ja.txt`, and `en/troubleshooting.md`.)
 * **`trainer/` (Removed)**: Dockerfiles and notebooks for training MMVC models on Google Colab or local GPU rigs.
 * **`client/` (Removed)**: Electron wrapper assets for desktop packaging, superseded by `desktop/` (Wails v3).
 * **`server/` (Removed)**: The frozen 2024 source of the v1.x server, superseded by `vcclient_dev` / `backend/vcclient/`.
@@ -42,11 +42,11 @@ During initial reverse-engineering, a copy of `main.py` was mistakenly placed bo
 
 ## 4. Architectural Transformation: Frontend / Backend Symmetric Separation
 
-Forge established an immediately intuitive, modern full-stack architecture that cleanly separates frontend and backend:
+Forge established a full-stack layout that separates frontend and backend:
 
-### 4.1. Fully Decoupled `backend/`
-* **Package Modernization**: Renamed legacy `vcclient_dev` to clean `vcclient` and consolidated all Python code under `backend/`.
-* **Isolated uv Environment**: `pyproject.toml`, `uv.lock`, and standalone `.venv` reside directly inside `backend/`, cleanly decoupling backend Python dependencies from root task runners.
+### 4.1. Decoupled `backend/`
+* **Package Modernization**: Renamed legacy `vcclient_dev` to `vcclient` and consolidated all Python code under `backend/`.
+* **Isolated uv Environment**: `pyproject.toml`, `uv.lock`, and standalone `.venv` reside directly inside `backend/`, decoupling backend Python dependencies from root task runners.
 * **Where the backend serves the built UI from**: `vcclient.server.server_const.get_frontend_path()` resolves `frontend/dist` via relative anchors from `__file__`, ensuring identical asset resolution both in local development and inside extracted portable packages.
 
 ### 4.2. Svelte Frontend Deployment

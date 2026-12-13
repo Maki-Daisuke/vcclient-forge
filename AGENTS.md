@@ -60,15 +60,15 @@ When exploring the codebase, searching text, or inspecting files via terminal co
 
 ### 1. Pure-ONNX Inference Engine
 
-- **Inference is 100% pure ONNX Runtime**: Feature extraction (`ContentVec`), pitch estimation (`RMVPE` / `FCPE`), and neural synthesis (`RVC`) run entirely on ONNX Runtime and NumPy.
+- **Runtime Inference Uses ONNX Runtime (No PyTorch)**: Feature extraction (`ContentVec` / `Japanese HuBERT`), pitch estimation (`RMVPE` / `FCPE`), and neural synthesis (`RVC`) run on ONNX Runtime and NumPy, while optional RNNoise input noise suppression loads `pyrnnoise`'s native C shared library directly via `ctypes`.
 - **No PyTorch in Inference Hot Paths**: PyTorch (`torch`) is strictly a CPU-only utility used during offline model import to export legacy `.pth` models to `.onnx` (`export_pth_to_onnx`). Never introduce `torch` or `torch.Tensor` into `voice_changer.py`, `rvc_pipeline.py`, or any audio streaming path.
 
 ### 2. Audio Processing Hot Path
 
 - Audio callbacks in `local_voice_changer_interface.py` run on real-time PortAudio threads.
 - All PortAudio operations—device enumeration, sample-rate probing, and opening/running local converter streams (`launch_converter`)—must execute on the single dedicated `audio-device-worker` thread (`run_on_audio_device_thread` in `audio_device_manager.py`) so every stream shares the thread/COM context that called `Pa_Initialize()`. Initialized device cache lookups must read under a lock without queuing on `audio-device-worker` while conversion is running.
-- Keep memory allocations inside callbacks and the conversion loop to the absolute minimum. No unnecessary copying, zero eagerly formatted debug strings, and no blocking I/O on audio threads.
-- Crossfade and SOLA overlap-add algorithms in `crossfade_processor.py` manage seamless chunk stitching.
+- Keep memory allocations inside callbacks and the conversion loop to a minimum. Avoid unnecessary copying, eagerly formatted debug strings, and blocking I/O on audio threads.
+- Crossfade and SOLA overlap-add algorithms in `crossfade_processor.py` manage chunk boundary stitching.
 
 ---
 

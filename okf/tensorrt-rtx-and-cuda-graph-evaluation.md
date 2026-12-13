@@ -138,22 +138,19 @@ Evaluated alongside the TRT-RTX check while reviewing the `v2.0.78-forge.0.4.0` 
 
 ---
 
-## 7. Open Questions & Pre-Implementation Checklist
+## 7. Remaining Follow-Up Questions
 
-- **Full `RVCPipeline` construction & `warmup()` (including `onnx_upscaler`)**: Verify end-to-end `RVCPipeline` initialization, `_verify_device_sessions()`, and `warmup()` on `TRT-RTX` before adding `TRT-RTX` to `device_selector.py`; resolve `make_onnx_upscaler`'s `Resize` (`axes=[2]`) importer failure (test full-rank `scales=[1, 1, 2]` without `axes`, or keep upscaling outside `TRT-RTX`).
-- **Start-time vs. auto-select `CUDA` fallback policy**: Decide whether `TRT-RTX -> CUDA` fallback stays strictly in `device_selector.py` (Auto-Select) or whether Start / post-model-switch pipeline builds should also automatically retry `CUDA` if `TRT-RTX` fails.
-- **`enable_cuda_graph` explicit vs. default variance**: Re-benchmark `FCPE` (`2.44 ms` default vs. `0.69–0.74 ms` explicit `"True"` vs. `1.53 ms` in §3.1) under controlled cache isolation to determine whether explicit `"True"` changes behavior or if the observed difference was run-to-run variance.
-- **Dynamic chunk resizing**: Verify TRT-RTX engine stability and latency spikes when `chunk_sec` / `extra_frame_sec` change (requiring wide profiles or session rebuild).
+- **`enable_cuda_graph` explicit vs. default variance**: Re-benchmark `FCPE` (`2.44 ms` default vs. `0.69–0.74 ms` explicit `"True"` vs. `1.53 ms` in §3.1) under controlled cache isolation to determine whether explicit `"True"` / `"1"` changes behavior or if the observed difference was run-to-run variance.
 - **Broader model coverage**: Benchmark additional RVC variants (`fp16` ONNX exports, `v1`, `rinna_hubert`, non-F0 models) and measure inference without `CUDAExecutionProvider` / `nvidia-*` installed (`onnxruntime` + `onnxruntime-ep-nv-tensorrt-rtx-cu13`).
 - **Low-VRAM Ampere hardware (e.g., RTX 3050 4GB/6GB/8GB)**: Confirm engine build/runtime VRAM overhead and `nv_max_workspace_size` / `nv_weight_streaming_budget` behavior alongside games.
-- **Cold/Warm UX & caching**: Even with `nv_runtime_cache_path`, `session_create + first_run` took `~5.0 s` for RVC (and `~10.6 s` cold) vs. `~0.72 s` on CUDA EP. Decide cache directory placement and startup/progress feedback.
+- **Cold-cache warmup progress UX**: Initial engine compilation (`~10.6 s` cold, `~5.0 s` warm reload on RVC vs. `~0.72 s` on CUDA EP) currently runs during `starting`; evaluate whether finer-grained startup progress feedback is helpful in the UI.
 
 ---
 
 ## 8. Implementation Summary & Full-Pipeline Verification (`2026-11-29`)
 
 1. **Provider & Device Ranking (`backend/vcclient/device/`)**:
-   - Added `onnxruntime-ep-nv-tensorrt-rtx-cu13>=0.5.0` exclusively to the `cuda` optional dependency group on Windows x64 and Linux (`backend/pyproject.toml` + `backend/uv.lock`), keeping `standard` distributions untouched, and wired `--collect-all onnxruntime_ep_nv_tensorrt_rtx` into `scripts/build_package.py`.
+   - Added `onnxruntime-ep-nv-tensorrt-rtx-cu13>=0.5.0` exclusively to the `nvidia` (formerly `cuda`) optional dependency group on Windows x64 and Linux (`backend/pyproject.toml` + `backend/uv.lock`, now paired with `onnxruntime-gpu 1.32.0`), keeping `standard` distributions untouched, and wired `--collect-all onnxruntime_ep_nv_tensorrt_rtx` into `scripts/build_package.py`.
    - `providers/tensorrt_rtx.py` registers the EP plugin via `register_execution_provider_library`, enumerates supported RTX GPUs into `reload_device_catalog()` as `tensorrt_rtx:<idx>` (`[TensorRT-RTX] <GPU>`), enables `"enable_cuda_graph": "1"`, and persists compiled caches under `<tempdir>/vcclient/tensorrt_rtx_cache`.
    - `device_selector.py` ranks `tensorrt_rtx` (`0`) ahead of `cuda` (`1`), preserving **Auto-Select-only fallback**: Turing (`RTX 20` / `GTX 16`) GPUs return zero TRT-RTX EP devices (`is_tensorrt_rtx_available() == False`) and fall back to `[CUDA]`, whereas normal **Start** and post-model-switch pipeline builds keep using the configured device directly.
 2. **Resolved Runtime Shape Limits (`RMVPE`, `FCPE`, `ContentVec`) & Replaced `onnx_upscaler`**:
