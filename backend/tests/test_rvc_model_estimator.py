@@ -28,7 +28,7 @@ def _write_minimal_onnx(path: Path, metadata: dict[str, Any]) -> Path:
     y = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 1])
     node = helper.make_node("Identity", inputs=["x"], outputs=["y"])
     graph = helper.make_graph([node], "minimal", [x], [y])
-    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=9)
     prop = model.metadata_props.add()
     prop.key = "metadata"
     prop.value = json.dumps(metadata)
@@ -335,6 +335,7 @@ def test_estimate_rvc_model_onnx_v3_x_validates_and_preserves_metadata(
     model = helper.make_model(
         helper.make_graph([helper.make_node("Identity", inputs=["feats"], outputs=["audio"])], "v3_256", [x], [y]),
         opset_imports=[helper.make_opsetid("", 17)],
+        ir_version=9,
     )
     prop = model.metadata_props.add()
     prop.key = "metadata"
