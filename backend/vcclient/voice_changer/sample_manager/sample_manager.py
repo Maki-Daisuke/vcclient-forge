@@ -129,7 +129,7 @@ def download_initial_samples(callback: Callable[[list[SampleDownloadStatus]], No
             flush=True,
         )
         print(
-            "You can also download the samples manually from https://huggingface.co/wok000/vcclient_model/resolve/main/rvc_v2_alpha/.",
+            "You can also download the samples manually from https://huggingface.co/wok000/vcclient_model/tree/main/rvc_v2_alpha/.",
             flush=True,
         )
     except FileNotFoundError:
@@ -143,7 +143,7 @@ def download_initial_samples(callback: Callable[[list[SampleDownloadStatus]], No
                 flush=True,
             )
             print(
-                "You can also download the samples manually from https://huggingface.co/wok000/vcclient_model/resolve/main/rvc_v2_alpha/.",
+                "You can also download the samples manually from https://huggingface.co/wok000/vcclient_model/tree/main/rvc_v2_alpha/.",
                 flush=True,
             )
         else:
