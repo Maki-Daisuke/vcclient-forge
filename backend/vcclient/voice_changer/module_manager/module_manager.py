@@ -1,4 +1,5 @@
 import hashlib
+import locale
 import math
 from collections.abc import Callable
 from pathlib import Path
@@ -13,20 +14,18 @@ from ..data_types.data_types import ModuleInfo, ModuleStatus
 from ..data_types.module_manager_data_types import ModuleDownloadStatus
 from ..voice_changer_const import ModuleDir
 
-import locale
-
 ModuleDownloadCallback = Callable[[ModuleDownloadStatus], None]
 ModuleDownloadListCallback = Callable[[list[ModuleDownloadStatus]], None]
 
 # Get system country code
 locale.setlocale(locale.LC_ALL, "")
 system_locale = locale.getlocale()[0]
-if system_locale == None:
+if system_locale is None:
     system_locale = "en_US"
 system_locale = locale.normalize(system_locale)
 try:
     system_locale = system_locale.split(".")[0].split("_")[1].upper()
-except:
+except Exception:
     system_locale = "US"
 
 __all__ = [
