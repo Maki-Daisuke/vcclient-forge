@@ -122,44 +122,69 @@ def _download(
 
 
 def download_initial_samples(callback: Callable[[list[SampleDownloadStatus]], None] | None = None) -> None:
-    status_dict = {x.id: SampleDownloadStatus(id=x.id, status="processing", progress=0) for x in _SAMPLES}
-    lock = Lock()
-
-    def download_callback(status: SampleDownloadStatus) -> None:
-        with lock:
-            status_dict[status.id] = status
-            if callback is not None:
-                callback(list(status_dict.values()))
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        download_dir = Path(tmpdir)
-        threads: dict[str, Thread] = {}
-        for sample in _SAMPLES:
-            t = Thread(target=_download, args=(download_dir, sample, download_callback, True))
-            t.start()
-            threads[sample.id] = t
-
-        for id, thread in threads.items():
-            thread.join()
-            logger.debug("Sample download status: %s done.", id)
-
-        logger.debug("Sample download done.")
-
-        first_model_id: str | None = None
-        for sample in _SAMPLES:
-            model_path = download_dir / sample.model_url.split("/")[-1]
-            icon_path = download_dir / sample.icon_url.split("/")[-1] if sample.icon_url is not None else None
-            created, _ = create_model(
-                name=sample.name,
-                model_path=model_path,
-                index_path=None,
-                icon_path=icon_path,
+    try:
+        open("./NO_DOWNLOAD_SAMPLES", "r").close()
+        print(
+            "Initial sample download skipped. You can delete the NO_DOWNLOAD_SAMPLES file to enable downloading in the future.",
+            flush=True,
+        )
+        print(
+            "You can also download the samples manually from https://huggingface.co/wok000/vcclient_model/resolve/main/rvc_v2_alpha/.",
+            flush=True,
+        )
+    except FileNotFoundError:
+        question = input("Do you want to download the initial samples? (Y/n): ")
+        if question.strip().lower() == "n":
+            with open("./NO_DOWNLOAD_SAMPLES", "w+") as f:
+                f.write("1")
+            logger.info("Initial sample download skipped.")
+            print(
+                "Initial sample download skipped. You can delete the NO_DOWNLOAD_SAMPLES file to enable downloading in the future.",
+                flush=True,
             )
-            if first_model_id is None:
-                first_model_id = created.id
+            print(
+                "You can also download the samples manually from https://huggingface.co/wok000/vcclient_model/resolve/main/rvc_v2_alpha/.",
+                flush=True,
+            )
+        else:
+            status_dict = {x.id: SampleDownloadStatus(id=x.id, status="processing", progress=0) for x in _SAMPLES}
+            lock = Lock()
 
-        if first_model_id is not None:
-            cm = ConfigurationManager._instance
-            if cm is not None and cm.voice_changer_configuration.model_id is None:
-                cm.voice_changer_configuration.model_id = first_model_id
-                cm.voice_changer_configuration.current_slot_index = -1
+            def download_callback(status: SampleDownloadStatus) -> None:
+                with lock:
+                    status_dict[status.id] = status
+                    if callback is not None:
+                        callback(list(status_dict.values()))
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                download_dir = Path(tmpdir)
+                threads: dict[str, Thread] = {}
+                for sample in _SAMPLES:
+                    t = Thread(target=_download, args=(download_dir, sample, download_callback, True))
+                    t.start()
+                    threads[sample.id] = t
+
+                for id, thread in threads.items():
+                    thread.join()
+                    logger.debug("Sample download status: %s done.", id)
+
+                logger.debug("Sample download done.")
+
+                first_model_id: str | None = None
+                for sample in _SAMPLES:
+                    model_path = download_dir / sample.model_url.split("/")[-1]
+                    icon_path = download_dir / sample.icon_url.split("/")[-1] if sample.icon_url is not None else None
+                    created, _ = create_model(
+                        name=sample.name,
+                        model_path=model_path,
+                        index_path=None,
+                        icon_path=icon_path,
+                    )
+                    if first_model_id is None:
+                        first_model_id = created.id
+
+                if first_model_id is not None:
+                    cm = ConfigurationManager._instance
+                    if cm is not None and cm.voice_changer_configuration.model_id is None:
+                        cm.voice_changer_configuration.model_id = first_model_id
+                        cm.voice_changer_configuration.current_slot_index = -1
