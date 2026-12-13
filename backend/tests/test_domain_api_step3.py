@@ -682,6 +682,7 @@ def test_running_session_live_updates_conflict_diff_etag_and_recording(
     assert running["input_sample_rate"] == 48000
     assert running["output_sample_rate"] == 48000
     assert running["monitor_sample_rate"] is None
+    assert running["snapshot"]["enable_noise_suppression"] is False
 
     etag_res = client.get("/api/session")
     etag = etag_res.headers["ETag"]
@@ -710,6 +711,7 @@ def test_running_session_live_updates_conflict_diff_etag_and_recording(
         "output_gain": 0.8,
         "enable_high_pass_filter": False,
         "high_pass_filter_cutoff": 120.0,
+        "enable_noise_suppression": True,
         "noise_gate": -45.0,
         "pass_through": True,
         "recording": True,
@@ -718,6 +720,8 @@ def test_running_session_live_updates_conflict_diff_etag_and_recording(
     live_res = client.put("/api/session", json=live_snap, headers={"If-Match": etag})
     assert live_res.status_code == 200, live_res.text
     assert live_res.headers["ETag"] != etag
+    assert live_res.json()["snapshot"]["enable_noise_suppression"] is True
+    assert vc.vc_info.enable_noise_suppression is True
     assert build_count == 1
     assert len(vc.output_record) == 1
     assert vc.vc_info.recording_start_flag is True
@@ -1175,7 +1179,7 @@ def test_rvc_pipeline_reset_buffers_clears_streaming_state() -> None:
     from vcclient.voice_changer.voice_change_manager.vc_pipelines.rvc_pipeline import RVCPipeline
 
     pipeline = RVCPipeline.__new__(RVCPipeline)
-    pipeline._slot_info = RVCSlotInfo(slot_index=0, model_id="m1", name="m1", embedder="hubert_base_l12")
+    pipeline._slot_info = RVCSlotInfo(slot_index=0, model_id="m1", name="m1", embedder="auto", emb_channels=768)
     pipeline._snapshot_getter = None
     pipeline.model_id = "m1"
     pipeline.audio_buffer = np.ones(16384, dtype=float)

@@ -38,7 +38,9 @@ def domain_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generator[tup
             inferencer_type="onnxRVC",
             sample_rate=40000,
             is_f0=True,
-            embedder="hubert_base_l12",
+            embedder="auto",
+            metadata_embedder="contentvec",
+            emb_channels=768,
             pitch_estimator="rmvpe",
             version="v2",
             chunk_sec=0.5,
@@ -168,7 +170,8 @@ def test_legacy_slot_and_config_migration(domain_env: tuple[TestClient, Path, Pa
     assert [m["name"] for m in models] == ["Alpha", "Beta:V2"]
 
     first, second = models
-    assert first["embedder"] == "hubert_base_l12"
+    assert first["embedder"] == "auto"
+    assert first["metadata_embedder"] == "contentvec"
     assert first["has_icon"] is True
     assert first["icon_revision"] == 1
     assert first["pitch_shift"] == 3
@@ -228,12 +231,12 @@ def test_model_crud_rename_order_and_active_guards(domain_env: tuple[TestClient,
         name="Second",
         model_name="second.pth",
         model_bytes=b"raw-pth",
-        embedder="hubert_base_japanese_l12",
+        embedder="japanese-hubert-base",
     )
     assert res2.status_code == 201
     model2 = res2.json()
     id2 = model2["id"]
-    assert model2["embedder"] == "hubert_base_japanese_l12"
+    assert model2["embedder"] == "japanese-hubert-base"
     dir2 = model_dir / f"Second - {id2}"
     assert (dir2 / "second.onnx").is_file() or any(p.suffix == ".onnx" for p in dir2.iterdir())
     assert not any(p.suffix == ".pth" for p in dir2.iterdir())
@@ -580,7 +583,7 @@ def test_voice_changer_uses_model_catalog_nanoid(tmp_path: Path, monkeypatch: py
 
     class _FakeEmbedder:
         def get_info(self) -> EmbedderInfo:
-            return EmbedderInfo(embedder_type="hubert_base_l9fp", model_file=Path("contentvec-f.onnx"), device_id=0)
+            return EmbedderInfo(embedder_type="contentvec", model_file=Path("contentvec-f.onnx"), device_id=0)
 
     class _FakePitchEstimator:
         def __init__(self, pitch_estimator_type: PitchEstimatorType) -> None:
@@ -761,6 +764,7 @@ def test_user_settings_and_voice_changer_configuration_roundtrip_and_delete_pres
         input_gain=7.0,
         output_gain=1.5,
         audio_input_wasapi_exclusive=True,
+        enable_noise_suppression=True,
     )
     for conf in (
         VoiceChangerConfiguration.model_validate(user_settings.model_dump()),
@@ -772,6 +776,7 @@ def test_user_settings_and_voice_changer_configuration_roundtrip_and_delete_pres
         assert conf.audio_input_device_gain == 7.0
         assert conf.audio_output_device_gain == 1.5
         assert conf.audio_input_wasapi_exclusive is True
+        assert conf.enable_noise_suppression is True
 
     vc_conf = VoiceChangerConfiguration(
         model_id="test_model_id",
@@ -780,6 +785,7 @@ def test_user_settings_and_voice_changer_configuration_roundtrip_and_delete_pres
         audio_input_device_gain=7.0,
         audio_output_device_gain=1.5,
         audio_input_wasapi_exclusive=True,
+        enable_noise_suppression=True,
     )
     for rt_settings in (
         UserSettings.model_validate(vc_conf.model_dump()),
@@ -791,6 +797,7 @@ def test_user_settings_and_voice_changer_configuration_roundtrip_and_delete_pres
         assert rt_settings.input_gain == 7.0
         assert rt_settings.output_gain == 1.5
         assert rt_settings.audio_input_wasapi_exclusive is True
+        assert rt_settings.enable_noise_suppression is True
 
     # 2. Deleting selected model preserves existing VoiceChangerConfiguration fields and keys on reload
     model_dir = tmp_path / "model_dir"
@@ -870,3 +877,720 @@ def test_user_settings_and_voice_changer_configuration_roundtrip_and_delete_pres
     assert reloaded.audio_input_device_gain == 7.0
     assert reloaded.audio_output_device_gain == 1.5
     assert reloaded.audio_input_wasapi_exclusive is True
+
+
+def test_model_embedder_update_validation_persistence_and_active_guard(
+    domain_env: tuple[TestClient, Path, Path],
+) -> None:
+    from vcclient.server.api_common import set_active_model_id_getter
+    from vcclient.voice_changer.model_catalog import get_slot_info_by_model_id
+
+    client, model_dir, _ = domain_env
+    create_res = _upload_model(
+        client,
+        name="EmbedderTest",
+        model_name="embedder_test.onnx",
+    )
+    assert create_res.status_code == 201
+    created = create_res.json()
+    assert created["embedder"] == "auto"
+    assert created["metadata_embedder"] == "contentvec"
+    model_id = created["id"]
+    entry_dir = model_dir / f"EmbedderTest - {model_id}"
+    initial_params = json.loads((entry_dir / "params.json").read_text(encoding="utf-8"))
+    assert initial_params["embedder"] == "auto"
+
+    # Override to japanese-hubert-base while stopped, then reset back to auto.
+    ok_put = client.put(f"/api/models/{model_id}", json={"embedder": "japanese-hubert-base"})
+    assert ok_put.status_code == 200
+    assert ok_put.json()["embedder"] == "japanese-hubert-base"
+    assert ok_put.json()["metadata_embedder"] == "contentvec"
+    params = json.loads((entry_dir / "params.json").read_text(encoding="utf-8"))
+    assert params["embedder"] == "japanese-hubert-base"
+    slot_info = get_slot_info_by_model_id(model_id)
+    assert slot_info is not None and slot_info.embedder == "japanese-hubert-base"
+
+    auto_put = client.put(f"/api/models/{model_id}", json={"embedder": "auto"})
+    assert auto_put.status_code == 200
+    assert auto_put.json()["embedder"] == "auto"
+    assert auto_put.json()["metadata_embedder"] == "contentvec"
+
+    # Re-apply override for active-guard testing.
+    assert client.put(f"/api/models/{model_id}", json={"embedder": "japanese-hubert-base"}).status_code == 200
+
+    # Reject unknown embedder literal.
+    bad_embedder = client.put(f"/api/models/{model_id}", json={"embedder": "unknown_embedder"})
+    assert bad_embedder.status_code == 422
+    assert bad_embedder.json()["code"] == "validation_error"
+
+    # Block embedder change while active, while still allowing unchanged embedder + rename.
+    set_active_model_id_getter(lambda: model_id)
+    blocked_put = client.put(f"/api/models/{model_id}", json={"embedder": "auto"})
+    assert blocked_put.status_code == 409
+    assert blocked_put.json()["code"] == "model_in_use"
+
+    noop_embedder_put = client.put(
+        f"/api/models/{model_id}",
+        json={"name": "EmbedderStillActive", "embedder": "japanese-hubert-base"},
+    )
+    assert noop_embedder_put.status_code == 200
+    assert noop_embedder_put.json()["name"] == "EmbedderStillActive"
+    assert noop_embedder_put.json()["embedder"] == "japanese-hubert-base"
+
+
+def test_concurrent_model_embedder_update_and_session_start_no_deadlock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    import time
+
+    from onnx import TensorProto, helper
+
+    from vcclient.server import api_common
+    from vcclient.server.api_common import DomainApiError
+    from vcclient.voice_changer import voice_changer_const
+    from vcclient.voice_changer.configuration_manager import configuration_manager as configuration_manager_mod
+    from vcclient.voice_changer.configuration_manager.configuration_manager import ConfigurationManager
+    from vcclient.voice_changer.data_types.voice_changer_data_types import (
+        EmbedderInfo,
+        PitchEstimatorInfo,
+        RVCInferencerInfo,
+    )
+    from vcclient.voice_changer.model_catalog import create_model, model_catalog_manager, update_model
+    from vcclient.voice_changer.model_catalog.data_types import ModelUpdate
+    from vcclient.voice_changer.session_manager import (
+        SessionSnapshot,
+        delete_session,
+        get_session_state,
+        put_session,
+        reset_session_state,
+    )
+    from vcclient.voice_changer.session_manager import session_manager as session_manager_mod
+    from vcclient.voice_changer.voice_change_manager.embedders.embedder_manager import EmbedderManager
+    from vcclient.voice_changer.voice_change_manager.inferencer.inferencer_manager import InferencerManager
+    from vcclient.voice_changer.voice_change_manager.local_voice_changer_interface import (
+        LocalVoiceChangerInterface,
+    )
+    from vcclient.voice_changer.voice_change_manager.pitch_estimator.pitch_estimator_manager import (
+        PitchEstimatorManager,
+    )
+    from vcclient.voice_changer.voice_change_manager.vc_pipelines import rvc_pipeline as rvc_pipeline_mod
+    from vcclient.voice_changer.voice_change_manager.voice_changer import VoiceChanger
+    from vcclient.voice_changer.voice_changer_const import EmbedderSelection, PitchEstimatorType
+
+    model_dir = tmp_path / "model_dir"
+    model_dir.mkdir(parents=True, exist_ok=True)
+    config_file = tmp_path / "vc_conf.json"
+
+    monkeypatch.setattr(voice_changer_const, "ModelDir", model_dir)
+    monkeypatch.setattr(voice_changer_const, "ConfigFile", config_file)
+    monkeypatch.setattr(configuration_manager_mod, "ConfigFile", config_file)
+    monkeypatch.setattr(ConfigurationManager, "_instance", None)
+    monkeypatch.setattr(VoiceChanger, "_instance", None)
+    monkeypatch.setattr(LocalVoiceChangerInterface, "_instance", None)
+    monkeypatch.setattr(api_common, "_active_model_id_getter", None)
+    monkeypatch.setattr(model_catalog_manager, "_cached_model_dir", None)
+    monkeypatch.setattr(model_catalog_manager, "_cached_slot_infos", {})
+    cpu_catalog = [DeviceConfig(id=0, canonical_id="cpu", provider="cpu", device_type="CPU", name="CPU")]
+    monkeypatch.setattr(session_manager_mod, "get_device_catalog", lambda: cpu_catalog)
+    monkeypatch.setattr(settings_manager, "get_device_catalog", lambda: cpu_catalog)
+
+    class _FakeEmbedder:
+        def get_info(self) -> EmbedderInfo:
+            return EmbedderInfo(embedder_type="contentvec", model_file=Path("contentvec-f.onnx"), device_id=0)
+
+    class _FakePitchEstimator:
+        def __init__(self, pitch_estimator_type: PitchEstimatorType) -> None:
+            self._type: PitchEstimatorType = pitch_estimator_type
+
+        def get_info(self) -> PitchEstimatorInfo:
+            return PitchEstimatorInfo(pitch_estimator_type=self._type, model_file=None, device_id=0)
+
+    class _FakeInferencer:
+        def __init__(self, model_path: Path) -> None:
+            self._model_path = model_path
+
+        def get_info(self) -> RVCInferencerInfo:
+            return RVCInferencerInfo(inferencer_type="onnxRVC", model_file=self._model_path, device_id=0)
+
+    monkeypatch.setattr(EmbedderManager, "get_embedder", classmethod(lambda cls, *args, **kwargs: _FakeEmbedder()))
+    monkeypatch.setattr(
+        PitchEstimatorManager,
+        "get_pitch_estimator",
+        classmethod(lambda cls, pitch_estimator_type, *args, **kwargs: _FakePitchEstimator(pitch_estimator_type)),
+    )
+    monkeypatch.setattr(
+        InferencerManager,
+        "get_inferencer",
+        classmethod(lambda cls, inferencer_type, model_path, *args, **kwargs: _FakeInferencer(model_path)),
+    )
+    monkeypatch.setattr(rvc_pipeline_mod.RVCPipeline, "warmup", lambda self: None)
+
+    graph = helper.make_graph(
+        [helper.make_node("Identity", ["feats"], ["out"])],
+        "rvc_768",
+        [helper.make_tensor_value_info("feats", TensorProto.FLOAT, [1, 16, 768])],
+        [helper.make_tensor_value_info("out", TensorProto.FLOAT, [1, 16, 768])],
+    )
+    model_proto = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=9)
+    meta = model_proto.metadata_props.add()
+    meta.key = "metadata"
+    meta.value = json.dumps(
+        {"application": "VC_CLIENT", "version": "3.0", "f0": 1, "samplingRate": 40000, "embedder": "contentvec"}
+    )
+    src_onnx = tmp_path / "source.onnx"
+    src_onnx.write_bytes(model_proto.SerializeToString())
+
+    reset_session_state()
+    try:
+        created, _ = create_model(name="LockOrderTest", model_path=src_onnx)
+        model_id = created.id
+        current_embedder: EmbedderSelection = "auto"
+
+        for _ in range(6):
+            target_embedder: EmbedderSelection = "japanese-hubert-base" if current_embedder == "auto" else "auto"
+            barrier = threading.Barrier(2)
+            update_result: dict[str, object] = {}
+            start_result: dict[str, object] = {}
+
+            def _run_update() -> None:
+                try:
+                    barrier.wait(timeout=2.0)
+                    updated_model, _ = update_model(model_id, ModelUpdate(embedder=target_embedder))
+                    update_result["ok"] = updated_model.embedder
+                except Exception as exc:
+                    update_result["err"] = exc
+
+            def _run_start() -> None:
+                try:
+                    barrier.wait(timeout=2.0)
+                    state, _, status_code = put_session(
+                        SessionSnapshot(model_id=model_id, input_mode="client", compute_device_id=0)
+                    )
+                    start_result["status_code"] = status_code
+                    start_result["state"] = state
+                except Exception as exc:
+                    start_result["err"] = exc
+
+            t_update = threading.Thread(target=_run_update)
+            t_start = threading.Thread(target=_run_start)
+            t_update.start()
+            t_start.start()
+            t_update.join(timeout=5.0)
+            t_start.join(timeout=5.0)
+            assert not t_update.is_alive(), "Deadlock detected in update_model thread"
+            assert not t_start.is_alive(), "Deadlock detected in put_session thread"
+
+            assert "err" not in start_result, start_result["err"]
+            assert start_result["status_code"] == 202
+
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                state, _ = get_session_state()
+                if state.status != "starting":
+                    assert state.status == "running"
+                    break
+                time.sleep(0.01)
+
+            vc = VoiceChanger.peek_instance()
+            assert vc is not None and vc.vc_pipeline is not None
+            started_embedder = vc.vc_pipeline.slot_info.embedder
+
+            if "ok" in update_result:
+                assert update_result["ok"] == target_embedder
+                assert started_embedder == target_embedder
+                current_embedder = target_embedder
+            else:
+                err = update_result["err"]
+                assert isinstance(err, DomainApiError)
+                assert err.status_code == 409 and err.code == "model_in_use"
+                assert started_embedder == current_embedder
+
+            delete_session()
+    finally:
+        reset_session_state()
+        ConfigurationManager._instance = None
+        VoiceChanger._instance = None
+        LocalVoiceChangerInterface._instance = None
+        model_catalog_manager._cached_model_dir = None
+        model_catalog_manager._cached_slot_infos = {}
+
+
+def test_model_channel_validation_uses_model_onnx_body_on_create_and_update(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from onnx import TensorProto, helper
+
+    from vcclient.server import api_common
+    from vcclient.voice_changer import voice_changer_const
+    from vcclient.voice_changer.model_catalog import model_catalog_manager
+    from vcclient.voice_changer.slot_manager import embedder_metadata
+
+    model_dir = tmp_path / "model_dir"
+    model_dir.mkdir()
+    config_file = tmp_path / "settings" / "vc_conf.json"
+    monkeypatch.setattr(voice_changer_const, "ModelDir", model_dir)
+    monkeypatch.setattr(voice_changer_const, "ConfigFile", config_file)
+    monkeypatch.setattr(api_common, "_active_model_id_getter", None)
+    monkeypatch.setattr(model_catalog_manager, "_cached_model_dir", None)
+    monkeypatch.setattr(model_catalog_manager, "_cached_slot_infos", {})
+    # Simulate an embedder that only supports 768 channels so model-body channel checks are exercised directly.
+    monkeypatch.setattr(
+        embedder_metadata,
+        "EMBEDDER_SUPPORTED_CHANNELS",
+        {
+            "contentvec": frozenset({256, 768}),
+            "japanese-hubert-base": frozenset({768}),
+        },
+    )
+
+    graph = helper.make_graph(
+        [helper.make_node("Identity", ["feats"], ["out"])],
+        "rvc_256",
+        [helper.make_tensor_value_info("feats", TensorProto.FLOAT, [1, 16, 256])],
+        [helper.make_tensor_value_info("out", TensorProto.FLOAT, [1, 16, 256])],
+    )
+    model_proto = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=9)
+    meta = model_proto.metadata_props.add()
+    meta.key = "metadata"
+    meta.value = json.dumps(
+        {
+            "application": "VC_CLIENT",
+            "version": "2.1",
+            "f0": 1,
+            "samplingRate": 40000,
+            "embChannels": 256,
+            "embedder": "contentvec",
+            "embOutputLayer": 9,
+            "useFinalProj": True,
+        }
+    )
+    onnx_256_bytes = model_proto.SerializeToString()
+
+    try:
+        with TestClient(get_rest_api()) as client:
+            # Explicit 768ch-only embedder against a 256ch ONNX model must be rejected at registration time.
+            bad_create = _upload_model(
+                client,
+                name="MismatchOnCreate",
+                model_name="m256.onnx",
+                model_bytes=onnx_256_bytes,
+                embedder="japanese-hubert-base",
+            )
+            assert bad_create.status_code == 422, bad_create.text
+            assert bad_create.json()["code"] == "validation_error"
+            assert list(model_dir.iterdir()) == []
+
+            ok_create = _upload_model(
+                client,
+                name="Model256",
+                model_name="m256.onnx",
+                model_bytes=onnx_256_bytes,
+            )
+            assert ok_create.status_code == 201, ok_create.text
+            created = ok_create.json()
+            assert created["embedder"] == "auto"
+            assert created["metadata_embedder"] == "contentvec"
+            assert created["emb_channels"] == 256
+
+            # Even if params.json had emb_channels corrupted to 768, update_model inspects the ONNX body (256ch).
+            entry_dir = model_dir / f"Model256 - {created['id']}"
+            params_path = entry_dir / "params.json"
+            params_data = json.loads(params_path.read_text(encoding="utf-8"))
+            params_data["emb_channels"] = 768
+            params_path.write_text(json.dumps(params_data, indent=4), encoding="utf-8")
+            model_catalog_manager._cached_model_dir = None
+
+            rejected_768 = client.put(
+                f"/api/models/{created['id']}",
+                json={"embedder": "japanese-hubert-base"},
+            )
+            assert rejected_768.status_code == 422, rejected_768.text
+            assert rejected_768.json()["code"] == "validation_error"
+
+            repaired = client.put(
+                f"/api/models/{created['id']}",
+                json={"embedder": "contentvec"},
+            )
+            assert repaired.status_code == 200, repaired.text
+            assert repaired.json()["embedder"] == "contentvec"
+            assert repaired.json()["emb_channels"] == 256
+    finally:
+        model_catalog_manager._cached_model_dir = None
+        model_catalog_manager._cached_slot_infos = {}
+
+
+def test_unsupported_embedder_preserved_in_metadata_with_auto_reset_runtime_fallback_and_migration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    from onnx import TensorProto, helper
+
+    from vcclient.logger import logger
+    from vcclient.server import api_common
+    from vcclient.voice_changer import voice_changer_const
+    from vcclient.voice_changer.data_types.voice_changer_data_types import (
+        EmbedderInfo,
+        PitchEstimatorInfo,
+        RVCInferencerInfo,
+    )
+    from vcclient.voice_changer.model_catalog import get_slot_info_by_model_id, model_catalog_manager
+    from vcclient.voice_changer.voice_change_manager.embedders.embedder_manager import EmbedderManager
+    from vcclient.voice_changer.voice_change_manager.inferencer.inferencer_manager import InferencerManager
+    from vcclient.voice_changer.voice_change_manager.pitch_estimator.pitch_estimator_manager import (
+        PitchEstimatorManager,
+    )
+    from vcclient.voice_changer.voice_change_manager.vc_pipelines.rvc_pipeline import RVCPipeline
+
+    model_dir = tmp_path / "model_dir"
+    model_dir.mkdir()
+    config_file = tmp_path / "settings" / "vc_conf.json"
+    monkeypatch.setattr(voice_changer_const, "ModelDir", model_dir)
+    monkeypatch.setattr(voice_changer_const, "ConfigFile", config_file)
+    monkeypatch.setattr(api_common, "_active_model_id_getter", None)
+    monkeypatch.setattr(model_catalog_manager, "_cached_model_dir", None)
+    monkeypatch.setattr(model_catalog_manager, "_cached_slot_infos", {})
+
+    graph = helper.make_graph(
+        [helper.make_node("Identity", ["feats"], ["out"])],
+        "rvc_spin_768",
+        [helper.make_tensor_value_info("feats", TensorProto.FLOAT, [1, 16, 768])],
+        [helper.make_tensor_value_info("out", TensorProto.FLOAT, [1, 16, 768])],
+    )
+    model_proto = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=9)
+    meta = model_proto.metadata_props.add()
+    meta.key = "metadata"
+    meta.value = json.dumps(
+        {
+            "application": "VC_CLIENT",
+            "version": "3.0",
+            "f0": 1,
+            "samplingRate": 40000,
+            "embedder": "spin-v2",
+        }
+    )
+    spin_onnx_bytes = model_proto.SerializeToString()
+
+    try:
+        with TestClient(get_rest_api()) as client:
+            # 1. No explicit embedder -> embedder='auto', metadata_embedder='spin-v2'.
+            create_preserved = _upload_model(
+                client,
+                name="SpinModel",
+                model_name="spin.onnx",
+                model_bytes=spin_onnx_bytes,
+            )
+            assert create_preserved.status_code == 201, create_preserved.text
+            preserved = create_preserved.json()
+            assert preserved["embedder"] == "auto"
+            assert preserved["metadata_embedder"] == "spin-v2"
+            assert preserved["emb_channels"] == 768
+
+            # Overriding to japanese-hubert-base and resetting back to auto preserves spin-v2 metadata.
+            overridden = client.put(
+                f"/api/models/{preserved['id']}",
+                json={"embedder": "japanese-hubert-base"},
+            ).json()
+            assert overridden["embedder"] == "japanese-hubert-base"
+            assert overridden["metadata_embedder"] == "spin-v2"
+
+            restored = client.put(
+                f"/api/models/{preserved['id']}",
+                json={"embedder": "auto"},
+            ).json()
+            assert restored["embedder"] == "auto"
+            assert restored["metadata_embedder"] == "spin-v2"
+
+            # 2. Constructing RVCPipeline resolves runtime fallback (contentvec, 768ch) + warns.
+            requested_embedders: list[tuple[str, int]] = []
+
+            class _FakeEmbedder:
+                def get_info(self) -> EmbedderInfo:
+                    return EmbedderInfo(embedder_type="contentvec", model_file=Path("contentvec-f.onnx"), device_id=0)
+
+            class _FakePitch:
+                def get_info(self) -> PitchEstimatorInfo:
+                    return PitchEstimatorInfo(pitch_estimator_type="rmvpe", model_file=None, device_id=0)
+
+            class _FakeInferencer:
+                def get_info(self) -> RVCInferencerInfo:
+                    return RVCInferencerInfo(inferencer_type="onnxRVC", model_file=Path("spin.onnx"), device_id=0)
+
+            def _fake_get_embedder(
+                cls: type[EmbedderManager],
+                embedder_type: str,
+                *args: object,
+                emb_channels: int = 768,
+                **kwargs: object,
+            ):
+                requested_embedders.append((embedder_type, emb_channels))
+                return _FakeEmbedder()
+
+            monkeypatch.setattr(EmbedderManager, "get_embedder", classmethod(_fake_get_embedder))
+            monkeypatch.setattr(
+                PitchEstimatorManager,
+                "get_pitch_estimator",
+                classmethod(lambda cls, *args, **kwargs: _FakePitch()),
+            )
+            monkeypatch.setattr(
+                InferencerManager,
+                "get_inferencer",
+                classmethod(lambda cls, *args, **kwargs: _FakeInferencer()),
+            )
+            monkeypatch.setattr(logger, "propagate", True)
+            caplog.set_level(logging.WARNING)
+
+            slot_info = get_slot_info_by_model_id(preserved["id"])
+            assert slot_info is not None
+            pipeline = RVCPipeline(slot_info, device=0)
+            assert requested_embedders == [("contentvec", 768)]
+            assert pipeline.feature_buffer.shape == (1, 1, 768)
+            assert any(
+                record.levelno == logging.WARNING
+                and "spin-v2" in record.getMessage()
+                and "contentvec" in record.getMessage()
+                for record in caplog.records
+            )
+
+            # 3. Explicit selection on upload overrides ONNX metadata and persists across scans.
+            create_explicit = _upload_model(
+                client,
+                name="ExplicitJapanese",
+                model_name="spin.onnx",
+                model_bytes=spin_onnx_bytes,
+                embedder="japanese-hubert-base",
+            )
+            assert create_explicit.status_code == 201, create_explicit.text
+            assert create_explicit.json()["embedder"] == "japanese-hubert-base"
+            assert create_explicit.json()["metadata_embedder"] == "spin-v2"
+
+            # 4. Legacy numeric slot migration preserves explicit overrides (slot 0) while migrating
+            # untouched/unsupported entries to 'auto' with metadata_embedder intact (slot 1).
+            slot0 = model_dir / "0"
+            slot0.mkdir()
+            (slot0 / "spin.onnx").write_bytes(spin_onnx_bytes)
+            (slot0 / "params.json").write_text(
+                json.dumps(
+                    {
+                        "voice_changer_type": "RVC",
+                        "name": "LegacyExplicit",
+                        "model_file": "spin.onnx",
+                        "sample_rate": 40000,
+                        "is_f0": True,
+                        "embedder": "hubert_base_japanese_l12",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            slot1 = model_dir / "1"
+            slot1.mkdir()
+            (slot1 / "spin.onnx").write_bytes(spin_onnx_bytes)
+            (slot1 / "params.json").write_text(
+                json.dumps(
+                    {
+                        "voice_changer_type": "RVC",
+                        "name": "LegacySpin",
+                        "model_file": "spin.onnx",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            model_catalog_manager._cached_model_dir = None
+            migrated = client.get("/api/models").json()
+            by_name = {item["name"]: item for item in migrated}
+            assert by_name["LegacyExplicit"]["embedder"] == "japanese-hubert-base"
+            assert by_name["LegacyExplicit"]["metadata_embedder"] == "spin-v2"
+            assert by_name["LegacySpin"]["embedder"] == "auto"
+            assert by_name["LegacySpin"]["metadata_embedder"] == "spin-v2"
+            assert by_name["LegacySpin"]["emb_channels"] == 768
+    finally:
+        model_catalog_manager._cached_model_dir = None
+        model_catalog_manager._cached_slot_infos = {}
+
+
+def test_create_model_rejects_fixed_512ch_v3_onnx_and_cleans_up(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from onnx import TensorProto, helper
+
+    from vcclient.server import api_common
+    from vcclient.voice_changer import voice_changer_const
+    from vcclient.voice_changer.model_catalog import model_catalog_manager
+
+    model_dir = tmp_path / "model_dir"
+    model_dir.mkdir()
+    config_file = tmp_path / "settings" / "vc_conf.json"
+    monkeypatch.setattr(voice_changer_const, "ModelDir", model_dir)
+    monkeypatch.setattr(voice_changer_const, "ConfigFile", config_file)
+    monkeypatch.setattr(api_common, "_active_model_id_getter", None)
+    monkeypatch.setattr(model_catalog_manager, "_cached_model_dir", None)
+    monkeypatch.setattr(model_catalog_manager, "_cached_slot_infos", {})
+
+    graph = helper.make_graph(
+        [helper.make_node("Identity", ["feats"], ["out"])],
+        "rvc_invalid_512",
+        [helper.make_tensor_value_info("feats", TensorProto.FLOAT, [1, 16, 512])],
+        [helper.make_tensor_value_info("out", TensorProto.FLOAT, [1, 16, 512])],
+    )
+    model_proto = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=9)
+    meta = model_proto.metadata_props.add()
+    meta.key = "metadata"
+    meta.value = json.dumps(
+        {
+            "application": "VC_CLIENT",
+            "version": "3.0",
+            "f0": 1,
+            "samplingRate": 40000,
+            "embedder": "contentvec",
+        }
+    )
+
+    try:
+        with TestClient(get_rest_api()) as client:
+            resp = _upload_model(
+                client,
+                name="Bad512",
+                model_name="bad512.onnx",
+                model_bytes=model_proto.SerializeToString(),
+            )
+            assert resp.status_code == 422, resp.text
+            assert resp.json()["code"] == "model_import_failed"
+            assert [p for p in model_dir.iterdir() if p.is_dir()] == []
+    finally:
+        model_catalog_manager._cached_model_dir = None
+        model_catalog_manager._cached_slot_infos = {}
+
+
+def test_unreadable_onnx_keeps_entry_eligible_for_migration_until_file_restored(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from onnx import TensorProto, helper
+
+    from vcclient.server import api_common
+    from vcclient.voice_changer import voice_changer_const
+    from vcclient.voice_changer.model_catalog import model_catalog_manager
+
+    model_dir = tmp_path / "model_dir"
+    model_dir.mkdir()
+    config_file = tmp_path / "settings" / "vc_conf.json"
+    monkeypatch.setattr(voice_changer_const, "ModelDir", model_dir)
+    monkeypatch.setattr(voice_changer_const, "ConfigFile", config_file)
+    monkeypatch.setattr(api_common, "_active_model_id_getter", None)
+    monkeypatch.setattr(model_catalog_manager, "_cached_model_dir", None)
+    monkeypatch.setattr(model_catalog_manager, "_cached_slot_infos", {})
+
+    graph = helper.make_graph(
+        [helper.make_node("Identity", ["feats"], ["out"])],
+        "rvc_spin_256",
+        [helper.make_tensor_value_info("feats", TensorProto.FLOAT, [1, 16, 256])],
+        [helper.make_tensor_value_info("out", TensorProto.FLOAT, [1, 16, 256])],
+    )
+    model_proto = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=9)
+    meta = model_proto.metadata_props.add()
+    meta.key = "metadata"
+    meta.value = json.dumps(
+        {
+            "application": "VC_CLIENT",
+            "version": "3.0",
+            "f0": 1,
+            "samplingRate": 40000,
+            "embedder": "spin-v2",
+        }
+    )
+    spin_256_bytes = model_proto.SerializeToString()
+
+    default_dir = model_dir / "Spin256Default - spin_def_1"
+    default_dir.mkdir()
+    default_params = default_dir / "params.json"
+    default_params.write_text(
+        json.dumps(
+            {
+                "id": "spin_def_1",
+                "voice_changer_type": "RVC",
+                "name": "Spin256Default",
+                "model_file": "spin256.onnx",
+                "sample_rate": 40000,
+                "is_f0": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    override_dir = model_dir / "Spin256Override - spin_ovr_2"
+    override_dir.mkdir()
+    override_params = override_dir / "params.json"
+    (override_dir / "spin256.onnx").write_bytes(b"temporarily-unreadable-onnx")
+    override_params.write_text(
+        json.dumps(
+            {
+                "id": "spin_ovr_2",
+                "voice_changer_type": "RVC",
+                "name": "Spin256Override",
+                "model_file": "spin256.onnx",
+                "sample_rate": 40000,
+                "is_f0": True,
+                "embedder": "hubert_base_japanese_l9fp",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    try:
+        with TestClient(get_rest_api()) as client:
+            # 1. Initial scan while ONNX files cannot be read uses memory fallbacks,
+            # but must NOT finalize migration in params.json.
+            first_list = {item["id"]: item for item in client.get("/api/models").json()}
+            assert first_list["spin_def_1"]["metadata_embedder"] is None
+            assert first_list["spin_def_1"]["emb_channels"] == 768
+            assert first_list["spin_ovr_2"]["embedder"] == "auto"
+            assert first_list["spin_ovr_2"]["metadata_embedder"] == "japanese-hubert-base"
+            assert first_list["spin_ovr_2"]["emb_channels"] == 256
+
+            raw_default = json.loads(default_params.read_text(encoding="utf-8"))
+            raw_override = json.loads(override_params.read_text(encoding="utf-8"))
+            assert "metadata_embedder" not in raw_default
+            assert "embedder" not in raw_default
+            assert "metadata_embedder" not in raw_override
+            assert raw_override["embedder"] == "hubert_base_japanese_l9fp"
+
+            # An unrelated settings edit while ONNX is still unreadable also keeps migration pending.
+            get_one = client.get("/api/models/spin_def_1")
+            etag = get_one.headers["etag"]
+            patched = client.put(
+                "/api/models/spin_def_1",
+                headers={"If-Match": etag},
+                json={"pitch_shift": 3},
+            )
+            assert patched.status_code == 200
+            raw_default_after_put = json.loads(default_params.read_text(encoding="utf-8"))
+            assert raw_default_after_put["pitch_shift"] == 3
+            assert "metadata_embedder" not in raw_default_after_put
+
+            # 2. Restore the real 256ch spin-v2 ONNX files and reload the catalog.
+            (default_dir / "spin256.onnx").write_bytes(spin_256_bytes)
+            (override_dir / "spin256.onnx").write_bytes(spin_256_bytes)
+
+            second_list = {item["id"]: item for item in client.get("/api/models").json()}
+            assert second_list["spin_def_1"]["embedder"] == "auto"
+            assert second_list["spin_def_1"]["metadata_embedder"] == "spin-v2"
+            assert second_list["spin_def_1"]["emb_channels"] == 256
+            assert second_list["spin_def_1"]["pitch_shift"] == 3
+
+            assert second_list["spin_ovr_2"]["embedder"] == "japanese-hubert-base"
+            assert second_list["spin_ovr_2"]["metadata_embedder"] == "spin-v2"
+            assert second_list["spin_ovr_2"]["emb_channels"] == 256
+
+            persisted_default = json.loads(default_params.read_text(encoding="utf-8"))
+            persisted_override = json.loads(override_params.read_text(encoding="utf-8"))
+            assert persisted_default["embedder"] == "auto"
+            assert persisted_default["metadata_embedder"] == "spin-v2"
+            assert persisted_default["emb_channels"] == 256
+            assert persisted_override["embedder"] == "japanese-hubert-base"
+            assert persisted_override["metadata_embedder"] == "spin-v2"
+            assert persisted_override["emb_channels"] == 256
+    finally:
+        model_catalog_manager._cached_model_dir = None
+        model_catalog_manager._cached_slot_infos = {}

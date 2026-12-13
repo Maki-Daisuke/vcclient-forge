@@ -35,11 +35,11 @@ InferencerType: TypeAlias = Literal[
 RVCInferencerOnnxVersion: TypeAlias = Literal["v1", "v1.1", "v2", "v2.1", "v2.2", "v3.0"]
 
 EmbedderType: TypeAlias = Literal[
-    "hubert_base_l9fp",
-    "hubert_base_l12",
-    "hubert_base_japanese_l9fp",
-    "hubert_base_japanese_l12",
+    "contentvec",
+    "japanese-hubert-base",
 ]
+
+EmbedderSelection: TypeAlias = Literal["auto"] | EmbedderType
 
 PitchEstimatorType: TypeAlias = Literal[
     "rmvpe",

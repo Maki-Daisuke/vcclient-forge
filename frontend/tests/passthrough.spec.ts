@@ -29,14 +29,14 @@ test('advanced setting skips confirmation and remembers the choice', async ({ pa
   const state = await mockSession(page);
   state.active = true;
   await page.goto('/');
-  await page.getByRole('button', { name: '詳細設定', exact: true }).click();
+  await page.getByRole('navigation', { name: '詳細設定' }).getByRole('button', { name: '詳細設定', exact: true }).click();
   const dialog = page.getByRole('dialog');
   const setting = dialog.getByRole('checkbox', { name: 'パススルー有効時に確認' });
   await expect(setting).toBeChecked();
   await setting.uncheck();
   await page.keyboard.press('Escape');
   await page.reload();
-  await page.getByRole('button', { name: '詳細設定', exact: true }).click();
+  await page.getByRole('navigation', { name: '詳細設定' }).getByRole('button', { name: '詳細設定', exact: true }).click();
   await expect(setting).not.toBeChecked();
   await page.keyboard.press('Escape');
   const button = page.getByRole('button', { name: 'パススルー' });
@@ -45,7 +45,7 @@ test('advanced setting skips confirmation and remembers the choice', async ({ pa
   await expect(page.getByRole('dialog', { name: 'パススルーを有効にしますか？' })).toHaveCount(0);
   await button.click();
   await expect.poll(() => state.passThrough).toBe(false);
-  await page.getByRole('button', { name: '詳細設定', exact: true }).click();
+  await page.getByRole('navigation', { name: '詳細設定' }).getByRole('button', { name: '詳細設定', exact: true }).click();
   await setting.check();
   await page.keyboard.press('Escape');
   await button.click();

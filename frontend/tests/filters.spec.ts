@@ -95,3 +95,51 @@ test('requires a model before editing filters', async ({ page }) => {
   await expect(page.locator('.noise-section')).toContainText('使用するモデルを選んでください');
   expect(state.writes).toHaveLength(0);
 });
+
+for (const mode of ['server', 'client'] as const) {
+  test(`toggles RNNoise noise suppression in ${mode} mode both stopped and live`, async ({ page }) => {
+    const state = await mockSession(page);
+    state.config.input_mode = mode;
+    if (mode === 'client') {
+      await page.routeWebSocket(/\/api\/ws\/audio$/, () => {});
+      await page.addInitScript(() => {
+        Object.defineProperty(navigator.mediaDevices, 'getSupportedConstraints', {
+          value: () => ({ noiseSuppression: true }),
+        });
+        Object.defineProperty(navigator.mediaDevices, 'getUserMedia', {
+          value: async () => {
+            const audio = new AudioContext();
+            return audio.createMediaStreamDestination().stream;
+          },
+        });
+      });
+    }
+    await page.goto('/');
+    await openControlSections(page);
+
+    const status = page.locator('main > .configuration-status');
+    const toggle = page.getByRole('checkbox', { name: 'RNNoiseノイズ抑制を有効にする' });
+    await expect(toggle).toBeEnabled();
+    await expect(toggle).not.toBeChecked();
+
+    await toggle.check();
+    await expect(status).toHaveAttribute('data-state', 'saved');
+    expect(state.config.enable_noise_suppression).toBe(true);
+    expect(state.sessionWrites).toHaveLength(0);
+
+    state.active = true;
+    await page.reload();
+    await openControlSections(page);
+    await expect(toggle).toBeEnabled();
+    await expect(toggle).toBeChecked();
+    if (mode === 'client') {
+      await expect(page.getByRole('checkbox', { name: 'ノイズサプレッション', exact: true })).toBeDisabled();
+    }
+
+    await toggle.uncheck();
+    await expect(status).toHaveAttribute('data-state', 'saved');
+    expect(state.config.enable_noise_suppression).toBe(false);
+    expect(state.sessionWrites).toHaveLength(1);
+    expect(state.sessionWrites[0].enable_noise_suppression).toBe(false);
+  });
+}

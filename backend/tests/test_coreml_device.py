@@ -111,7 +111,7 @@ def test_patch_rvc_model_for_coreml():
     # Simple Identity node
     node = helper.make_node("Identity", inputs=["pitchf"], outputs=["audio"])
     graph = helper.make_graph([node], "test_rvc", [feats, pitch, pitchf, p_len, sid], [out])
-    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=9)
 
     patched_bytes = patch_rvc_model_for_coreml(model.SerializeToString(), target_frames=34)
     patched_model = onnx.load_model_from_string(patched_bytes)
@@ -146,7 +146,9 @@ def test_device_config_create_session_coreml_two_tier(monkeypatch: pytest.Monkey
     out = helper.make_tensor_value_info("audio", TensorProto.FLOAT, [None])
     node = helper.make_node("Identity", inputs=["pitchf"], outputs=["audio"])
     graph = helper.make_graph([node], "test_rvc", [feats, pitchf], [out])
-    model_bytes = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)]).SerializeToString()
+    model_bytes = helper.make_model(
+        graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=9
+    ).SerializeToString()
 
     recorded_options = []
 

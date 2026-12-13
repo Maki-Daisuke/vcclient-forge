@@ -19,6 +19,7 @@ from vcclient.exception import (
 )
 from vcclient.logger import logger
 
+from ..embedder_metadata import extract_checkpoint_embedder, resolve_rvc_embedder
 from .models import SynthesizerTrnF0, SynthesizerTrnNoF0
 
 
@@ -43,10 +44,8 @@ def extract_metadata_from_checkpoint(cpt: dict[str, Any]) -> dict[str, Any]:
         config_len = len(config)
         sample_rate = config[-1]
         if config_len == 18:
-            training_by = "official"
             emb_channels = 256 if version == "v1" else 768
         elif config_len == 19:
-            training_by = "ddpn"
             emb_channels = config[17]
         else:
             logger.error("config_len: %s", config_len)
@@ -54,54 +53,27 @@ def extract_metadata_from_checkpoint(cpt: dict[str, Any]) -> dict[str, Any]:
     elif "params" in cpt:
         params = cpt["params"]
         sample_rate = params.get("sr", 40000)
-        training_by = "webui"
         emb_channels = params.get("emb_channels", 256 if version == "v1" else 768)
     else:
         logger.error("Checkpoint missing both config and params")
         raise VCClientError(ERROR_CODE_RVC_INVALID_TORCH_MODEL, "Checkpoint missing both config and params")
 
-    if training_by == "official":
-        if version == "v1":
-            embedder = "hubert_base_l9fp"
-            emb_output_layer = 9
-            use_final_proj = True
-        else:
-            embedder = "hubert_base_l12"
-            emb_output_layer = 12
-            use_final_proj = False
-    elif training_by == "ddpn":
-        embedder_name = cpt.get("embedder_name", "hubert_base")
-        if embedder_name in ("hubert_base", "contentvec") and emb_channels == 256:
-            embedder = "hubert_base_l9fp"
-            emb_output_layer = 9
-            use_final_proj = True
-        elif embedder_name == "hubert-base-japanese" and emb_channels == 256:
-            embedder = "hubert_base_japanese_l9fp"
-            emb_output_layer = 9
-            use_final_proj = True
-        elif embedder_name in ("hubert_base", "contentvec") and emb_channels == 768:
-            embedder = "hubert_base_l12"
-            emb_output_layer = 12
-            use_final_proj = False
-        elif embedder_name == "hubert-base-japanese" and emb_channels == 768:
-            embedder = "hubert_base_japanese_l12"
-            emb_output_layer = 12
-            use_final_proj = False
-        else:
-            logger.error("Invalid embedder: %s, emb_channels: %s", embedder_name, emb_channels)
-            raise VCClientError(
-                ERROR_CODE_RVC_UNKNOWN_EMBEDDER,
-                f"Invalid embedder: {embedder_name}, emb_channels: {emb_channels}",
-            )
-    else:  # webui
-        if emb_channels == 256:
-            embedder = "hubert_base_l9fp"
-            emb_output_layer = 9
-            use_final_proj = True
-        else:
-            embedder = "hubert_base_l12"
-            emb_output_layer = 12
-            use_final_proj = False
+    try:
+        raw_embedder = extract_checkpoint_embedder(cpt)
+        resolved = resolve_rvc_embedder(raw_embedder, emb_channels)
+    except ValueError as exc:
+        logger.error("Invalid embedder metadata in checkpoint (emb_channels=%s): %s", emb_channels, exc)
+        raise VCClientError(ERROR_CODE_RVC_UNKNOWN_EMBEDDER, str(exc)) from exc
+
+    if resolved.fallback and resolved.metadata_embedder is not None:
+        logger.warning(
+            "Unsupported embedder %r in checkpoint; preserving metadata value and falling back to %s at runtime.",
+            resolved.metadata_embedder,
+            resolved.embedder,
+        )
+        embedder_metadata_value = resolved.metadata_embedder
+    else:
+        embedder_metadata_value = resolved.embedder
 
     return {
         "application": "VC_CLIENT",
@@ -109,9 +81,9 @@ def extract_metadata_from_checkpoint(cpt: dict[str, Any]) -> dict[str, Any]:
         "samplingRate": sample_rate,
         "f0": 1 if is_f0 else 0,
         "embChannels": emb_channels,
-        "embedder": embedder,
-        "embOutputLayer": emb_output_layer,
-        "useFinalProj": use_final_proj,
+        "embedder": embedder_metadata_value,
+        "embOutputLayer": resolved.emb_output_layer,
+        "useFinalProj": resolved.use_final_proj,
         "model_version": version,
     }
 

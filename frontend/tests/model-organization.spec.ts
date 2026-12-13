@@ -19,8 +19,8 @@ test('deletes the selected model after confirmation and clears the selection', a
     } else await fulfillCatalog(route);
   });
   await page.goto('/');
-  await page.getByRole('button', { name: '編集', exact: true }).click();
-  const editDialog = page.getByRole('dialog', { name: 'モデル情報の編集' });
+  await page.getByRole('region', { name: 'モデル選択' }).getByRole('button', { name: '詳細設定', exact: true }).click();
+  const editDialog = page.getByRole('dialog', { name: 'モデルの詳細設定' });
   await expect(editDialog).toBeVisible();
   await expect(editDialog.getByRole('button', { name: '閉じる' })).toHaveCount(0);
   await expect(editDialog.getByRole('button', { name: 'キャンセル' })).toBeVisible();
@@ -63,12 +63,12 @@ test('deletes consecutive models without starting conversion', async ({ page }) 
     } else await fulfillCatalog(route);
   });
   await page.goto('/');
-  await page.getByRole('button', { name: '編集', exact: true }).click();
+  await page.getByRole('region', { name: 'モデル選択' }).getByRole('button', { name: '詳細設定', exact: true }).click();
   await page.getByRole('button', { name: 'モデルを削除' }).click();
   await page.getByRole('dialog', { name: 'このモデルを削除しますか？' }).getByRole('button', { name: '削除', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Test model A', exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Test model A', exact: true }).click();
-  await page.getByRole('button', { name: '編集', exact: true }).click();
+  await page.getByRole('region', { name: 'モデル選択' }).getByRole('button', { name: '詳細設定', exact: true }).click();
   await expect(page.getByRole('button', { name: 'モデルを削除' })).not.toHaveAttribute('aria-disabled', 'true');
   await page.getByRole('button', { name: 'モデルを削除' }).click();
   await page.getByRole('dialog', { name: 'このモデルを削除しますか？' }).getByRole('button', { name: '削除', exact: true }).click();
@@ -91,7 +91,7 @@ test('reloads models and configuration after a failed deletion', async ({ page }
     }
   });
   await page.goto('/');
-  await page.getByRole('button', { name: '編集', exact: true }).click();
+  await page.getByRole('region', { name: 'モデル選択' }).getByRole('button', { name: '詳細設定', exact: true }).click();
   await page.getByRole('button', { name: 'モデルを削除' }).click();
   await page.getByRole('dialog', { name: 'このモデルを削除しますか？' }).getByRole('button', { name: '削除', exact: true }).click();
   await expect(page.getByRole('alert')).toContainText('Delete failed');
@@ -110,7 +110,7 @@ test('does not report a missing model 404 as needing a backend restart', async (
     } else await fulfillCatalog(route);
   });
   await page.goto('/');
-  await page.getByRole('button', { name: '編集', exact: true }).click();
+  await page.getByRole('region', { name: 'モデル選択' }).getByRole('button', { name: '詳細設定', exact: true }).click();
   await page.getByRole('button', { name: 'モデルを削除' }).click();
   await page.getByRole('dialog', { name: 'このモデルを削除しますか？' }).getByRole('button', { name: '削除', exact: true }).click();
   const alert = page.getByRole('alert');
@@ -126,7 +126,7 @@ test('explains when deleting requires restarting an older backend returning 405'
     } else await fulfillCatalog(route);
   });
   await page.goto('/');
-  await page.getByRole('button', { name: '編集', exact: true }).click();
+  await page.getByRole('region', { name: 'モデル選択' }).getByRole('button', { name: '詳細設定', exact: true }).click();
   await page.getByRole('button', { name: 'モデルを削除' }).click();
   await page.getByRole('dialog', { name: 'このモデルを削除しますか？' }).getByRole('button', { name: '削除', exact: true }).click();
   await expect(page.getByRole('alert')).toContainText('バックエンドを再起動');
@@ -143,7 +143,7 @@ test('does not show stale reorder errors inside the delete confirmation dialog',
   await page.getByRole('button', { name: '確定', exact: true }).click();
   await expect(page.getByRole('alert')).toContainText('Organize failed');
   await page.getByRole('button', { name: 'キャンセル', exact: true }).click();
-  await page.getByRole('button', { name: '編集', exact: true }).click();
+  await page.getByRole('region', { name: 'モデル選択' }).getByRole('button', { name: '詳細設定', exact: true }).click();
   await page.getByRole('button', { name: 'モデルを削除' }).click();
   const confirmDialog = page.getByRole('dialog', { name: 'このモデルを削除しますか？' });
   await expect(confirmDialog).toBeVisible();
@@ -176,7 +176,7 @@ test('explains why deleting is unavailable during conversion', async ({ page }) 
     } else await fulfillCatalog(route);
   });
   await page.goto('/');
-  await page.getByRole('button', { name: '編集', exact: true }).click();
+  await page.getByRole('region', { name: 'モデル選択' }).getByRole('button', { name: '詳細設定', exact: true }).click();
   const button = page.getByRole('button', { name: 'モデルを削除' });
   await expect(button).toHaveAttribute('aria-disabled', 'true');
   await button.focus();

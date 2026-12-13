@@ -27,6 +27,7 @@ entries:
   - api-reference.md
   - tensorrt-rtx-and-cuda-graph-evaluation.md
   - per-device-onnx-optimization-and-cache-architecture.md
+  - rvc-embedder-compatibility-and-selection.md
 ---
 
 # VCClient Forge Knowledge Base
@@ -102,4 +103,7 @@ For recommended implementation order, dependencies, and conditional experiments,
 
 21. **[Per-Device ONNX Optimization & Cache Architecture](./per-device-onnx-optimization-and-cache-architecture.md)**
     Design rationale for keeping canonical FP32 ONNX models device-agnostic (including export-time `onnxscript.optimizer` graph simplification), avoiding cross-EP regressions from precision/op-fusion tools, and a proposed content-addressed per-EP / per-device derived ONNX cache keyed on model hash and physical device identity.
+
+22. **[RVC Embedder Compatibility, Metadata Resolution & Per-Model Selection](./rvc-embedder-compatibility-and-selection.md)**
+    Documents the implemented runtime embedder support (`ContentVec` and `Japanese HuBERT (rinna)`), shared Applio (`embedder_model`) / ddpn (`embedder_name`) metadata resolution with verbatim fallback preservation, per-model same-channel embedder switching (`PUT /api/models/{model_id}` and Model Advanced Settings UI), and planned Applio `.onnx` / embedder follow-up work.
 

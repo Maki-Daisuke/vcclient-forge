@@ -25,6 +25,8 @@ dependencies = [
     "portpicker>=1.6.0",
     "toml>=0.10.2",
     "samplerate>=0.2.1",
+    "pyrnnoise>=0.4.3,<0.4.4; sys_platform == 'darwin'",
+    "pyrnnoise>=0.4.6; sys_platform != 'darwin'",
     "onnx>=1.16.0",
     "onnxscript>=0.1.0",
 ]

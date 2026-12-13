@@ -10,6 +10,7 @@ from .session_manager import (
     is_session_starting_or_running,
     put_session,
     reset_session_state,
+    session_lifecycle_lock,
     set_websocket_hub,
     validate_session_snapshot,
 )
@@ -29,6 +30,7 @@ __all__ = [
     "is_session_starting_or_running",
     "put_session",
     "reset_session_state",
+    "session_lifecycle_lock",
     "set_websocket_hub",
     "validate_session_snapshot",
 ]

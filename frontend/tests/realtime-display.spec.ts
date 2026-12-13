@@ -2,7 +2,7 @@ import { expect, test, type Page, type WebSocketRoute } from './test-fixtures';
 import { mockSession } from './session-fixtures';
 
 async function displaySetting(page: Page) {
-  await page.getByRole('button', { name: '詳細設定', exact: true }).click();
+  await page.getByRole('navigation', { name: '詳細設定' }).getByRole('button', { name: '詳細設定', exact: true }).click();
   return page.getByRole('dialog').getByRole('checkbox', { name: 'リアルタイム表示' });
 }
 

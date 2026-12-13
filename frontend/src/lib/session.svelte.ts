@@ -88,6 +88,7 @@ function buildSessionPayload(
   const highPassCutoff = overrides.highPassCutoff ?? base.highPassCutoff;
   const lowPassEnabled = overrides.lowPassEnabled ?? base.lowPassEnabled;
   const lowPassCutoff = overrides.lowPassCutoff ?? base.lowPassCutoff;
+  const noiseSuppressionEnabled = overrides.noiseSuppressionEnabled ?? base.noiseSuppressionEnabled;
   const noiseGate = overrides.noiseGate ?? base.noiseGate;
   const perfEnabled = overrides.performanceMonitorEnabled ?? base.performanceMonitorEnabled;
   const procEnabled = overrides.processAnalysisEnabled ?? base.processAnalysisEnabled;
@@ -107,6 +108,7 @@ function buildSessionPayload(
     || highPassCutoff === null
     || lowPassEnabled === null
     || lowPassCutoff === null
+    || noiseSuppressionEnabled === null
     || noiseGate === null
     || perfEnabled === null
     || procEnabled === null
@@ -144,6 +146,7 @@ function buildSessionPayload(
     high_pass_filter_cutoff: highPassCutoff,
     enable_low_pass_filter: lowPassEnabled,
     low_pass_filter_cutoff: lowPassCutoff,
+    enable_noise_suppression: noiseSuppressionEnabled,
     noise_gate: noiseGate,
     pass_through: overrides.passThrough ?? base.passThrough ?? false,
     recording,
@@ -371,21 +374,24 @@ export class NativeSession {
     }
   }
 
-  async saveModelInfo(id: string, name: string, icon: File | null): Promise<boolean> {
+  async saveModelInfo(id: string, name: string, icon: File | null, embedder?: string | null): Promise<boolean> {
     const model = this.currentModel;
     if (!this.canManageModels || !model || model.id !== id || model.status !== 'ready' || !name.trim()) return false;
     const extension = icon ? /\.(png|jpe?g|webp|gif|avif|bmp)$/i.exec(icon.name)?.[0].toLowerCase() : null;
     if (icon && (!extension || !icon.size || (icon.type && !icon.type.startsWith('image/')))) return false;
+    const embedderChanged = embedder != null && embedder !== '' && embedder !== model.settings?.embedder;
     this.modelInfoSaving = true;
     this.modelInfoError = null;
     try {
       await this.request(async signal => {
         const { session } = await readSessionState(signal);
         if (session.status === 'starting') throw new ApiError('starting');
-        const updates: { name?: string; icon?: File } = {};
+        if (embedderChanged && session.status !== 'stopped') throw new ApiError('active');
+        const updates: { name?: string; embedder?: string; icon?: File } = {};
         if (icon && extension) updates.icon = icon;
         if (name !== model.name) updates.name = name;
-        if (!updates.icon && updates.name === undefined) return;
+        if (embedderChanged) updates.embedder = embedder;
+        if (!updates.icon && updates.name === undefined && updates.embedder === undefined) return;
         this.catalog.applyModel(await updateModelInfo(id, updates, signal));
       }, 120_000);
       return true;
@@ -481,6 +487,17 @@ export class NativeSession {
     if (!this.canAdjustNoiseGate || current == null || enabled === (current > -100)) return;
     if (!enabled && current > -100) this.lastEnabledNoiseGate = current;
     this.edit({ noiseGate: enabled ? this.lastEnabledNoiseGate : -100 }, true);
+  }
+
+  setNoiseSuppressionEnabled(enabled: boolean) {
+    if (
+      !this.canAdjustNoiseGate
+      || this.settings?.noiseSuppressionEnabled == null
+      || this.settings.noiseSuppressionEnabled === enabled
+    ) {
+      return;
+    }
+    this.edit({ noiseSuppressionEnabled: enabled }, true);
   }
 
   get realtimeDisplayEnabled(): boolean | null {

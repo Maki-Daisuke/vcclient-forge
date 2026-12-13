@@ -3,7 +3,7 @@ from pathlib import Path
 from pydantic import BaseModel, ConfigDict, field_validator
 
 from ..voice_changer_const import (
-    EmbedderType,
+    EmbedderSelection,
     InferencerType,
     PitchEstimatorType,
     VoiceChangerType,
@@ -23,7 +23,7 @@ class RVCModelImportParam(ModelImportParam):
     voice_changer_type: VoiceChangerType = "RVC"
     model_file: Path
     index_file: Path | None = None
-    embedder: EmbedderType | None = None
+    embedder: EmbedderSelection | None = None
 
 
 ModelImportParamMember = ModelImportParam | RVCModelImportParam
@@ -47,7 +47,9 @@ class RVCSlotInfo(SlotInfo):
     inferencer_type: InferencerType = "onnxRVC"
     sample_rate: int = -1
     is_f0: bool = True
-    embedder: EmbedderType = "hubert_base_l12"
+    embedder: EmbedderSelection = "auto"
+    metadata_embedder: str | None = None
+    emb_channels: int = 768
     pitch_estimator: PitchEstimatorType = "rmvpe"
     version: str = ""
     chunk_sec: float = 0.5

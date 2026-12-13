@@ -21,9 +21,23 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 MAIN_PY = BACKEND_DIR / "main.py"
 
 
-def _write_dummy_pth(pth_path: Path, *, f0: int, version: str, emb_channels: int) -> Path:
+def _write_dummy_pth(
+    pth_path: Path,
+    *,
+    f0: int | bool,
+    version: str,
+    emb_channels: int,
+    embedder_name: str | None = None,
+    embedder_model: str | None = None,
+) -> Path:
     """Create a minimal RVC checkpoint in an isolated child process so pytest never imports torch."""
     model_cls = "SynthesizerTrnF0" if f0 == 1 else "SynthesizerTrnNoF0"
+    ddpn_config_stmt = f"config.insert(-1, {emb_channels})" if embedder_name is not None else ""
+    extra_entries = ""
+    if embedder_name is not None:
+        extra_entries += f'"embedder_name": {embedder_name!r}, '
+    if embedder_model is not None:
+        extra_entries += f'"embedder_model": {embedder_model!r}, '
     script = dedent(
         f"""
         import torch
@@ -43,7 +57,11 @@ def _write_dummy_pth(pth_path: Path, *, f0: int, version: str, emb_channels: int
             upsample_kernel_sizes=config[14], spk_embed_dim=config[15],
             gin_channels=config[16], sr=config[17], emb_channels={emb_channels},
         )
-        torch.save({{"config": config, "weight": model.state_dict(), "f0": {f0}, "version": {version!r}}}, {str(pth_path)!r})
+        {ddpn_config_stmt}
+        torch.save(
+            {{"config": config, "weight": model.state_dict(), {extra_entries}"f0": {f0!r}, "version": {version!r}}},
+            {str(pth_path)!r},
+        )
         """
     )
     env = os.environ.copy()
@@ -100,7 +118,9 @@ def test_export_pth_to_onnx_v2_f0(dummy_rvc_v2_f0_checkpoint: Path, tmp_path: Pa
     assert slot_info.inferencer_type == "onnxRVC"
     assert slot_info.sample_rate == 40000
     assert slot_info.is_f0 is True
-    assert slot_info.embedder == "hubert_base_l12"
+    assert slot_info.embedder == "auto"
+    assert slot_info.metadata_embedder == "contentvec"
+    assert slot_info.emb_channels == 768
     assert slot_info.version == "v2.1"
 
     # ONNX Runtime セッションでの推論検証
@@ -148,7 +168,9 @@ def test_export_pth_to_onnx_v1_nof0(dummy_rvc_v1_nof0_checkpoint: Path, tmp_path
     assert slot_info.inferencer_type == "onnxRVCNono"
     assert slot_info.sample_rate == 40000
     assert slot_info.is_f0 is False
-    assert slot_info.embedder == "hubert_base_l9fp"
+    assert slot_info.embedder == "auto"
+    assert slot_info.metadata_embedder == "contentvec"
+    assert slot_info.emb_channels == 256
     assert slot_info.version == "v1.1"
 
     # ONNX Runtime セッションでの推論検証
@@ -169,6 +191,133 @@ def test_export_pth_to_onnx_v1_nof0(dummy_rvc_v1_nof0_checkpoint: Path, tmp_path
     audio = outputs[0]
     assert audio.size > 0
     assert not np.isnan(audio).any()
+
+
+@pytest.mark.parametrize(
+    ("version", "emb_channels"),
+    [
+        ("v1", 256),
+        ("v2", 768),
+    ],
+)
+def test_export_pth_to_onnx_ddpn_japanese_hubert_roundtrip(
+    tmp_path: Path,
+    version: str,
+    emb_channels: int,
+) -> None:
+    """ddpn hubert-base-japanese チェックポイントを ONNX 変換・推定した際に日本語 HuBERT が保持されることを検証する"""
+    pth_path = _write_dummy_pth(
+        tmp_path / f"ddpn_jp_{version}.pth",
+        f0=1,
+        version=version,
+        emb_channels=emb_channels,
+        embedder_name="hubert-base-japanese",
+    )
+    onnx_path = tmp_path / f"ddpn_jp_{version}.onnx"
+
+    result = subprocess.run(
+        [sys.executable, str(MAIN_PY), "export-onnx", str(pth_path), str(onnx_path)],
+        cwd=BACKEND_DIR.parent,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+
+    session = onnxruntime.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    raw_metadata = json.loads(session.get_modelmeta().custom_metadata_map["metadata"])
+    assert raw_metadata["embedder"] == "japanese-hubert-base"
+
+    slot_info = estimate_rvc_model(onnx_path)
+    assert slot_info.embedder == "auto"
+    assert slot_info.metadata_embedder == "japanese-hubert-base"
+    assert slot_info.emb_channels == emb_channels
+
+
+@pytest.mark.parametrize(
+    ("embedder_model", "expected_metadata_embedder"),
+    [
+        ("japanese-hubert-base", "japanese-hubert-base"),
+        ("None", "contentvec"),
+    ],
+)
+def test_export_pth_to_onnx_applio_embedder_model_roundtrip(
+    tmp_path: Path,
+    embedder_model: str,
+    expected_metadata_embedder: str,
+) -> None:
+    """Applio extract_model 形式 (config len=18, f0=bool, embedder_model) の変換・推定ラウンドトリップ"""
+    pth_path = _write_dummy_pth(
+        tmp_path / f"applio_{embedder_model}.pth",
+        f0=True,
+        version="v2",
+        emb_channels=768,
+        embedder_model=embedder_model,
+    )
+    onnx_path = tmp_path / f"applio_{embedder_model}.onnx"
+
+    result = subprocess.run(
+        [sys.executable, str(MAIN_PY), "export-onnx", str(pth_path), str(onnx_path)],
+        cwd=BACKEND_DIR.parent,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+
+    session = onnxruntime.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    raw_metadata = json.loads(session.get_modelmeta().custom_metadata_map["metadata"])
+    assert raw_metadata["embedder"] == expected_metadata_embedder
+
+    slot_info = estimate_rvc_model(onnx_path)
+    assert slot_info.embedder == "auto"
+    assert slot_info.metadata_embedder == expected_metadata_embedder
+    assert slot_info.emb_channels == 768
+
+
+def test_export_pth_to_onnx_preserves_unsupported_applio_embedder_and_falls_back(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """未対応の Applio embedder_model (spin-v2) を ONNX メタデータに保持しつつ推論推定時は ContentVec へフォールバックする"""
+    import logging
+
+    from vcclient.logger import logger
+
+    pth_path = _write_dummy_pth(
+        tmp_path / "applio_spin_v2.pth",
+        f0=True,
+        version="v2",
+        emb_channels=768,
+        embedder_model="spin-v2",
+    )
+    onnx_path = tmp_path / "applio_spin_v2.onnx"
+
+    result = subprocess.run(
+        [sys.executable, str(MAIN_PY), "export-onnx", str(pth_path), str(onnx_path)],
+        cwd=BACKEND_DIR.parent,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert onnx_path.is_file()
+
+    session = onnxruntime.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    raw_metadata = json.loads(session.get_modelmeta().custom_metadata_map["metadata"])
+    assert raw_metadata["embedder"] == "spin-v2"
+
+    monkeypatch.setattr(logger, "propagate", True)
+    caplog.set_level(logging.WARNING)
+    slot_info = estimate_rvc_model(onnx_path)
+    assert slot_info.embedder == "auto"
+    assert slot_info.metadata_embedder == "spin-v2"
+    assert slot_info.emb_channels == 768
+    assert any(record.levelno == logging.WARNING and "spin-v2" in record.getMessage() for record in caplog.records)
 
 
 def test_estimate_rvc_model_rejects_pth(dummy_rvc_v2_f0_checkpoint: Path):

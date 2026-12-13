@@ -205,7 +205,7 @@ test('streams microphone samples over WebSocket and releases the microphone on s
   const bars = page.locator('.meter > span');
   await expect.poll(async () => Number.parseFloat(await bars.nth(0).evaluate(element => element.style.getPropertyValue('--empty')))).toBeLessThan(100);
   await expect.poll(async () => Number.parseFloat(await bars.nth(1).evaluate(element => element.style.getPropertyValue('--empty')))).toBeLessThan(100);
-  await page.getByRole('button', { name: '詳細設定', exact: true }).click();
+  await page.getByRole('navigation', { name: '詳細設定' }).getByRole('button', { name: '詳細設定', exact: true }).click();
   const realtime = page.getByRole('dialog').getByRole('checkbox', { name: 'リアルタイム表示' });
   await realtime.uncheck();
   await expect.poll(() => state.config.realtime_process_status_enabled).toBe(false);

@@ -120,13 +120,18 @@ test('controls remain usable when storage access throws', async ({ page }) => {
 test('dialogs open, trap focus, close with Escape, and restore focus', async ({ page }) => {
   await page.goto('/');
   await expect(page.getByRole('heading', { name: '2. Test model B' })).toBeVisible();
-  for (const name of ['アップロード', '編集', '詳細設定', 'このアプリについて']) {
-    const trigger = page.getByRole('button', { name, exact: true });
+  const triggers = [
+    { key: 'upload', trigger: page.getByRole('button', { name: 'アップロード', exact: true }) },
+    { key: 'model-advanced', trigger: page.getByRole('region', { name: 'モデル選択' }).getByRole('button', { name: '詳細設定', exact: true }) },
+    { key: 'app-advanced', trigger: page.getByRole('navigation', { name: '詳細設定' }).getByRole('button', { name: '詳細設定', exact: true }) },
+    { key: 'about', trigger: page.getByRole('button', { name: 'このアプリについて', exact: true }) },
+  ];
+  for (const { key, trigger } of triggers) {
     await trigger.click();
     const dialog = page.getByRole('dialog');
     await expect(dialog).toBeVisible();
     for (const field of await dialog.locator('input, select, textarea').all()) {
-      if (name === 'アップロード' || name === '編集' || (name === '詳細設定' && ['パススルー有効時に確認', 'リアルタイム表示'].includes(await field.locator('..').innerText()))) await expect(field).toBeEnabled();
+      if (key === 'upload' || key === 'model-advanced' || (key === 'app-advanced' && ['パススルー有効時に確認', 'リアルタイム表示'].includes(await field.locator('..').innerText()))) await expect(field).toBeEnabled();
       else await expect(field).toBeDisabled();
     }
     await page.keyboard.press('Tab');
@@ -139,7 +144,7 @@ test('dialogs open, trap focus, close with Escape, and restore focus', async ({ 
 
 test('nested model dialogs restore their parent', async ({ page }) => {
   await page.goto('/');
-  await page.getByRole('button', { name: '編集', exact: true }).click();
+  await page.getByRole('region', { name: 'モデル選択' }).getByRole('button', { name: '詳細設定', exact: true }).click();
   await page.getByRole('dialog').getByRole('button', { name: 'モデルを削除', exact: true }).click();
   await expect(page.getByRole('dialog', { name: 'このモデルを削除しますか？' })).toBeVisible();
   await page.keyboard.press('Escape');

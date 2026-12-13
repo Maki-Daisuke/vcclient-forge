@@ -1,16 +1,19 @@
 import type { ModelCatalog, ModelSummary } from './catalog';
 import { ApiError, type ApiErrorCode } from './api-error';
-import type {
-  ConfigurationEdits,
-  ConfigurationSnapshot,
-  ConfirmedConfiguration,
-  ConfirmedSession,
-  ModelEdits,
-  SessionLastError,
-  SessionRuntimeSnapshot,
-  SessionSnapshotPayload,
-  SessionStateSnapshot,
-  SessionStatus,
+import {
+  formatEmbedderLabel,
+  isEmbedderSelection,
+  type ConfigurationEdits,
+  type ConfigurationSnapshot,
+  type ConfirmedConfiguration,
+  type ConfirmedSession,
+  type EmbedderSelection,
+  type ModelEdits,
+  type SessionLastError,
+  type SessionRuntimeSnapshot,
+  type SessionSnapshotPayload,
+  type SessionStateSnapshot,
+  type SessionStatus,
 } from './settings';
 import type { AudioDevice, AudioDevices } from './audio-devices';
 
@@ -74,6 +77,7 @@ function parseSettingsFields(config: Record<string, unknown>): ConfigurationSnap
     highPassCutoff: numeric(config.high_pass_filter_cutoff),
     lowPassEnabled: boolean(config.enable_low_pass_filter),
     lowPassCutoff: numeric(config.low_pass_filter_cutoff),
+    noiseSuppressionEnabled: boolean(config.enable_noise_suppression),
     noiseGate: numeric(config.noise_gate),
     extraSeconds: numeric(config.extra_frame_sec),
     ioAnalysisEnabled: boolean(config.realtime_output_status_enabled),
@@ -150,12 +154,22 @@ function parseModel(entry: Record<string, unknown>): ModelSummary {
   const iconRevision = Number.isSafeInteger(entry.icon_revision) && (entry.icon_revision as number) >= 0
     ? (entry.icon_revision as number) : 0;
   const version = text(entry.version);
-  const embedder = text(entry.embedder);
+  const rawEmbedder = entry.embedder;
+  if (rawEmbedder !== undefined && rawEmbedder !== null && !isEmbedderSelection(rawEmbedder)) invalidResponse();
+  const embedder: EmbedderSelection | null = isEmbedderSelection(rawEmbedder) ? rawEmbedder : null;
+  if (entry.metadata_embedder !== undefined && entry.metadata_embedder !== null && typeof entry.metadata_embedder !== 'string') {
+    invalidResponse();
+  }
+  const metadataEmbedder = typeof entry.metadata_embedder === 'string' && entry.metadata_embedder.trim()
+    ? entry.metadata_embedder.trim() : null;
+  const embChannels = entry.emb_channels === 256 || entry.emb_channels === 768 ? entry.emb_channels : null;
+  const displayedEmbedder = embedder && embedder !== 'auto' ? embedder : metadataEmbedder;
+  const embedderLabel = formatEmbedderLabel(displayedEmbedder);
   const tags = [
     'RVC',
     version ? `onnx ${version}` : 'onnx',
     entry.supports_f0 ? 'f0' : 'non-f0',
-    ...(embedder ? [embedder] : []),
+    ...(embedderLabel ? [embedderLabel] : []),
   ];
   return {
     id,
@@ -169,7 +183,9 @@ function parseModel(entry: Record<string, unknown>): ModelSummary {
       pitch: numeric(entry.pitch_shift),
       indexRatio: numeric(entry.index_ratio),
       pitchEstimator: text(entry.pitch_estimator) || null,
-      embedder: embedder || null,
+      embedder,
+      metadataEmbedder,
+      embChannels,
       chunkSeconds: numeric(entry.chunk_sec),
     },
   };
@@ -469,6 +485,7 @@ const settingsEditFields: Partial<Record<keyof ConfigurationEdits, string>> = {
   performanceMonitorEnabled: 'enable_performance_monitor',
   inputGain: 'input_gain',
   outputGain: 'output_gain',
+  noiseSuppressionEnabled: 'enable_noise_suppression',
   noiseGate: 'noise_gate',
   highPassEnabled: 'enable_high_pass_filter',
   lowPassEnabled: 'enable_low_pass_filter',
@@ -602,17 +619,20 @@ export async function readModel(id: string, signal: AbortSignal): Promise<ModelS
 
 export async function updateModelInfo(
   id: string,
-  updates: { name?: string; icon?: File | null },
+  updates: { name?: string; embedder?: string; icon?: File | null },
   signal: AbortSignal,
 ): Promise<ModelSummary> {
   if (!id.trim()) invalidResponse();
   let latestRaw: Record<string, unknown> | null = null;
-  if (updates.name !== undefined) {
+  const payload: Record<string, string> = {};
+  if (updates.name !== undefined) payload.name = updates.name;
+  if (updates.embedder !== undefined) payload.embedder = updates.embedder;
+  if (Object.keys(payload).length > 0) {
     latestRaw = object(await responseJson(await fetch(`/api/models/${encodeURIComponent(id)}`, {
       method: 'PUT',
       signal,
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: updates.name }),
+      body: JSON.stringify(payload),
     }), signal));
   }
   if (updates.icon) {
@@ -629,6 +649,7 @@ export async function updateModelInfo(
   const model = parseModel(latestRaw);
   if (model.id !== id) invalidResponse();
   if (updates.name !== undefined && model.name !== updates.name.trim()) throw new ApiError('not_applied');
+  if (updates.embedder !== undefined && model.settings?.embedder !== updates.embedder) throw new ApiError('not_applied');
   if (updates.icon && !model.imageUrl) throw new ApiError('not_applied');
   return model;
 }

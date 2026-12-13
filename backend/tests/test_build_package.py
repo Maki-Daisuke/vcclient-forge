@@ -88,6 +88,9 @@ def test_backend_freezes_isolated_environment(tmp_path: Path, monkeypatch: pytes
     assert str(tmp_path / "package.json") + ":vcclient" in freeze
     assert "vcclient.server.vcserver_websocket" in freeze
     assert "vcclient.voice_changer.slot_manager.onnx_exporter" in freeze
+    for excluded in ("pyrnnoise", "audiolab", "av", "matplotlib"):
+        idx = freeze.index(excluded)
+        assert freeze[idx - 1] == "--exclude-module"
     assert "engineio.async_drivers.asgi" not in freeze
     assert ("nvidia.cudnn" in freeze) == (edition == "nvidia")
     assert ("nvidia.cu13" in freeze) == (edition == "nvidia")
@@ -156,6 +159,19 @@ def test_linux_nvidia_bundles_nvidia_wheel_binaries(monkeypatch: pytest.MonkeyPa
     assert builder.collect_nvidia_binary_args(tmp_path / ".venv") == [
         "--add-binary",
         f"{cudnn_lib}:nvidia/cudnn/lib",
+    ]
+
+
+def test_collects_only_pyrnnoise_shared_library(tmp_path: Path) -> None:
+    builder = load_builder()
+    pkg_dir = tmp_path / ".venv/Lib/site-packages/pyrnnoise"
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    dll = pkg_dir / "rnnoise.dll"
+    dll.write_bytes(b"rnnoise")
+    (pkg_dir / "pyrnnoise.py").write_text("import audiolab\n", encoding="utf-8")
+    assert builder.collect_pyrnnoise_binary_args(tmp_path / ".venv") == [
+        "--add-binary",
+        f"{dll}:pyrnnoise",
     ]
 
 
