@@ -682,7 +682,7 @@ def test_running_session_live_updates_conflict_diff_etag_and_recording(
     assert running["input_sample_rate"] == 48000
     assert running["output_sample_rate"] == 48000
     assert running["monitor_sample_rate"] is None
-    assert running["snapshot"]["enable_noise_suppression"] is False
+    assert running["snapshot"]["enable_noise_suppression"] is True
 
     etag_res = client.get("/api/session")
     etag = etag_res.headers["ETag"]
@@ -711,7 +711,7 @@ def test_running_session_live_updates_conflict_diff_etag_and_recording(
         "output_gain": 0.8,
         "enable_high_pass_filter": False,
         "high_pass_filter_cutoff": 120.0,
-        "enable_noise_suppression": True,
+        "enable_noise_suppression": False,
         "noise_gate": -45.0,
         "pass_through": True,
         "recording": True,
@@ -720,8 +720,8 @@ def test_running_session_live_updates_conflict_diff_etag_and_recording(
     live_res = client.put("/api/session", json=live_snap, headers={"If-Match": etag})
     assert live_res.status_code == 200, live_res.text
     assert live_res.headers["ETag"] != etag
-    assert live_res.json()["snapshot"]["enable_noise_suppression"] is True
-    assert vc.vc_info.enable_noise_suppression is True
+    assert live_res.json()["snapshot"]["enable_noise_suppression"] is False
+    assert vc.vc_info.enable_noise_suppression is False
     assert build_count == 1
     assert len(vc.output_record) == 1
     assert vc.vc_info.recording_start_flag is True

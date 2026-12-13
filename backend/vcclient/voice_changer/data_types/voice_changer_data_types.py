@@ -80,7 +80,7 @@ class VoiceChangerInformation(BaseModel):
     high_pass_filter_cutoff: float = -1
     enable_low_pass_filter: bool = False
     low_pass_filter_cutoff: float = -1
-    enable_noise_suppression: bool = False
+    enable_noise_suppression: bool = True
     chunk_sec: float = 0.1
     pipeline_info: PipelineInfoMember | None = None
     voice_changer_type: VoiceChangerType | None = None
