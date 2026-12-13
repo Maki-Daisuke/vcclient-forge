@@ -16,7 +16,7 @@ from .embedder import Embedder
 
 class ContentvecOnnx(Embedder):
     model_file: Path
-    embedder_type: EmbedderType = "hubert_base_l12"
+    embedder_type: EmbedderType = "contentvec"
     deviceId: int = 0
     layer: int = 12
     candidate_onnx_providers: list[str] = []
@@ -32,7 +32,7 @@ class ContentvecOnnx(Embedder):
         layer: int = 12,
         *,
         device_id: DeviceConfig | int | None = None,
-        embedder_type: EmbedderType = "hubert_base_l12",
+        embedder_type: EmbedderType = "contentvec",
     ) -> Embedder:
         target = device if device_id is None else device_id
         self.device = get_device(target) if isinstance(target, int) else target

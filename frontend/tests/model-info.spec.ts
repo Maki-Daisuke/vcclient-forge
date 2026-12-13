@@ -110,40 +110,72 @@ test('keeps the dialog open while saving', async ({ page }) => {
   await expect(editor).toHaveCount(0);
 });
 
-test('updates embedder for 768ch models and refreshes badge', async ({ page }) => {
+test('switches embedder from auto to an explicit override and back to auto', async ({ page }) => {
   const state = await mockSession(page);
   const editor = await openEditor(page);
   const select = editor.getByRole('combobox', { name: '特徴抽出器', exact: true });
-  await expect(select).toHaveValue('hubert_base_l12');
-  await select.selectOption('hubert_base_japanese_l12');
+  await expect(select).toHaveValue('auto');
+  await expect(select.locator('option')).toHaveText([
+    '自動',
+    'ContentVec',
+    'Japanese HuBERT (rinna)',
+  ]);
+  await select.selectOption('japanese-hubert-base');
   await editor.getByRole('button', { name: '保存' }).click();
   await expect(editor).toHaveCount(0);
   expect(state.modelWrites).toHaveLength(1);
-  expect(state.modelWrites[0].data).toEqual({ embedder: 'hubert_base_japanese_l12' });
+  expect(state.modelWrites[0].data).toEqual({ embedder: 'japanese-hubert-base' });
   await expect(page.locator('.tags')).toContainText('Japanese HuBERT (rinna)');
+
+  await page.getByRole('region', { name: 'モデル選択' }).getByRole('button', { name: '詳細設定', exact: true }).click();
+  await expect(select).toHaveValue('japanese-hubert-base');
+  await select.selectOption('auto');
+  await editor.getByRole('button', { name: '保存' }).click();
+  await expect(editor).toHaveCount(0);
+  expect(state.modelWrites).toHaveLength(2);
+  expect(state.modelWrites[1].data).toEqual({ embedder: 'auto' });
+  await expect(page.locator('.tags')).toContainText('ContentVec');
 });
 
-test('preserves 256ch channel class when changing embedder on l9fp models', async ({ page }) => {
+test('shows declared metadata embedder for auto and preserves it across renames and overrides', async ({ page }) => {
   const state = await mockSession(page);
-  state.models.find(model => model.id === 'model_b')!.embedder = 'hubert_base_l9fp';
+  const modelB = state.models.find(model => model.id === 'model_b')!;
+  modelB.embedder = 'auto';
+  modelB.metadata_embedder = 'spin-v2';
+
   const editor = await openEditor(page);
+  await expect(page.locator('.tags')).toContainText('spin-v2');
   const select = editor.getByRole('combobox', { name: '特徴抽出器', exact: true });
-  await expect(select).toHaveValue('hubert_base_l9fp');
-  await select.selectOption('hubert_base_japanese_l9fp');
+  await expect(select).toHaveValue('auto');
+
+  await editor.getByLabel('名前', { exact: true }).fill('Spinそのまま');
   await editor.getByRole('button', { name: '保存' }).click();
   await expect(editor).toHaveCount(0);
-  expect(state.modelWrites).toHaveLength(1);
-  expect(state.modelWrites[0].data).toEqual({ embedder: 'hubert_base_japanese_l9fp' });
+  expect(state.modelWrites[0].data).toEqual({ name: 'Spinそのまま' });
+  expect(modelB.embedder).toBe('auto');
+  expect(modelB.metadata_embedder).toBe('spin-v2');
+  await expect(page.locator('.tags')).toContainText('spin-v2');
+
+  await page.getByRole('region', { name: 'モデル選択' }).getByRole('button', { name: '詳細設定', exact: true }).click();
+  await select.selectOption('japanese-hubert-base');
+  await editor.getByRole('button', { name: '保存' }).click();
+  await expect(editor).toHaveCount(0);
   await expect(page.locator('.tags')).toContainText('Japanese HuBERT (rinna)');
+
+  await page.getByRole('region', { name: 'モデル選択' }).getByRole('button', { name: '詳細設定', exact: true }).click();
+  await select.selectOption('auto');
+  await editor.getByRole('button', { name: '保存' }).click();
+  await expect(editor).toHaveCount(0);
+  await expect(page.locator('.tags')).toContainText('spin-v2');
 });
 
 test('cancels unsaved embedder changes', async ({ page }) => {
   const state = await mockSession(page);
   const editor = await openEditor(page);
   const select = editor.getByRole('combobox', { name: '特徴抽出器', exact: true });
-  await select.selectOption('hubert_base_japanese_l12');
+  await select.selectOption('japanese-hubert-base');
   await editor.getByRole('button', { name: 'キャンセル', exact: true }).click();
   await page.getByRole('region', { name: 'モデル選択' }).getByRole('button', { name: '詳細設定', exact: true }).click();
-  await expect(editor.getByRole('combobox', { name: '特徴抽出器', exact: true })).toHaveValue('hubert_base_l12');
+  await expect(editor.getByRole('combobox', { name: '特徴抽出器', exact: true })).toHaveValue('auto');
   expect(state.modelWrites).toHaveLength(0);
 });

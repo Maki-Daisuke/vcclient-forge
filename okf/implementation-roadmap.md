@@ -36,6 +36,11 @@ After validating both audio paths, evaluate independent native or browser inputs
 - Investigate NPU offload and lightweight vocoders (plus remaining `CUDA` / `TRT-RTX` evaluation items such as model variants and cold-cache UX) where measurements justify them; `NvTensorRTRTXExecutionProvider` with CUDA Graph is now implemented in `nvidia` editions. See [Hybrid CPU-GPU pipelining](./hybrid-cpu-gpu-pipeline-architecture.md), [Stable runtime shapes](./server-first-architecture-and-static-pipeline-roadmap.md#phase-2-stable-runtime-shapes--gpu-io-binding), and [TensorRT-RTX & CUDA Graph Evaluation](./tensorrt-rtx-and-cuda-graph-evaluation.md).
 - Keep canonical `.onnx` models device-agnostic FP32 (with export-time `onnxscript.optimizer` graph cleanup) while evaluating a derived per-EP / per-device ONNX cache keyed by model hash and physical device identity before introducing EP-specific FP16 or static-shape folding transforms. See [Per-Device ONNX Optimization & Cache Architecture](./per-device-onnx-optimization-and-cache-architecture.md).
 
+## 5. Expand Applio ONNX and embedder compatibility
+
+- Support direct import and inference of Applio-exported `.onnx` models without requiring `.pth` re-export.
+- Evaluate and integrate additional Applio-ecosystem embedders (such as Spin-v2) within Forge's pure-ONNX runtime and packaging budget, leveraging the preserved raw embedder metadata written during checkpoint export. See [RVC Embedder Compatibility & Selection](./rvc-embedder-compatibility-and-selection.md).
+
 ## Conditional work
 
 - **FAISS SQ8** — Compare in-memory SQ8 with IVFFlat on representative indexes and query sizes. Preserve the source file and original float32 vectors. Compare search latency, memory, startup cost, ID agreement, and audio quality with the same search settings where supported.

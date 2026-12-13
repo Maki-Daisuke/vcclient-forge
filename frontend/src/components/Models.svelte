@@ -11,7 +11,7 @@
   import { useUi } from '../lib/ui.svelte';
   import { useCatalog } from '../lib/catalog.svelte';
   import { useSession } from '../lib/session.svelte';
-  import { compatibleEmbedderOptions, formatEmbedderLabel } from '../lib/settings';
+  import { embedderSelectOptions } from '../lib/settings';
   import type { ApiError } from '../lib/api-error';
   import type { ModelSummary } from '../lib/catalog';
   const ui = useUi();
@@ -33,10 +33,10 @@
     : catalog.models);
   const selectedPosition = $derived(currentModel ? displayedModels.findIndex(model => model.id === currentModel.id) : -1);
   const deleteReason = $derived(session.active === true ? ui.t('forge.delete_stop_first') : ui.t('forge.model_operation_wait'));
-  const embedderOptions = $derived(compatibleEmbedderOptions(currentModel?.settings?.embedder ?? null));
-  const embedderChanged = $derived(editEmbedder !== '' && editEmbedder !== (currentModel?.settings?.embedder ?? ''));
+  const embedderOptions = $derived(embedderSelectOptions(ui.t('forge.sample_rate_auto')));
+  const embedderChanged = $derived(editEmbedder !== '' && editEmbedder !== (currentModel?.settings?.embedder ?? 'auto'));
   const embedderDisabled = $derived(
-    !session.canManageModels || currentModel?.status !== 'ready' || session.active === true || embedderOptions.length === 0,
+    !session.canManageModels || currentModel?.status !== 'ready' || session.active === true,
   );
   const validIcon = $derived(!editIcon || (editIcon.size > 0 && /\.(png|jpe?g|webp|gif|avif|bmp)$/i.test(editIcon.name)
     && (!editIcon.type || editIcon.type.startsWith('image/'))));
@@ -47,7 +47,7 @@
       const model = untrack(() => session.currentModel);
       editModelId = model?.id ?? null;
       editName = model?.name ?? '';
-      editEmbedder = model?.settings?.embedder ?? '';
+      editEmbedder = model?.settings?.embedder ?? 'auto';
       editIcon = null;
       session.modelInfoError = null;
     }
@@ -196,11 +196,7 @@
     <label class="select-field">
       <span>{ui.t('forge.embedder')}</span>
       <select bind:value={editEmbedder} disabled={embedderDisabled}>
-        {#if embedderOptions.length > 0}
-          {#each embedderOptions as option}<option value={option.value}>{option.label}</option>{/each}
-        {:else if editEmbedder}
-          <option value={editEmbedder}>{formatEmbedderLabel(editEmbedder) ?? editEmbedder}</option>
-        {/if}
+        {#each embedderOptions as option}<option value={option.value}>{option.label}</option>{/each}
       </select>
     </label>
     <p class="muted field-hint">{ui.t(session.active === true ? 'forge.embedder_stopped' : 'forge.embedder_hint')}</p>

@@ -189,6 +189,14 @@ In terminal environments, if a background device driver or thread deadlocks duri
        os._exit(1)
    ```
 
+### Windows Background Scheduling & Audio Priority
+
+To prevent Windows from throttling conversion threads when the Wails desktop window is minimized or occluded:
+
+1. **Power Throttling Opt-Out on Startup**: Both the Wails desktop host (`disablePowerThrottling()` in [`desktop/sys_windows.go`](../desktop/sys_windows.go), called from [`desktop/main.go`](../desktop/main.go)) and the Python backend (`disable_power_throttling()` in [`process_priority.py`](../backend/vcclient/process_priority.py), called from [`backend/main.py`](../backend/main.py)) invoke `SetProcessInformation(ProcessPowerThrottling)` separately for `PROCESS_POWER_THROTTLING_EXECUTION_SPEED` (`0x1`) and `PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION` (`0x4`).
+2. **Backend Process Priority**: `set_above_normal_priority()` in [`process_priority.py`](../backend/vcclient/process_priority.py) raises the Windows backend process to `ABOVE_NORMAL_PRIORITY_CLASS` (`0x00008000`) at startup without downgrading already-higher classes (`HIGH_PRIORITY_CLASS`, `REALTIME_PRIORITY_CLASS`).
+3. **Conversion Worker MMCSS & Timer Resolution**: `realtime_audio_thread()` wraps the active conversion worker loop (`VoiceChanger.convert_chunk_bulk_internal()` in [`voice_changer.py`](../backend/vcclient/voice_changer/voice_change_manager/voice_changer.py)) with Windows MMCSS `"Pro Audio"` thread registration (`AvSetMmThreadCharacteristicsW`) and `timeBeginPeriod(1)`, reverting both cleanly on exit.
+
 ---
 
 ## 5. Acceptance Criteria & Verification
@@ -198,3 +206,4 @@ The inversion of control and lifecycle refactoring is verified through automated
 - **Signal and Argument Verification**: `test_main_starts_server_with_parsed_arguments` validates that `main.py` accepts CLI options without `fire` and correctly dispatches host/port parameters.
 - **Desktop Process Supervision**: `desktop/supervisor_test.go` validates Wails's bootstrap lifecycle, readiness reporting, and error handling.
 - **Readiness Detection**: `desktop/supervisor_test.go` unit tests verify that output stream monitoring reliably detects readiness from stdout lines matching `Application: http://localhost:18888` without capturing stderr or deadlocking.
+- **Windows Priority & Power Throttling**: `backend/tests/test_process_priority.py` and `TestDisablePowerThrottling` in `desktop/supervisor_test.go` verify power throttling opt-out, process priority guards, and `realtime_audio_thread()` wrapping around conversion execution.

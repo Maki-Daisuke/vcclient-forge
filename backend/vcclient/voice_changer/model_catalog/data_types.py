@@ -1,8 +1,15 @@
 from __future__ import annotations
 
-from pydantic import BaseModel, ConfigDict, field_validator
+import json
 
-from ..voice_changer_const import EmbedderType, InferencerType, PitchEstimatorType, VoiceChangerType
+from pydantic import BaseModel, ConfigDict, PrivateAttr, field_validator
+
+from ..voice_changer_const import (
+    EmbedderSelection,
+    InferencerType,
+    PitchEstimatorType,
+    VoiceChangerType,
+)
 
 
 class StoredModelParams(BaseModel):
@@ -21,12 +28,60 @@ class StoredModelParams(BaseModel):
     inferencer_type: InferencerType = "onnxRVC"
     sample_rate: int = -1
     is_f0: bool = True
-    embedder: EmbedderType = "hubert_base_l12"
+    embedder: EmbedderSelection = "auto"
+    metadata_embedder: str | None = None
+    emb_channels: int = 768
     pitch_estimator: PitchEstimatorType = "rmvpe"
     version: str = ""
     chunk_sec: float = 0.5
     pitch_shift: int = 0
     index_ratio: float = 0.0
+
+    _onnx_migrated: bool = PrivateAttr(default=True)
+    _legacy_raw_embedder: object = PrivateAttr(default=None)
+    _legacy_raw_emb_channels: object = PrivateAttr(default=None)
+
+    def mark_onnx_migration_pending(self, *, raw_embedder: object, raw_emb_channels: object) -> None:
+        """Keep unmigrated raw `params.json` fields until ONNX metadata inspection succeeds."""
+        self._onnx_migrated = False
+        self._legacy_raw_embedder = raw_embedder
+        self._legacy_raw_emb_channels = raw_emb_channels
+
+    def mark_onnx_migrated(self) -> None:
+        """Mark ONNX metadata migration as complete so all fields persist to `params.json`."""
+        self._onnx_migrated = True
+        self._legacy_raw_embedder = None
+        self._legacy_raw_emb_channels = None
+
+    def dump_params_json(self) -> str:
+        """Serialize `params.json`, omitting unconfirmed migration fields when ONNX was unreadable."""
+        if self._onnx_migrated:
+            return self.model_dump_json(indent=4)
+        payload = self.model_dump(exclude={"metadata_embedder", "emb_channels"})
+        if self._legacy_raw_embedder is not None:
+            payload["embedder"] = self._legacy_raw_embedder
+        else:
+            payload.pop("embedder", None)
+        if self._legacy_raw_emb_channels is not None:
+            payload["emb_channels"] = self._legacy_raw_emb_channels
+        return json.dumps(payload, indent=4)
+
+    @field_validator("emb_channels", mode="before")
+    @classmethod
+    def validate_emb_channels(cls, value: object) -> int:
+        if value not in (256, 768):
+            raise ValueError("emb_channels must be 256 or 768")
+        return int(value)
+
+    @field_validator("metadata_embedder", mode="before")
+    @classmethod
+    def normalize_metadata_embedder(cls, value: object) -> str | None:
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError("metadata_embedder must be a string or null")
+        trimmed = value.strip()
+        return trimmed if trimmed and trimmed.lower() != "none" else None
 
     @field_validator("pitch_estimator", mode="before")
     @classmethod
@@ -54,6 +109,8 @@ class StoredModelParams(BaseModel):
             supports_f0=self.is_f0,
             has_index=self.index_file is not None and self.index_file.strip() != "",
             embedder=self.embedder,
+            metadata_embedder=self.metadata_embedder,
+            emb_channels=self.emb_channels,
             version=self.version,
             has_icon=has_icon,
             icon_revision=self.icon_revision,
@@ -72,7 +129,9 @@ class Model(BaseModel):
     sample_rate: int
     supports_f0: bool
     has_index: bool
-    embedder: EmbedderType
+    embedder: EmbedderSelection
+    metadata_embedder: str | None = None
+    emb_channels: int = 768
     version: str
     has_icon: bool
     icon_revision: int
@@ -86,7 +145,7 @@ class ModelUpdate(BaseModel):
     """Mutable catalog metadata and per-model conversion defaults accepted by `PUT /api/models/{id}`."""
 
     name: str | None = None
-    embedder: EmbedderType | None = None
+    embedder: EmbedderSelection | None = None
     pitch_shift: int | None = None
     index_ratio: float | None = None
     chunk_sec: float | None = None

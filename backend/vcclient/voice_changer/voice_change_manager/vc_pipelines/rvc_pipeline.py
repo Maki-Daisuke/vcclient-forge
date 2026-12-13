@@ -18,9 +18,12 @@ from vcclient.logger import logger
 from ...configuration_manager.configuration_manager import ConfigurationManager
 from ...data_types.slot_manager_data_types import RVCSlotInfo, SlotInfoMember
 from ...data_types.voice_changer_data_types import RVCPipelineInfo
+from ...slot_manager.embedder_metadata import resolve_effective_embedder
+from ...slot_manager.model_importer.rvc_model_estimator.rvc_model_estimator import estimate_rvc_model
 from ...voice_changer_const import (
     CROSSFADE_SEC,
     SOLA_SEARCH_FRAME_SEC,
+    EmbedderType,
     ModelDir,
     PitchEstimatorType,
     RVCInferencerOnnxVersion,
@@ -74,16 +77,6 @@ class RVCPipeline(VCPipeline):
         self.device = target_device
         self.gpu_device_id = target_device.id
         self.pitch_estimator_type = slot_info.pitch_estimator
-        logger.info(
-            "construct new pipelinepitch: slot_index:%s, model_id:%s, gpu_device_id:%s pitch_estimator: %s, embedder: %s",
-            self.slot_index,
-            self.model_id,
-            self.gpu_device_id,
-            self.pitch_estimator_type,
-            slot_info.embedder,
-        )
-        self.pitch_estimator = PitchEstimatorManager.get_pitch_estimator(slot_info.pitch_estimator, self.device)
-        self.embedder = EmbedderManager.get_embedder(slot_info.embedder, self.device)
         if slot_info.model_file is None:
             raise ValueError(f"RVC slot {slot_info.slot_index} has no model file configured.")
         target_frames = self._calculate_target_feats_length()
@@ -93,6 +86,37 @@ class RVCPipeline(VCPipeline):
             if slot_info.model_file.is_absolute()
             else ModelDir / str(slot_info.slot_index) / slot_info.model_file
         )
+
+        if slot_info.emb_channels in (256, 768):
+            emb_channels = slot_info.emb_channels
+        else:
+            estimated = estimate_rvc_model(model_path)
+            emb_channels = estimated.emb_channels
+
+        resolved = resolve_effective_embedder(slot_info.embedder, slot_info.metadata_embedder, emb_channels)
+        if resolved.fallback:
+            logger.warning(
+                "Unsupported embedder %r for model %s; falling back to %s at runtime.",
+                resolved.metadata_embedder or slot_info.embedder,
+                model_path.name,
+                resolved.embedder,
+            )
+
+        self.embedder_type: EmbedderType = resolved.embedder
+        self.emb_channels: int = emb_channels
+        logger.info(
+            "construct new pipelinepitch: slot_index:%s, model_id:%s, gpu_device_id:%s pitch_estimator: %s, embedder: %s (metadata=%s, resolved=%s, channels=%d)",
+            self.slot_index,
+            self.model_id,
+            self.gpu_device_id,
+            self.pitch_estimator_type,
+            slot_info.embedder,
+            slot_info.metadata_embedder,
+            resolved.embedder,
+            emb_channels,
+        )
+        self.pitch_estimator = PitchEstimatorManager.get_pitch_estimator(slot_info.pitch_estimator, self.device)
+        self.embedder = EmbedderManager.get_embedder(resolved.embedder, self.device, emb_channels=emb_channels)
         self.rvc = cast(
             RVCInferencer,
             InferencerManager.get_inferencer(
@@ -119,11 +143,11 @@ class RVCPipeline(VCPipeline):
         """Reset streaming audio, pitch, feature, and noise-gate buffers."""
         self.audio_buffer = np.zeros([16384], dtype=float)
         self.pitchf_buffer = np.zeros([1, 1], dtype=np.float64)
-        embedder_type = getattr(self.slot_info, "embedder", "hubert_base_l12")
-        if embedder_type in ("hubert_base_l12", "hubert_base_japanese_l12"):
-            self.feature_buffer = np.zeros((1, 1, 768), dtype=np.float64)
-        else:
-            self.feature_buffer = np.zeros((1, 1, 256), dtype=np.float64)
+        emb_channels = getattr(self, "emb_channels", None)
+        if emb_channels not in (256, 768):
+            slot_channels = getattr(self.slot_info, "emb_channels", 768)
+            emb_channels = slot_channels if slot_channels in (256, 768) else 768
+        self.feature_buffer = np.zeros((1, 1, emb_channels), dtype=np.float64)
         self.is_gate_open = True
         self.noise_gate_below_threshold_samples = 0
 

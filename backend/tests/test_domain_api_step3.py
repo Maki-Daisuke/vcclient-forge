@@ -1175,7 +1175,7 @@ def test_rvc_pipeline_reset_buffers_clears_streaming_state() -> None:
     from vcclient.voice_changer.voice_change_manager.vc_pipelines.rvc_pipeline import RVCPipeline
 
     pipeline = RVCPipeline.__new__(RVCPipeline)
-    pipeline._slot_info = RVCSlotInfo(slot_index=0, model_id="m1", name="m1", embedder="hubert_base_l12")
+    pipeline._slot_info = RVCSlotInfo(slot_index=0, model_id="m1", name="m1", embedder="auto", emb_channels=768)
     pipeline._snapshot_getter = None
     pipeline.model_id = "m1"
     pipeline.audio_buffer = np.ones(16384, dtype=float)

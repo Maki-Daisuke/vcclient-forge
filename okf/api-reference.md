@@ -66,6 +66,8 @@ Representative `code` values: `validation_error`, `not_found`, `method_not_allow
 | Settings | `PUT` | `/api/settings` | JSON `UserSettings`, optional `If-Match` | `200` `UserSettings` (`ETag`) |
 | Devices | `GET` | `/api/devices/audio` | — | `200` `AudioDevicesResponse` |
 | Devices | `POST` | `/api/devices/audio/reload` | — | `200` `AudioDevicesResponse` |
+| Devices | `GET` | `/api/devices/audio/inputs/{device_index}/formats` | Query: `exclusive`, `sample_rate` | `200` `AudioInputFormat[]` |
+| Devices | `GET` | `/api/devices/audio/outputs/{device_index}/rates` | Query: `exclusive`, `sample_rate` | `200` `int[]` |
 | Devices | `GET` | `/api/devices/compute` | — | `200` `DeviceConfig[]` |
 | Devices | `POST` | `/api/devices/compute/reload` | — | `200` `DeviceConfig[]` |
 | Devices | `POST` | `/api/devices/compute/auto-select` | — | `200` `ComputeDeviceRecommendation` |
@@ -105,9 +107,9 @@ Implemented in [`vcserver_rest_api_models.py`](../backend/vcclient/server/vcserv
 
 - **`GET /api/models`**: Returns ordered `list[Model]`.
 - **`POST /api/models`** (`multipart/form-data`):
-  - Fields: `name` (`Form`, non-blank), `model_file` (`File`, `.onnx` or `.pth`), `index_file` (`File | None`, `.index`), `icon_file` (`File | None`, `.png/.jpg/.jpeg/.webp/.gif/.avif/.bmp`), `embedder` (`EmbedderType | None`). `.pth` uploads are converted to ONNX on import. Returns `201 Model` with `ETag`.
+  - Fields: `name` (`Form`, non-blank), `model_file` (`File`, `.onnx` or `.pth`), `index_file` (`File | None`, `.index`), `icon_file` (`File | None`, `.png/.jpg/.jpeg/.webp/.gif/.avif/.bmp`), `embedder` (`"auto" | "contentvec" | "japanese-hubert-base" | None`, defaults to `"auto"`). `.pth` uploads are converted to ONNX on import. `Model` responses include `embedder` (configured selection) and read-only `metadata_embedder` (`str | null`) and `emb_channels` (`256 | 768`), while actual embedder resolution occurs at session startup. Explicit `embedder` values incompatible with `emb_channels` return `422` (`validation_error`). Returns `201 Model` with `ETag`.
 - **`GET /api/models/{model_id}`**: Returns `200 Model` (`ETag`) or `404` (`model_not_found`).
-- **`PUT /api/models/{model_id}`**: Accepts `ModelUpdate` (`name`, `embedder` same-channel `EmbedderType`, `pitch_shift` `[-24..24]`, `index_ratio` `[0.0..1.0]`, `chunk_sec` `[0.05..5.0]`, `pitch_estimator` `"rmvpe" | "fcpe"`). Parameter updates and renaming work while `running`; changing `embedder` while `model_id` is in a `starting` or `running` session (or changing `name` while `starting` or directory-locked) returns `409` (`model_in_use`). Changing `embedder` to an incompatible channel architecture (`256` vs `768`) returns `422` (`validation_error`).
+- **`PUT /api/models/{model_id}`**: Accepts `ModelUpdate` (`name`, `embedder` `"auto" | "contentvec" | "japanese-hubert-base"`, `pitch_shift` `[-24..24]`, `index_ratio` `[0.0..1.0]`, `chunk_sec` `[0.05..5.0]`, `pitch_estimator` `"rmvpe" | "fcpe"`). Omitting `embedder` leaves the selection unchanged; passing `"auto"` restores metadata-driven selection. Parameter updates and renaming work while `running`; changing `embedder` while `model_id` is in a `starting` or `running` session (or changing `name` while `starting` or directory-locked) returns `409` (`model_in_use`). Changing `embedder` to a value unsupported by the model ONNX file's `emb_channels` returns `422` (`validation_error`).
 - **`DELETE /api/models/{model_id}`**: Removes the model folder and prunes `catalog.json` + matching `settings.model_id`; returns `204`. Returns `409` (`model_in_use`) if active in a session.
 - **`GET /api/models/{model_id}/icon`**: Streams image bytes (`ETag`); returns `404` (`model_not_found` / `icon_not_found`) if missing.
 - **`PUT /api/models/{model_id}/icon`**: Accepts `multipart/form-data` (`icon_file` or `file`) or raw `Content-Type: image/*`, replaces previous icon file, increments `icon_revision`, and returns `200 Model` (`ETag`).

@@ -29,9 +29,15 @@ from vcclient.server.api_common import (
 from .. import voice_changer_const
 from ..data_types.slot_manager_data_types import RVCSlotInfo
 from ..settings_manager import clear_model_id_if_matches
-from ..slot_manager.embedder_metadata import get_embedder_channels
+from ..slot_manager.embedder_metadata import (
+    VALID_EMBEDDER_SELECTIONS,
+    VALID_EMBEDDERS,
+    ensure_embedder_supports_channels,
+    infer_legacy_embedder_channels,
+    normalize_embedder_alias,
+)
 from ..slot_manager.model_importer.rvc_model_estimator.rvc_model_estimator import estimate_rvc_model
-from ..voice_changer_const import EmbedderType, InferencerType
+from ..voice_changer_const import EmbedderSelection, InferencerType
 from .data_types import Model, ModelUpdate, StoredModelParams
 
 ICON_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif", ".bmp"}
@@ -63,12 +69,12 @@ _WINDOWS_RESERVED_NAMES = {
     "LPT8",
     "LPT9",
 }
-_VALID_EMBEDDERS: set[str] = {
-    "hubert_base_l9fp",
-    "hubert_base_l12",
-    "hubert_base_japanese_l9fp",
-    "hubert_base_japanese_l12",
-}
+
+
+def _session_lifecycle_lock() -> threading.RLock:
+    from ..session_manager import session_lifecycle_lock
+
+    return session_lifecycle_lock()
 
 
 def generate_nanoid(length: int = 12) -> str:
@@ -123,12 +129,67 @@ def _existing_icon_name(entry_dir: Path, raw_value: object) -> str | None:
     return icons[0].name if icons else None
 
 
-def _normalize_embedder(raw_embedder: object) -> EmbedderType | None:
+def _inspect_model_onnx(entry_dir: Path, model_file: str | None) -> RVCSlotInfo:
+    if not model_file:
+        raise ValueError("Model ONNX file is not configured.")
+    model_path = entry_dir / Path(model_file).name
+    if not model_path.is_file():
+        raise ValueError(f"Model ONNX file not found: {model_path.name}")
+    return estimate_rvc_model(model_path)
+
+
+def _try_estimate_onnx(onnx_path: Path | None) -> RVCSlotInfo | None:
+    if onnx_path is None or not onnx_path.is_file():
+        return None
+    try:
+        return estimate_rvc_model(onnx_path)
+    except Exception:
+        return None
+
+
+def _reconcile_legacy_embedder_fields(
+    raw_embedder: object,
+    estimated: RVCSlotInfo | None,
+    raw_emb_channels: object = None,
+) -> tuple[EmbedderSelection, str | None, int]:
+    """Migrate a pre-auto `params.json` embedder entry while preserving explicit overrides."""
+    if estimated is not None:
+        emb_channels = estimated.emb_channels
+        metadata_embedder = estimated.metadata_embedder
+    else:
+        if isinstance(raw_emb_channels, int) and raw_emb_channels in (256, 768):
+            emb_channels = raw_emb_channels
+        else:
+            emb_channels = infer_legacy_embedder_channels(raw_embedder) or 768
+        try:
+            if isinstance(raw_embedder, str) and raw_embedder.strip().lower() == "auto":
+                metadata_embedder = None
+            else:
+                metadata_embedder = normalize_embedder_alias(raw_embedder)
+        except ValueError:
+            metadata_embedder = None
+
+    if raw_embedder is None or (isinstance(raw_embedder, str) and raw_embedder.strip().lower() in ("", "none", "auto")):
+        return ("auto", metadata_embedder, emb_channels)
+
+    try:
+        normalized = normalize_embedder_alias(raw_embedder)
+    except ValueError:
+        return ("auto", metadata_embedder, emb_channels)
+
+    default_meta = metadata_embedder if metadata_embedder is not None else "contentvec"
+    if normalized in VALID_EMBEDDERS and normalized != default_meta:
+        # Preserve an explicit user override that differs from the model's metadata default.
+        return (cast(EmbedderSelection, normalized), metadata_embedder, emb_channels)
+
+    return ("auto", metadata_embedder, emb_channels)
+
+
+def _normalize_legacy_embedder_hint(raw_embedder: object) -> str | None:
     if isinstance(raw_embedder, str):
-        if raw_embedder in _VALID_EMBEDDERS:
-            return cast(EmbedderType, raw_embedder)
-        if raw_embedder == "contentvec":
-            return "hubert_base_l12"
+        trimmed = raw_embedder.strip()
+        if trimmed and trimmed.lower() != "none":
+            return trimmed
     return None
 
 
@@ -160,6 +221,8 @@ def _to_rvc_slot_info(stored: StoredModelParams, entry_dir: Path) -> RVCSlotInfo
         sample_rate=stored.sample_rate,
         is_f0=stored.is_f0,
         embedder=stored.embedder,
+        metadata_embedder=stored.metadata_embedder,
+        emb_channels=stored.emb_channels,
         pitch_estimator=stored.pitch_estimator,
         version=stored.version,
         chunk_sec=stored.chunk_sec,
@@ -360,13 +423,14 @@ def _migrate_single_legacy_slot(
         if not onnx_path.exists():
             export_pth_to_onnx(pth_path, onnx_path)
 
-    embedder = _normalize_embedder(raw_params.get("embedder"))
+    raw_embedder_hint = _normalize_legacy_embedder_hint(raw_params.get("embedder"))
+    raw_emb_channels = raw_params.get("emb_channels")
     sample_rate = raw_params.get("sample_rate")
     has_estimated_meta = (
         isinstance(sample_rate, int)
         and sample_rate > 0
         and isinstance(raw_params.get("is_f0"), bool)
-        and embedder is not None
+        and raw_embedder_hint is not None
     )
     # Legacy .pth params.json files store checkpoint version tags (e.g. "v2") rather than ONNX schema versions.
     is_legacy_pth_params = (
@@ -374,11 +438,19 @@ def _migrate_single_legacy_slot(
         or raw_params.get("is_onnx") is False
         or str(raw_params.get("model_file") or "").lower().endswith(".pth")
     )
-    estimated = estimate_rvc_model(onnx_path) if (not has_estimated_meta or is_legacy_pth_params) else None
+    if not has_estimated_meta or is_legacy_pth_params:
+        estimated: RVCSlotInfo | None = estimate_rvc_model(onnx_path)
+    else:
+        estimated = _try_estimate_onnx(onnx_path)
+
+    embedder_val, metadata_embedder_val, emb_channels_val = _reconcile_legacy_embedder_fields(
+        raw_params.get("embedder"),
+        estimated,
+        raw_emb_channels=raw_emb_channels,
+    )
 
     if has_estimated_meta:
         assert isinstance(sample_rate, int)
-        assert embedder is not None
         is_f0 = bool(raw_params["is_f0"])
         sample_rate_val = sample_rate
         raw_inf = raw_params.get("inferencer_type")
@@ -388,13 +460,11 @@ def _migrate_single_legacy_slot(
             inferencer_type = "onnxRVCNono"
         else:
             inferencer_type = "onnxRVC" if is_f0 else "onnxRVCNono"
-        embedder_val: EmbedderType = embedder
     else:
         assert estimated is not None
         is_f0 = estimated.is_f0
         sample_rate_val = estimated.sample_rate
         inferencer_type = estimated.inferencer_type
-        embedder_val = embedder or estimated.embedder
 
     if is_legacy_pth_params:
         assert estimated is not None
@@ -426,13 +496,20 @@ def _migrate_single_legacy_slot(
         sample_rate=sample_rate_val,
         is_f0=is_f0,
         embedder=embedder_val,
+        metadata_embedder=metadata_embedder_val,
+        emb_channels=emb_channels_val,
         pitch_estimator=raw_params.get("pitch_estimator", "rmvpe"),
         version=version_val,
         chunk_sec=float(raw_params.get("chunk_sec", 0.5)),
         pitch_shift=int(raw_params.get("pitch_shift", 0)),
         index_ratio=float(raw_params.get("index_ratio", 0.0)),
     )
-    _atomic_write_text(params_path, stored.model_dump_json(indent=4))
+    if estimated is None:
+        stored.mark_onnx_migration_pending(
+            raw_embedder=raw_params.get("embedder"),
+            raw_emb_channels=raw_emb_channels,
+        )
+    _atomic_write_text(params_path, stored.dump_params_json())
 
     target_dir = model_dir / format_model_dirname(stored.name, stored.id)
     if target_dir.exists():
@@ -523,16 +600,40 @@ def _scan_catalog_locked() -> tuple[dict[str, tuple[StoredModelParams, Path]], l
                 while raw["id"] in entries:
                     raw["id"] = generate_nanoid()
                 needs_save = True
-            if raw.get("embedder") == "contentvec":
-                raw["embedder"] = "hubert_base_l12"
+            already_migrated = (
+                "metadata_embedder" in raw
+                and raw.get("embedder") in VALID_EMBEDDER_SELECTIONS
+                and raw.get("emb_channels") in (256, 768)
+            )
+            in_memory_raw = dict(raw)
+            onnx_migrated = already_migrated
+            if not already_migrated:
+                onnx_name = _existing_file_name(entry, raw.get("model_file"), "*.onnx")
+                onnx_path = entry / onnx_name if onnx_name else None
+                estimated = _try_estimate_onnx(onnx_path)
+                embedder_sel, metadata_emb, emb_ch = _reconcile_legacy_embedder_fields(
+                    raw.get("embedder"),
+                    estimated,
+                    raw_emb_channels=raw.get("emb_channels"),
+                )
+                in_memory_raw["embedder"] = embedder_sel
+                in_memory_raw["metadata_embedder"] = metadata_emb
+                in_memory_raw["emb_channels"] = emb_ch
+                if estimated is not None:
+                    onnx_migrated = True
+                    needs_save = True
+            if "icon_revision" not in in_memory_raw:
+                has_ico = _existing_icon_name(entry, in_memory_raw.get("icon_file")) is not None
+                in_memory_raw["icon_revision"] = 1 if has_ico else 0
                 needs_save = True
-            if "icon_revision" not in raw:
-                has_ico = _existing_icon_name(entry, raw.get("icon_file")) is not None
-                raw["icon_revision"] = 1 if has_ico else 0
-                needs_save = True
-            stored = StoredModelParams.model_validate(raw)
+            stored = StoredModelParams.model_validate(in_memory_raw)
+            if not onnx_migrated:
+                stored.mark_onnx_migration_pending(
+                    raw_embedder=raw.get("embedder"),
+                    raw_emb_channels=raw.get("emb_channels"),
+                )
             if needs_save:
-                _atomic_write_text(params_path, stored.model_dump_json(indent=4))
+                _atomic_write_text(params_path, stored.dump_params_json())
             entries[stored.id] = (stored, entry)
         except Exception as exc:
             logger.warning("Skipping invalid model directory '%s': %s", entry, exc)
@@ -618,7 +719,7 @@ def create_model(
     model_path: Path,
     index_path: Path | None = None,
     icon_path: Path | None = None,
-    embedder: EmbedderType | None = None,
+    embedder: EmbedderSelection | None = None,
 ) -> tuple[Model, str]:
     normalized_name = name.strip()
     if not normalized_name:
@@ -656,6 +757,12 @@ def create_model(
                 copied_model.unlink(missing_ok=True)
 
             estimated = estimate_rvc_model(onnx_path)
+            model_channels = estimated.emb_channels
+            selected_embedder: EmbedderSelection = embedder if embedder is not None else "auto"
+            try:
+                ensure_embedder_supports_channels(selected_embedder, model_channels)
+            except ValueError as exc:
+                raise DomainApiError(422, "validation_error", str(exc)) from exc
             stored = StoredModelParams(
                 id=model_id,
                 voice_changer_type="RVC",
@@ -668,14 +775,16 @@ def create_model(
                 inferencer_type=estimated.inferencer_type,
                 sample_rate=estimated.sample_rate,
                 is_f0=estimated.is_f0,
-                embedder=embedder if embedder is not None else estimated.embedder,
+                embedder=selected_embedder,
+                metadata_embedder=estimated.metadata_embedder,
+                emb_channels=model_channels,
                 pitch_estimator=estimated.pitch_estimator,
                 version=estimated.version,
                 chunk_sec=estimated.chunk_sec,
                 pitch_shift=estimated.pitch_shift,
                 index_ratio=estimated.index_ratio,
             )
-            _atomic_write_text(target_dir / voice_changer_const.SLOT_PARAM_FILE, stored.model_dump_json(indent=4))
+            _atomic_write_text(target_dir / voice_changer_const.SLOT_PARAM_FILE, stored.dump_params_json())
 
             catalog_file = _catalog_file(model_dir)
             order = _read_raw_catalog_order(catalog_file)
@@ -707,7 +816,7 @@ def update_model(
     *,
     if_match: str | None = None,
 ) -> tuple[Model, str]:
-    with _lock:
+    with _session_lifecycle_lock(), _lock:
         current_model, stored, entry_dir = _resolve_entry_locked(model_id)
         verify_if_match(if_match, compute_etag(current_model.model_dump()))
 
@@ -726,22 +835,18 @@ def update_model(
             not math.isfinite(update.chunk_sec) or not (0.05 <= update.chunk_sec <= 5.0)
         ):
             raise DomainApiError(422, "validation_error", "chunk_sec must be between 0.05 and 5.0.")
-        if update.embedder is not None and update.embedder != stored.embedder:
+        inspected_meta: RVCSlotInfo | None = None
+        if update.embedder is not None:
             try:
-                expected_channels = get_embedder_channels(stored.embedder)
-                target_channels = get_embedder_channels(update.embedder)
-            except ValueError as exc:
+                inspected_meta = _inspect_model_onnx(entry_dir, stored.model_file)
+                ensure_embedder_supports_channels(update.embedder, inspected_meta.emb_channels)
+            except (ValueError, VCClientError) as exc:
                 raise DomainApiError(422, "validation_error", str(exc)) from exc
-            if target_channels != expected_channels:
-                raise DomainApiError(
-                    422,
-                    "validation_error",
-                    f"Embedder '{update.embedder}' is incompatible with this model's {expected_channels}-channel architecture.",
+            if update.embedder != stored.embedder:
+                ensure_model_not_in_use(
+                    model_id,
+                    f"Cannot change embedder for model '{model_id}' while it is in use by an active session.",
                 )
-            ensure_model_not_in_use(
-                model_id,
-                f"Cannot change embedder for model '{model_id}' while it is in use by an active session.",
-            )
 
         target_dir = entry_dir
         renamed = False
@@ -773,6 +878,10 @@ def update_model(
         stored.name = next_name
         if update.embedder is not None:
             stored.embedder = update.embedder
+            if inspected_meta is not None:
+                stored.emb_channels = inspected_meta.emb_channels
+                stored.metadata_embedder = inspected_meta.metadata_embedder
+                stored.mark_onnx_migrated()
         if update.pitch_shift is not None:
             stored.pitch_shift = update.pitch_shift
         if update.index_ratio is not None:
@@ -783,7 +892,7 @@ def update_model(
             stored.pitch_estimator = update.pitch_estimator
 
         try:
-            _atomic_write_text(target_dir / voice_changer_const.SLOT_PARAM_FILE, stored.model_dump_json(indent=4))
+            _atomic_write_text(target_dir / voice_changer_const.SLOT_PARAM_FILE, stored.dump_params_json())
         except Exception:
             if renamed and target_dir != entry_dir and not entry_dir.exists():
                 target_dir.rename(entry_dir)
@@ -795,7 +904,7 @@ def update_model(
 
 
 def delete_model(model_id: str, *, if_match: str | None = None) -> None:
-    with _lock:
+    with _session_lifecycle_lock(), _lock:
         current_model, _, entry_dir = _resolve_entry_locked(model_id)
         verify_if_match(if_match, compute_etag(current_model.model_dump()))
         ensure_model_not_in_use(
@@ -856,7 +965,7 @@ def set_icon(model_id: str, icon_src: Path, *, if_match: str | None = None) -> t
         try:
             stored.icon_file = new_icon_name
             stored.icon_revision = orig_rev + 1
-            _atomic_write_text(entry_dir / voice_changer_const.SLOT_PARAM_FILE, stored.model_dump_json(indent=4))
+            _atomic_write_text(entry_dir / voice_changer_const.SLOT_PARAM_FILE, stored.dump_params_json())
         except Exception:
             stored.icon_file = orig_icon
             stored.icon_revision = orig_rev
@@ -886,7 +995,7 @@ def delete_icon(model_id: str, *, if_match: str | None = None) -> tuple[Model, s
 
         stored.icon_file = None
         stored.icon_revision += 1
-        _atomic_write_text(entry_dir / voice_changer_const.SLOT_PARAM_FILE, stored.model_dump_json(indent=4))
+        _atomic_write_text(entry_dir / voice_changer_const.SLOT_PARAM_FILE, stored.dump_params_json())
 
         protected = {name for name in (stored.model_file, stored.index_file) if name}
         if old_icon_name not in protected:

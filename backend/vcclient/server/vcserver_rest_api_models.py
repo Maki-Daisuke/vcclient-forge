@@ -23,7 +23,7 @@ from vcclient.voice_changer.model_catalog import (
     set_order,
     update_model,
 )
-from vcclient.voice_changer.voice_changer_const import EmbedderType
+from vcclient.voice_changer.voice_changer_const import EmbedderSelection
 
 _MODEL_SUFFIXES = {".onnx", ".pth"}
 _INDEX_SUFFIXES = {".index"}
@@ -107,7 +107,7 @@ class RestAPIModels:
         name: str = Form(...),
         index_file: UploadFile | None = File(None),
         icon_file: UploadFile | None = File(None),
-        embedder: EmbedderType | None = Form(None),
+        embedder: EmbedderSelection | None = Form(None),
     ) -> Model:
         normalized_name = name.strip()
         if not normalized_name:

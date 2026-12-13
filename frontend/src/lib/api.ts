@@ -2,10 +2,12 @@ import type { ModelCatalog, ModelSummary } from './catalog';
 import { ApiError, type ApiErrorCode } from './api-error';
 import {
   formatEmbedderLabel,
+  isEmbedderSelection,
   type ConfigurationEdits,
   type ConfigurationSnapshot,
   type ConfirmedConfiguration,
   type ConfirmedSession,
+  type EmbedderSelection,
   type ModelEdits,
   type SessionLastError,
   type SessionRuntimeSnapshot,
@@ -151,8 +153,17 @@ function parseModel(entry: Record<string, unknown>): ModelSummary {
   const iconRevision = Number.isSafeInteger(entry.icon_revision) && (entry.icon_revision as number) >= 0
     ? (entry.icon_revision as number) : 0;
   const version = text(entry.version);
-  const embedder = text(entry.embedder);
-  const embedderLabel = formatEmbedderLabel(embedder || null);
+  const rawEmbedder = entry.embedder;
+  if (rawEmbedder !== undefined && rawEmbedder !== null && !isEmbedderSelection(rawEmbedder)) invalidResponse();
+  const embedder: EmbedderSelection | null = isEmbedderSelection(rawEmbedder) ? rawEmbedder : null;
+  if (entry.metadata_embedder !== undefined && entry.metadata_embedder !== null && typeof entry.metadata_embedder !== 'string') {
+    invalidResponse();
+  }
+  const metadataEmbedder = typeof entry.metadata_embedder === 'string' && entry.metadata_embedder.trim()
+    ? entry.metadata_embedder.trim() : null;
+  const embChannels = entry.emb_channels === 256 || entry.emb_channels === 768 ? entry.emb_channels : null;
+  const displayedEmbedder = embedder && embedder !== 'auto' ? embedder : metadataEmbedder;
+  const embedderLabel = formatEmbedderLabel(displayedEmbedder);
   const tags = [
     'RVC',
     version ? `onnx ${version}` : 'onnx',
@@ -171,7 +182,9 @@ function parseModel(entry: Record<string, unknown>): ModelSummary {
       pitch: numeric(entry.pitch_shift),
       indexRatio: numeric(entry.index_ratio),
       pitchEstimator: text(entry.pitch_estimator) || null,
-      embedder: embedder || null,
+      embedder,
+      metadataEmbedder,
+      embChannels,
       chunkSeconds: numeric(entry.chunk_sec),
     },
   };

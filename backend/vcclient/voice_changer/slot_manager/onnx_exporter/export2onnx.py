@@ -65,13 +65,13 @@ def extract_metadata_from_checkpoint(cpt: dict[str, Any]) -> dict[str, Any]:
         logger.error("Invalid embedder metadata in checkpoint (emb_channels=%s): %s", emb_channels, exc)
         raise VCClientError(ERROR_CODE_RVC_UNKNOWN_EMBEDDER, str(exc)) from exc
 
-    if resolved.fallback and raw_embedder is not None:
+    if resolved.fallback and resolved.metadata_embedder is not None:
         logger.warning(
             "Unsupported embedder %r in checkpoint; preserving metadata value and falling back to %s at runtime.",
-            raw_embedder,
+            resolved.metadata_embedder,
             resolved.embedder,
         )
-        embedder_metadata_value = raw_embedder
+        embedder_metadata_value = resolved.metadata_embedder
     else:
         embedder_metadata_value = resolved.embedder
 

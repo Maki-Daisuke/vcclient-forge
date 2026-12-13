@@ -34,6 +34,17 @@ from ..voice_changer_const import CLIENT_AUDIO_SAMPLE_RATE
 from .data_types import LOCKED_SESSION_FIELDS, SessionSnapshot, SessionState, SessionStatus
 
 _lock = threading.RLock()
+
+
+def session_lifecycle_lock() -> threading.RLock:
+    """Return the session lifecycle lock.
+
+    Lock ordering invariant across managers:
+    ``session_manager._lock`` -> ``model_catalog_manager._lock`` -> ``settings_manager._lock``.
+    """
+    return _lock
+
+
 _status: SessionStatus = "stopped"
 _active_snapshot: SessionSnapshot | None = None
 _input_sample_rate: int | None = None
@@ -344,6 +355,8 @@ def _build_pipeline_cache_key(
         slot_info.inferencer_type,
         slot_info.version,
         slot_info.embedder,
+        slot_info.metadata_embedder,
+        slot_info.emb_channels,
         slot_info.is_f0,
         float(snapshot.chunk_sec),
         float(snapshot.extra_frame_sec),

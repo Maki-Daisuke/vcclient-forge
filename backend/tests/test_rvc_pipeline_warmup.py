@@ -16,7 +16,8 @@ def mock_rvc_pipeline():
         voice_changer_type="RVC",
         model_file="dummy.onnx",
         chunk_sec=0.2,
-        embedder="hubert_base_l12",
+        embedder="auto",
+        emb_channels=768,
         pitch_estimator="rmvpe",
     )
     pipeline._slot_info = slot_info
