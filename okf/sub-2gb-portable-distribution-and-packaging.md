@@ -19,9 +19,9 @@ tags:
 
 One of the foundational design objectives of **VCClient Forge** is to deliver a standalone portable distribution that can be run directly after extraction.
 
-Crucially, VCClient Forge establishes a strict engineering constraint: **the portable distribution package (including CUDA runtime dependencies) must remain strictly under 2.00 GiB (2,147,483,648 bytes)**. This constraint enables direct hosting and automated release deployments on GitHub Releases, eliminating the multi-gigabyte bloat that likely drove upstream to rely on third-party hosting platforms like Hugging Face.
+Crucially, VCClient Forge establishes a strict engineering constraint: **every portable distribution package (including the `nvidia` edition's CUDA and TensorRT-RTX runtime dependencies) must remain strictly under 2.00 GiB (2,147,483,648 bytes)**. This constraint enables direct hosting and automated release deployments on GitHub Releases, eliminating the multi-gigabyte bloat that likely drove upstream to rely on third-party hosting platforms like Hugging Face.
 
-Through pure-ONNX inference, CPU-only PyTorch relegation, selected CUDA dependencies, and multi-threaded 7z (LZMA2) packaging, the Windows CUDA **PyInstaller onedir** distribution measured on 2026-10-19 is **1,318,130,525 bytes (1257.1 MiB / 1.228 GiB)**, including the Python interpreter and standard library. This leaves approximately **791 MiB** below the 2 GiB budget. The builder rejects archives at or above that limit.
+Through pure-ONNX inference, CPU-only PyTorch relegation, selected NVIDIA runtime dependencies, selective native binary extraction, and multi-threaded 7z (LZMA2) packaging, the historical Windows `cuda` **PyInstaller onedir** distribution measured on 2026-10-19 (prior to adding the `~105.7 MB` `onnxruntime-ep-nv-tensorrt-rtx-cu13` wheel in the `nvidia` edition and the native RNNoise shared library) was **1,318,130,525 bytes (1257.1 MiB / 1.228 GiB)**, including the Python interpreter and standard library. [`scripts/build_package.py`](../scripts/build_package.py) enforces `MAX_ARCHIVE_BYTES = 2 * 1024**3` on every release build and rejects archives at or above 2 GiB.
 
 ---
 
@@ -51,22 +51,23 @@ External hosting introduced substantial UX friction and maintenance overhead:
 
 ## 2. Core Architectural Breakthroughs for Sub-2GB Packaging
 
-Achieving a sub-2GB CUDA portable distribution was made possible by four foundational architectural decisions:
+Achieving a sub-2GB NVIDIA portable distribution is built on five architectural decisions:
 
 ```
 +-------------------------------------------------------------------------------+
 |                       Core Architectural Pillars                              |
 +-------------------------------------------------------------------------------+
-|  1. Pure-ONNX Inference Pipeline       --> Eliminate Torch from hot path      |
-|  2. CPU-Only PyTorch Relegation         --> 118MB vs 2.5GB+ CUDA Torch         |
-|  3. Surgical NVIDIA Dependency Pruning --> Keep only ONNX Runtime CUDA DLLs   |
-|  4. PyInstaller onedir + 7z (LZMA2)    --> 1.228GiB self-contained archive   |
+|  1. Pure-ONNX Inference & Native C DSP  --> No Torch or heavy AV stacks       |
+|  2. CPU-Only PyTorch Subprocess         --> ~118 MB vs 2.5 GB+ CUDA Torch     |
+|  3. Surgical NVIDIA & Native Extraction --> Only required ORT/TRT/RNNoise libs|
+|  4. Native Wails v3 Desktop Binary      --> ~10 MB Go host via OS webview     |
+|  5. PyInstaller onedir + 7z (LZMA2)     --> Self-contained archive < 2 GiB    |
 +-------------------------------------------------------------------------------+
 ```
 
-### 1. Pure-ONNX Inference Pipeline (Torch-Free)
+### 1. Pure-ONNX Inference Pipeline & Native C DSP (Torch-Free)
 
-All runtime inference components—RVC voice conversion, RMVPE/FCPE pitch estimation, audio feature extraction, and sinc resampling—run exclusively on **ONNX Runtime and NumPy**. Not a single inference tensor passes through PyTorch.
+All runtime neural inference components—RVC voice conversion, RMVPE/FCPE pitch estimation, and ContentVec / Japanese HuBERT feature extraction—run on **ONNX Runtime and NumPy**, while sinc resampling (`samplerate`) and RNNoise input noise suppression run directly against native C libraries. Not a single runtime inference tensor passes through PyTorch.
 
 ### 2. CPU-Only PyTorch for In-Place Model Export
 
@@ -76,15 +77,12 @@ PyTorch is retained strictly as an offline utility for the automatic `.pth` ➡ 
 - Heavy companion libraries (`torchaudio`, `torchfcpe`, `torchvision`) are removed.
 - The server process never imports PyTorch; `.pth` conversion runs in an isolated `main export-onnx` CLI subprocess so PyTorch's bundled OpenMP runtime (`libomp`) does not conflict with FAISS in the server process and exporter memory is released when conversion completes.
 
-### 3. Surgical NVIDIA Dependency Selection
+### 3. Surgical NVIDIA & Native Library Selection
 
-ONNX Runtime GPU (`onnxruntime-gpu`) requires specific CUDA/cuDNN libraries for execution (`cublas`, `cudart`, `cudnn`, `cufft`). Previously, these were inherited transitively through the gigantic PyTorch CUDA wheel.
+ONNX Runtime GPU (`onnxruntime-gpu`) and TensorRT-RTX (`onnxruntime-ep-nv-tensorrt-rtx-cu13`) require specific CUDA/cuDNN and TensorRT-RTX libraries rather than the full PyTorch CUDA toolkit, and `pyrnnoise` pulls transitive Python audio/plotting packages (`audiolab`, `av`, `matplotlib`) that are unneeded when calling the native RNNoise C ABI directly:
 
-In Forge, we isolate and bundle only the exact PyPI wheels needed by ONNX Runtime:
-
-- Bundled (Windows x64 / Linux x64 / Linux ARM64 unified CUDA 13): `nvidia-cublas`, `nvidia-cudnn-cu13`, `nvidia-cufft`, `nvidia-cuda-runtime`, and `nvidia-curand`.
-- Pruned: Non-inference CUDA components (`cusparse`, `cusolver`, `nccl`, etc.) are excluded.
-- Path Resolution: `backend/vcclient/device/runtime_env.py` delegates CUDA runtime preparation to `backend/vcclient/device/providers/cuda.py`, which registers DLL directories on Windows and preloads shared libraries via `onnxruntime.preload_dlls` on Windows and Linux at startup.
+- **NVIDIA edition (`--edition nvidia`)**: Bundles unified CUDA 13 wheels (`nvidia-cublas`, `nvidia-cudnn-cu13`, `nvidia-cufft`, `nvidia-cuda-runtime`, `nvidia-curand`) plus `onnxruntime-ep-nv-tensorrt-rtx-cu13` across Windows x64, Linux x64, and Linux ARM64, omitting non-inference CUDA packages (`cusparse`, `cusolver`, `nccl`, etc.). `backend/vcclient/device/runtime_env.py` delegates runtime preparation to `backend/vcclient/device/providers/cuda.py` and `tensorrt_rtx.py`.
+- **RNNoise binary-only bundling**: `scripts/build_package.py` extracts only `rnnoise.dll` / `librnnoise.dylib` / `librnnoise.so` (`--add-binary ...:pyrnnoise`) while excluding `pyrnnoise`, `audiolab`, `av`, and `matplotlib` via `--exclude-module`, keeping FFmpeg/PyAV and plotting libraries out of all packages.
 
 ### 4. Standardized 7z (LZMA2) Multi-Threaded Packaging
 
@@ -98,7 +96,8 @@ Rather than standard Deflate compression used in `.zip`, VCClient Forge standard
 A virtual environment is not a portable Python installation: its `python.exe` can still depend on a base installation outside the package. Forge therefore uses `uv` only to prepare isolated edition-specific **build environments**, and PyInstaller to collect the actual interpreter, standard library, application modules, and native dependencies.
 
 - **Onedir layout**: `main.exe` (or `main`) sits next to `_internal/`. Unlike `onefile`, startup does not unpack the multi-gigabyte runtime into a temporary directory.
-- **Explicit dynamic dependencies**: Collect Uvicorn submodules, platform-specific OpenVINO and WebGPU plugins when present, and the CUDA edition's `nvidia` packages and shared libraries. Existing PyInstaller hooks collect scientific/audio dependencies.
+- **Explicit dynamic dependencies**: Collect Uvicorn submodules, the native RNNoise shared library, platform-specific OpenVINO, WebGPU, and TensorRT-RTX plugins when present, and the `nvidia` edition's `nvidia` packages and shared libraries. Existing PyInstaller hooks collect scientific/audio dependencies.
+- **Native Wails v3 desktop host**: Packages include the compiled Wails v3 desktop executable (`vcclient-forge.exe` ~10 MB on Windows, `vcclient-forge` on Linux/macOS), which uses the OS native webview (`WebView2` / `WebKitGTK` / `WKWebView`) instead of bundling Electron's Chromium and Node.js runtime (see [Migrating Desktop Host from Tauri to Wails v3](./migrating-desktop-host-from-tauri-to-wails.md)).
 - **External writable data**: Frontend assets, models, downloaded inference modules, settings, and logs live beside the executable. Frozen startup uses this location regardless of the caller's working directory.
 - **Reproducibility and preservation**: PyInstaller is locked in a separate `build` dependency group. Existing package directories and archives are not overwritten; another build uses a new output directory.
 
@@ -122,11 +121,4 @@ In Python on Windows, attempting to delete the active `.venv` from a Python-base
 
 ## 4. Future Headroom and Roadmap
 
-The measured Windows CUDA onedir `.7z` package is within the 2 GiB limit (1.228 GiB). Future reductions must be measured against this self-contained baseline:
-
-### Native Desktop Application (Wails v3)
-
-As detailed in [Migrating Desktop Host from Tauri to Wails v3](./migrating-desktop-host-from-tauri-to-wails.md), adopting **Wails v3 (Go)**:
-
-- Avoids bundling Electron's Chromium and Node.js runtime by using the operating system's native WebView2, preserving more of the 2 GiB archive budget for the Python/CUDA inference runtime.
-- Produces a single lightweight desktop binary (`vcclient-forge.exe` ~10 MB) without MSVC build requirements on Windows, keeping host wrapper footprint minimal relative to the audio inference runtime.
+All seven release matrix targets (`win-x64`, `linux-x64`, `linux-arm64` across `standard` and `nvidia`, plus `mac-arm64-standard`) enforce the `< 2 GiB` archive check in [`scripts/build_package.py`](../scripts/build_package.py). Future size reductions should be measured against a self-contained `.7z` archive for the same platform and edition—for example, re-evaluating whether `onnxruntime-gpu` + `nvidia-*` (~1.1 GiB of wheels) remain necessary once Turing (`RTX 20` / `GTX 16`) hardware ages out of the supported NVIDIA baseline in favor of `onnxruntime-ep-nv-tensorrt-rtx-cu13` (see [TensorRT-RTX Packaging Trade-Offs](./tensorrt-rtx-and-cuda-graph-evaluation.md#52-edition-fit)).

@@ -21,9 +21,9 @@ description: "Analysis of PCIe transfer latencies, micro-benchmark measurements,
 In legacy voice conversion pipelines, the RVC workflow was divided into multiple sequential steps:
 
 1. **Pitch Estimation**: RMVPE / FCPE (Audio $\to$ F0)
-2. **Feature Extraction**: ContentVec / HuBERT (Audio $\to$ Embeddings)
-3. **Index Retrieval**: FAISS cosine-similarity search on embeddings (CPU-only)
-4. **Upscaling & Alignment**: Nearest-neighbor interpolation of embeddings
+2. **Feature Extraction**: ContentVec / Japanese HuBERT (Audio $\to$ Embeddings)
+3. **Index Retrieval**: FAISS similarity search on embeddings (CPU-only)
+4. **Upscaling & Alignment**: 2× feature frame repetition (`np.repeat` in NumPy)
 5. **Harmonic & Neural Synthesis**: RVC HiFi-GAN generator (Embeddings + F0 $\to$ Converted Waveform)
 
 When running on GPU, intermediate data moves between host and device across multiple `InferenceSession` calls.
@@ -98,9 +98,9 @@ Given that PCIe transfer is fast (< 0.1 ms), why should ContentVec and RMVPE rem
 2. **FAISS Inherent CPU Affinity**:
    Vector database search in FAISS is CPU-native in desktop environments. Because features must reside in host RAM for FAISS retrieval, running ContentVec on CPU avoids host-device roundtrips and allows in-memory NumPy array handoffs.
 3. **Immunity to Microarchitecture & Vendor Quirks**:
-   Complex reduction, softmax, and normalization layers in ContentVec and RMVPE are vulnerable to vendor compiler assumptions (such as the Wave32 vs. Wave64 `GPU_WARP_SIZE=64` reduction bug in ONNX Runtime ROCm). Running them on the CPU ensures 100% mathematical precision across all platforms.
+   Complex reduction, softmax, and normalization layers in ContentVec and RMVPE are vulnerable to vendor compiler assumptions (such as the Wave32 vs. Wave64 `GPU_WARP_SIZE=64` reduction bug in ONNX Runtime ROCm). Running them on the CPU avoids GPU-provider-specific reduction discrepancies across platforms.
 4. **VRAM Footprint & Resource Contention**:
-   Keeping feature extraction on CPU frees GPU VRAM and stream queues, allowing the accelerator to dedicate 100% of its resources to the vocoder.
+   Keeping feature extraction on CPU frees GPU VRAM and stream queues so the accelerator can focus its compute and memory bandwidth on the vocoder.
 
 ---
 
@@ -169,7 +169,7 @@ Consequently, Forge explicitly **abandons standalone ROCm support**:
 
 ### 6.2 Production Platform Strategy
 
-Forge distributes `standard` and `cuda` packages. Linux users can select experimental WebGPU over Vulkan in either edition. See the [provider matrix](./npu-cpu-hardware-acceleration-and-universal-distribution.md#54-consolidated-production-edition-matrix). Each conversion pipeline still selects one compute target.
+Forge distributes `standard` and `nvidia` packages (renamed from `cuda` in `v2.0.78-forge.0.5.0`, bundling `NvTensorRTRTXExecutionProvider` alongside `CUDAExecutionProvider`). Linux users can select experimental WebGPU over Vulkan in either edition. See the [provider matrix](./npu-cpu-hardware-acceleration-and-universal-distribution.md#54-consolidated-production-edition-matrix). Each conversion pipeline currently selects one compute target.
 
 ### 6.3 Pipelining Evolution
 

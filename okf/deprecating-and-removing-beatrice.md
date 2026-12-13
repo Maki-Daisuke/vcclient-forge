@@ -24,9 +24,9 @@ Following a thorough investigation and proof-of-concept backend restoration unde
 1. **Dual UI Maintenance Burden**: Beatrice and RVC have distinct operational models and parameter sets. Supporting Beatrice requires designing and maintaining virtually two separate, parallel user interfaces within a single client application.
 2. **Native C/C++ Toolchain Maintenance**: Beatrice is implemented in C/C++ without official prebuilt PyPI wheels. Integrating native compilation into Forge's build pipeline and maintaining it across Windows, macOS, and Linux exceeds the engineering capacity of our development team.
 3. **Official, Dedicated Alternatives Already Exist**: Dedicated standalone implementations—namely [aq2r/beatrice-client](https://github.com/aq2r/beatrice-client) and [prj-beatrice/beatrice-vst](https://github.com/prj-beatrice/beatrice-vst)—already deliver a purpose-built, optimal user experience for Beatrice.
-4. **Architectural Cohesion**: VCClient Forge is anchored on ONNX Runtime and modern GPU acceleration (CUDA, DirectML). Focusing exclusively on this paradigm preserves codebase simplicity and maximizes engineering impact.
+4. **Architectural Cohesion**: VCClient Forge is anchored on ONNX Runtime and hardware-accelerated execution providers (TensorRT-RTX, CUDA, OpenVINO, DirectML, CoreML, and Linux WebGPU). Focusing exclusively on this paradigm preserves codebase simplicity and concentrates maintenance effort.
 
-Pruning Beatrice eliminates substantial maintenance liabilities, keeps the project lean and maintainable, and allows the Forge team to dedicate its resources entirely to perfecting the RVC workflow.
+Pruning Beatrice eliminates substantial maintenance liabilities, keeps the project lean and maintainable, and allows the Forge team to dedicate its resources to the RVC workflow.
 
 ---
 
@@ -91,8 +91,8 @@ VCClient Forge **fully pruned all Beatrice support** from the backend and fronte
 
 Rather than dividing attention across divergent architectures, VCClient Forge focuses its resources squarely on the RVC pipeline:
 
-- **ONNX Runtime & GPU Acceleration**: Maximizing performance and efficiency across modern CUDA and DirectML runtimes.
-- **Streamlined Pitch Tracking**: Perfecting low-latency, glitch-free vocal tracking with RMVPE and FCPE.
+- **ONNX Runtime & Hardware Acceleration**: Supporting TensorRT-RTX, CUDA, OpenVINO, DirectML, CoreML, and Linux WebGPU runtimes.
+- **Streamlined Pitch Tracking**: Maintaining low-latency vocal pitch tracking with RMVPE and FCPE.
 - **Lightweight Distribution**: Delivering a clean, portable distribution with automated workspace lifecycle management.
 - **Cohesive Modern UI**: Building a fast, unified, responsive interface without fragmented model-specific branching.
 

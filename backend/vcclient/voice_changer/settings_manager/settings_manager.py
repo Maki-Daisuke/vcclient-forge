@@ -53,7 +53,7 @@ class UserSettings(BaseModel):
     high_pass_filter_cutoff: float = 100.0
     enable_low_pass_filter: bool = True
     low_pass_filter_cutoff: float = 12000.0
-    enable_noise_suppression: bool = False
+    enable_noise_suppression: bool = True
     noise_gate: float = -35.0
     enable_performance_monitor: bool = True
     realtime_process_status_enabled: bool = True

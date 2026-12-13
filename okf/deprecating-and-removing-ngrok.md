@@ -46,7 +46,7 @@ The free-Colab workflow that once justified bundling ngrok has largely disappear
 
 ## 2. Remote Audio Processing Conflicts with Forge's Real-Time Goal
 
-Real-time voice changing is an ultra-low-latency digital signal processing (DSP) application:
+Real-time voice changing is a low-latency digital signal processing (DSP) application:
 
 ```
 [Local Mic] ---> [Audio Buffer] ---> [Pitch Estimator] ---> [Neural Model] ---> [Crossfade/Output] ---> [Local Speaker]
@@ -71,7 +71,7 @@ Web browsers enforce strict security standards around audio hardware access via 
 
 - **Ephemeral URLs**: On ngrok's free tier, a dynamic random subdomain (`https://<random-id>.ngrok.io`) was generated on every launch. Users could not bookmark the WebUI and had to retrieve and copy-paste new URLs on every restart.
 - **ngrok Interstitials**: Free endpoints displayed mandatory warning pages ("You are about to visit...") upon first access, breaking automated client launchers and headless WebSocket connections.
-- **The Self-Signed Certificate Alternative**: For users attempting non-ngrok remote connections without a domain, upstream attempted automatic self-signed certificate generation (`backend/vcclient/server/key_generator.py`). This triggered browser security warnings ("Your connection is not private") that non-technical users struggled to navigate.
+- **The Self-Signed Certificate Alternative**: For users attempting non-ngrok remote connections without a domain, upstream attempted automatic self-signed certificate generation (via the since-removed legacy `key_generator.py` helper). This triggered browser security warnings ("Your connection is not private") that non-technical users struggled to navigate.
 
 ---
 

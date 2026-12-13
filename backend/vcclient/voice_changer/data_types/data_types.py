@@ -90,7 +90,7 @@ class VoiceChangerConfiguration(BaseModel):
     )
     realtime_process_status_enabled: bool = True
     realtime_output_status_enabled: bool = True
-    enable_noise_suppression: bool = False
+    enable_noise_suppression: bool = True
     noise_gate: float = -35
     extra_frame_sec: float = 0.5
     gpu_device_id_int: int = Field(

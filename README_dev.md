@@ -23,10 +23,10 @@ This project uses [uv](https://docs.astral.sh/uv/) for fast, deterministic Pytho
    * Node.js 26 is used in CI.
    * Verified via `node -v` and `npm -v`.
 
-3. **[7-Zip](https://www.7-zip.org/) (`7z`)**: Required for creating ultra-compact standalone `.7z` distributions.
+3. **[7-Zip](https://www.7-zip.org/) (`7z`)**: Required for creating standalone `.7z` distributions.
    * **Windows**: `winget install 7zip.7zip` (or install from [7-zip.org](https://www.7-zip.org/)). Ensure `7z` is added to `PATH`.
-   * **Ubuntu/Debian**: `sudo apt-get install p7zip-full`
-   * **macOS**: `brew install p7zip`
+   * **Ubuntu/Debian**: `sudo apt-get install 7zip`
+   * **macOS**: `brew install sevenzip`
 
 4. **System Audio & Desktop Dependencies (Linux only)**: Required by `sounddevice` for host audio I/O and by Wails v3 for GTK4/WebKitGTK 6.0 compilation.
    ```bash
@@ -57,7 +57,7 @@ npm run build -- --edition standard  # See README.md for the platform-specific p
 npm run build -- --edition nvidia     # NVIDIA Turing or newer (CUDA 13.x / cuDNN 9)
 ```
 
-* `npm run build` builds all supported components (`standard` by default): synchronizes locked frontend, desktop frontend, Go, and Python backend dependencies, builds the Svelte UI in `frontend/dist`, and builds the Wails v3 desktop executable in `desktop/bin/`.
+* `npm run build` builds all supported components (`standard` by default): synchronizes locked frontend and desktop frontend npm dependencies when missing or outdated, downloads Go modules as needed, synchronizes Python backend dependencies, builds the Svelte UI in `frontend/dist`, and builds the Wails v3 desktop executable in `desktop/bin/`.
 * `npm run setup:dev` installs the locked root, Svelte frontend, and desktop frontend npm dependencies, downloads Go modules, and synchronizes backend dependencies for the selected edition. It does not install system prerequisites such as Node.js, uv, Go, Wails, or Linux system libraries.
 * `npm run build -- --edition <edition>` selects the hardware edition (`standard` or `nvidia`). `npm run build:frontend`, `npm run build:desktop`, and `npm run build:backend -- --edition <edition>` synchronize dependencies and build individual components.
 * `npm run clean` removes generated build artifacts, virtual environments (`backend/.venv`, `.venv`), `node_modules` directories (`node_modules`, `frontend/node_modules`, `desktop/frontend/node_modules`), downloaded `modules/`, and caches while preserving `model_dir/`.
@@ -154,7 +154,7 @@ npm run dev:desktop
 In development, the host uses the Python interpreter in `backend/.venv`.
 See the [desktop host architecture](okf/migrating-desktop-host-from-tauri-to-wails.md#current-desktop-host) for startup, navigation, and WebView behavior.
 
-`npm run test:desktop` builds the bootstrap UI and runs the desktop Go tests. To run the Go tests directly after building the bootstrap UI, use `go -C desktop test -v ./...`. `npm run build:desktop` produces the desktop executable (`desktop/bin/vcclient-forge.exe` on Windows, `desktop/bin/vcclient-forge` on Linux/macOS).
+`npm run test:desktop` builds the bootstrap UI and runs the desktop Go tests (covering backend supervision and the `--remote` TCP proxy). To run the Go tests directly after building the bootstrap UI, use `go -C desktop test -v ./...`. `npm run build:desktop` produces the desktop executable (`desktop/bin/vcclient-forge.exe` on Windows, `desktop/bin/vcclient-forge` on Linux/macOS).
 
 ---
 
@@ -183,7 +183,7 @@ uv run --no-project --python 3.14 python scripts/build_package.py --edition nvid
 
 Packages always include the compiled desktop binary (`desktop/bin/vcclient-forge.exe` on Windows, `desktop/bin/vcclient-forge` on Linux/macOS). Missing desktop/backend executables, runtime files, UI assets (including split JavaScript and images), launchers, or license/readme files abort packaging **before creating the output directory**. The backend build records file names and sizes in `backend-manifest.json`; missing or truncated recorded files require rebuilding. Existing pre-split build outputs without this manifest also need rebuilding.
 
-Build environments and PyInstaller analysis files live under `build/packaging/<platform>_<edition>_<python>/`. PyInstaller and its hooks are locked in the backend's `build` dependency group, separate from production and development dependencies. Build on each target operating system; PyInstaller does not cross-compile these distributions.
+Build environments and PyInstaller analysis files live under `build/packaging/<platform>-<edition>_<python>/`. PyInstaller and its hooks are locked in the backend's `build` dependency group, separate from production and development dependencies. Build on each target operating system; PyInstaller does not cross-compile these distributions.
 
 Archives are created as `dist/vcclient-<os>-<arch>-<edition>-v<VERSION>.7z` on all supported platforms:
 
@@ -204,9 +204,9 @@ vcclient-<os>-<arch>-<edition>-v<VERSION>/
 
 End users extract the **entire directory** and launch `vcclient-forge.exe` (Windows) or `./vcclient-forge` (Linux/macOS), without installing Python or CUDA toolkits. Backend-only entry points (`main.exe` / `main`, `start.bat`, or `start.sh`) remain available. Frozen startup sets the working directory to the executable's directory, keeping downloaded models, settings, and logs beside the executable, outside `_internal`. The launchers run only the bundled backend (`main.exe` on Windows, `main` on Linux/macOS); developers use `npm start`.
 
-Existing package folders and archives are never overwritten: use a new `--output-dir` for another build. Archive creation fails when the result is 2 GiB or larger. As a historical reference, the Windows CUDA onedir archive measured on 2026-10-19 is **1,318,130,525 bytes (1.228 GiB)**, including Python and the selected CUDA libraries.
+Existing package folders and archives are never overwritten: use a new `--output-dir` for another build. Archive creation fails when the result is 2 GiB or larger.
 
-For an import/startup check without starting a server or downloading models, use `main.exe --help` (`./main --help` on Linux/macOS). Real-time audio conversion has been verified on physical hardware across Windows (NVIDIA CUDA, Intel Arc GPU via OpenVINO, AMD via DirectML, and AVX-512 CPU) and macOS (Apple Silicon M2 via CoreML).
+For an import/startup check without starting a server or downloading models, use `main.exe --help` (`./main --help` on Linux/macOS). Real-time audio conversion has been verified on physical hardware across Windows (NVIDIA TensorRT-RTX and CUDA, Intel Arc GPU via OpenVINO, AMD via DirectML, and AVX-512 CPU) and macOS (Apple Silicon M2 via CoreML).
 
 ---
 
@@ -237,11 +237,11 @@ uv run --project backend pytest backend/tests
 
 Test coverage includes:
 * Import verification across server modules and inferencers.
-* Graceful shutdown and WebSocket connection/disconnection lifecycle.
-* REST API endpoints and unsupported-route handling.
-* Web frontend static file delivery (`/`).
-* Isolated `export-onnx` conversion and pitch estimation pipelines (RMVPE, FCPE).
-* Desktop bootstrap IPC, retry lifecycle, and navigation security.
+* Graceful shutdown and WebSocket connection/disconnection lifecycle (`/api/ws/status`, `/api/ws/audio`).
+* Domain REST API endpoints, concurrency/state guards, and unsupported-route handling.
+* Web frontend static file delivery (`/`) and full-stack Playwright E2E checks against `backend/main.py`.
+* Isolated `export-onnx` conversion, RVC embedder metadata/selection, RNNoise and passthrough input DSP, and pitch estimation pipelines (RMVPE, FCPE).
+* Desktop bootstrap supervision, `--remote` TCP proxy, Windows power-throttling opt-out, and navigation handling.
 
 ### Static Type Checking
 
@@ -300,10 +300,13 @@ vcclient-forge/
 │       ├── server/             # FastAPI REST and WebSocket servers (graceful shutdown)
 │       └── voice_changer/      # Audio pipeline, inferencers, and model management
 ├── desktop/                    # Wails v3 (Go) cross-platform desktop host
-│   ├── main.go                 # Application window, asset server, and backend supervisor
-│   ├── sys_windows.go          # Windows hidden console & process-tree termination
+│   ├── main.go                 # Application window, asset server, and startup orchestration
+│   ├── backend.go              # Local Python backend process resolution and supervision
+│   ├── proxy.go                # Layer-4 localhost TCP proxy (--remote <host:port>)
+│   ├── sys_windows.go          # Windows power-throttling opt-out, hidden console & process-tree termination
 │   ├── sys_other.go            # Linux / macOS signal-based process termination
-│   ├── supervisor_test.go      # Go unit tests for backend discovery and readiness
+│   ├── supervisor_test.go      # Go unit tests for backend discovery, readiness, and priority helpers
+│   ├── proxy_test.go           # Go unit tests for the --remote TCP proxy
 │   ├── Taskfile.yml            # Wails v3 cross-platform task definitions
 │   ├── build/                  # Platform-specific Taskfiles (windows, linux, darwin), icons, and config
 │   └── frontend/               # Embedded bootstrap UI (Vite + TypeScript + xterm.js)
@@ -315,6 +318,7 @@ vcclient-forge/
 │   ├── build_backend.py        # Synchronizes backend dependencies for the selected edition
 │   ├── build_package.py        # Freezes the backend and packages all components (under 2 GiB)
 │   ├── clean.js                # Workspace cleaning script
+│   ├── sync_npm_deps.js        # Synchronizes locked npm dependencies when missing or outdated
 │   └── test.js                 # Runs frontend, backend, and desktop test suites for npm test
 ├── package.json                # Root task runner (npm start, npm test, etc.)
 └── start.bat / start.sh        # Portable-package executable launchers

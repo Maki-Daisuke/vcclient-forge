@@ -42,7 +42,7 @@ Previously, `export_pth_to_onnx()` in [`export2onnx.py`](../backend/vcclient/voi
 
 Forge now runs `onnxscript.optimizer.optimize(model_onnx)` unconditionally during `export_pth_to_onnx()` before attaching ONNX metadata:
 
-- **Zero Added Footprint**: `onnxscript` is already a declared pure-Python dependency in `backend/pyproject.toml` and remains isolated to the `export-onnx` subprocess without pulling `faiss` or `sounddevice` or affecting server startup.
+- **No Additional Package Dependencies**: `onnxscript` is already a declared pure-Python dependency in `backend/pyproject.toml` and remains isolated to the `export-onnx` subprocess without pulling `faiss` or `sounddevice` or affecting server startup.
 - **Verified Graph Simplification Metrics (Local Test Checks)**:
   - Synthetic `export-onnx` RVC v2 F0 checkpoint: `1,965 -> 896` nodes.
   - Synthetic `export-onnx` RVC v1 noF0 checkpoint: `1,563 -> 707` nodes.

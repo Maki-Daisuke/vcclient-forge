@@ -56,14 +56,14 @@ Starting with `v2.2.1` / `v2.2.2-beta`, upstream split releases into fragmented 
 
 From a strict digital signal processing (DSP) and real-time systems perspective, the upstream decision to prioritize Beatrice was **technically correct**:
 
-- **The Creator's Technical Discernment**: It is paramount to emphasize that the original author, w-okada, exhibited exceptional technical discernment. Recognizing Beatrice's lightweight computational footprint, minimal overhead, and ultra-low conversion latency before the broader AI community was a remarkable engineering insight that commands great respect.
+- **The Creator's Technical Discernment**: It is important to emphasize that the original author, w-okada, exhibited strong technical discernment. Recognizing Beatrice's lightweight computational footprint, low overhead, and low conversion latency before the broader AI community was a notable engineering insight that commands respect.
 - **Beatrice's Technical Superiority**: For an idealized "real-time voice conversion" pipeline, Beatrice represents an objectively superior algorithmic architecture.
 
 However, this created a critical divergence from what users actually wanted:
 
 - **The Core User Priority: Identity over Latency**: Users do not adopt voice changers simply to test a real-time signal processing pipeline; their fundamental goal is to **"become their desired voice"** (an avatar, an anime character, or a distinct persona).
 - **The Hierarchy of Needs**: Becoming the target voice is the **first priority**. Real-time latency and low compute overhead are secondary constraints to be optimized _after_ that vocal identity is achieved.
-- **The Moat of the RVC Ecosystem**: RVC possessed an overwhelming, vibrant global ecosystem with thousands of pre-trained character models, widespread dataset curation tools, and dedicated creator communities. Beatrice, despite its algorithmic elegance, had a comparatively tiny model catalog.
+- **The Moat of the RVC Ecosystem**: RVC possessed a broad global ecosystem with thousands of pre-trained character models, widespread dataset curation tools, and dedicated creator communities. Beatrice, despite its algorithmic elegance, had a comparatively small model catalog.
 
 ### 5.3 The Inevitable De Facto Standard
 
@@ -75,6 +75,6 @@ Because users with existing RVC models had little incentive to migrate to an edi
 
 This historical context forms the architectural foundation of **VCClient Forge**:
 
-- **Dedicated RVC Specialization**: Rather than fragmenting maintenance resources across fundamentally incompatible DSP engines and dual-UI designs, Forge focuses exclusively on being a **clean, efficient, and intuitive dedicated RVC client** (see [OKF-8: Deprecating and Removing Beatrice Support](deprecating-and-removing-beatrice.md)).
-- **Maximized Hardware Ecosystem**: By anchoring firmly on PyTorch, ONNX Runtime, and hardware-accelerated backends (CUDA, DirectML), Forge leverages the full breadth of modern GPU performance optimizations.
+- **Dedicated RVC Specialization**: Rather than fragmenting maintenance resources across incompatible DSP engines and dual-UI designs, Forge focuses exclusively on being a dedicated RVC client (see [OKF-8: Deprecating and Removing Beatrice Support](deprecating-and-removing-beatrice.md)).
+- **Hardware-Accelerated Pure-ONNX Runtime**: By running real-time inference on ONNX Runtime across hardware-accelerated execution providers (TensorRT-RTX, CUDA, OpenVINO, DirectML, CoreML, and Linux WebGPU) while isolating CPU-only PyTorch to offline `.pth`-to-`.onnx` import, Forge targets current GPU, NPU, and CPU runtimes without shipping a CUDA PyTorch stack.
 - **Empowering User Identity**: Our guiding focus remains the user's primary goal—inhabiting their chosen vocal identity through the vast RVC model ecosystem.

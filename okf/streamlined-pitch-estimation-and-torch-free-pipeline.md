@@ -47,7 +47,7 @@ Many RVC models and workflows use RMVPE-derived pitch features. Making it the de
 
 FCPE is retained as an alternative supported ONNX estimator. Beyond providing an accurate alternative to RMVPE, FCPE possesses a critical structural advantage: its **Lynx-Net** backbone is composed entirely of **Depthwise Separable 1D Convolutions** without recurrent feedback layers (no BiGRU). This pure feed-forward topology maps directly to the spatial systolic MAC arrays of client NPUs (Intel AI Boost, AMD XDNA), making FCPE the prime architectural candidate for low-power NPU pitch estimation. See [Modern Client Hardware Acceleration and Universal Distribution](./npu-cpu-hardware-acceleration-and-universal-distribution.md#211-structural-pitch-estimator-comparison-rmvpe-vs-fcpe-on-npus).
 
-### 3. Radical Code Maintainability ("Less Code is Better")
+### 3. Focused Code Maintainability ("Less Code is Better")
 
 Keeping the supported estimator set focused limits maintenance surface. Dependency and distribution-size effects should be described separately and backed by the actual package contents.
 
@@ -71,6 +71,6 @@ Both supported estimators use ONNX Runtime for model inference, with NumPy-based
 | Aspect                   | Legacy Approach                                     | Forge Modern Approach                                         |
 | :----------------------- | :-------------------------------------------------- | :------------------------------------------------------------ |
 | **Supported Estimators** | Historical estimator options vary by upstream version | **RMVPE** (ecosystem-compatible default) & **FCPE** (supported alternative) |
-| **Runtime Dependency** | Mixed (PyWorld C extensions + PyTorch) | **Pure ONNX Runtime + NumPy** (Zero PyTorch) |
+| **Runtime Dependency** | Mixed (PyWorld C extensions + PyTorch) | **ONNX Runtime + NumPy** (no PyTorch in runtime inference) |
 | **User Experience** | More estimator choices to compare | RMVPE default with FCPE as one alternative |
 | **Code Surface** | High maintenance overhead | Minimal, clean, and easily auditable |

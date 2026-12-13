@@ -53,14 +53,14 @@ For recommended implementation order, dependencies, and conditional experiments,
 4. **[Modern Runtime and Toolchain](./modern-runtime-and-toolchain.md)**
    How Forge makes development and distribution reproducible with pinned Python environments, `uv` dependency locking, and unified npm tasks. Covers the ONNX Runtime hardware backends, automatic CUDA library discovery, and automated standalone packaging.
 
-5. **[Next-Gen Frontend Architecture and Roadmap](./frontend-architecture-and-roadmap.md)**
-   Why the legacy UI needed a redesign and why Forge selects Svelte 5 + Vite and Wails v3. The Svelte 5 UI (`frontend/`) now serves both Server Mode and native WebSocket Client Mode (`/api/ws/audio`, `/api/ws/status`) in production, replacing `web_front/` while preserving the 13 community translation dictionaries.
+5. **[Frontend Architecture: Svelte 5, Native WebSocket, and Desktop Packaging](./frontend-architecture-and-roadmap.md)**
+   Why the legacy UI needed a redesign and why Forge selects Svelte 5 + Vite and Wails v3. The Svelte 5 UI (`frontend/`) serves both Server Mode and native WebSocket Client Mode (`/api/ws/audio`, `/api/ws/status`) in production, replacing `web_front/` while preserving the 13 community translation dictionaries.
 
 6. **[Pitch Estimation: RMVPE Default and FCPE Alternative](./streamlined-pitch-estimation-and-torch-free-pipeline.md)**
    Why Forge chooses the RVC ecosystem's widely used RMVPE as its default and retains FCPE as an alternative. Consolidating pitch estimation reduces maintenance and user decision friction, with both estimators running through ONNX Runtime and NumPy.
 
 7. **[Sub-2GB Portable Distribution and Packaging Architecture](./sub-2gb-portable-distribution-and-packaging.md)**
-   How Forge fits a standalone CUDA distribution under GitHub Releases' 2 GiB per-asset limit using ONNX inference, CPU-only PyTorch for export, selected CUDA dependencies, PyInstaller onedir, and 7z compression. Covers the resulting 1.228 GiB archive, external writable data, safe workspace cleanup, and further packaging headroom.
+   How Forge fits a standalone NVIDIA distribution under GitHub Releases' 2 GiB per-asset limit using ONNX inference, CPU-only PyTorch for export, selected CUDA/TensorRT-RTX dependencies, selective native binary extraction (such as RNNoise), PyInstaller onedir, and 7z compression. Covers the 1.228 GiB historical CUDA baseline, external writable data, safe workspace cleanup, and remaining packaging headroom.
 
 8. **[Deprecating and Pruning Beatrice](./deprecating-and-removing-beatrice.md)**
    Why Forge chose to remove Beatrice even after restoring a working backend: distinct UI requirements and cross-platform native builds impose substantial maintenance costs, while dedicated Beatrice tools already exist. Concentrating on RVC keeps the application cohesive and development resources focused.
@@ -87,7 +87,7 @@ For recommended implementation order, dependencies, and conditional experiments,
     Re-evaluates the assumption that real-time voice conversion strictly requires discrete GPUs. Features empirical telemetry from Zen 4 (RMVPE 7.35 ms), Intel Lunar Lake (RMVPE 5.09 ms on NPU, FCPE 1.19 ms on Arc GPU), and Apple Silicon M2 (CoreML on ANE/Metal GPU). Details NPU static shape resolution (`reshape_input`), in-memory 4D graph surgery enabling OpenVINO GPU RVC synthesis, the CoreML 16,384-sample convolution memory barrier and Two-Tier Static Shape architecture, and the edition matrix, including experimental Linux WebGPU.
 
 16. **[DeviceConfig & Catalog Index Architecture](./device-config-and-unified-hardware-descriptor.md)**
-    Describes catalog indices, per-provider adapter selection, and automatic compute-device recommendation. Covers compatibility with the legacy settings field and the current `/api/devices/compute*` API.
+    Describes catalog indices, per-provider adapter selection (including TensorRT-RTX, CUDA, CoreML, OpenVINO, DirectML, and Linux WebGPU), and automatic compute-device recommendation. Covers compatibility with the legacy settings field and the current `/api/devices/compute*` API.
 
 17. **[Automatic Crossfade & Buffer-Boundary Stitching](./automatic-crossfade-and-boundary-stitching.md)**
     Analyzes why manual crossfade duration configuration (`crossfade_sec`) is eliminated in favor of a fixed pipeline target (`CROSSFADE_SEC = 0.05`). Discusses SOLA phase alignment and how adaptive clamping prevents array broadcast exceptions on short output chunks.
@@ -105,5 +105,5 @@ For recommended implementation order, dependencies, and conditional experiments,
     Design rationale for keeping canonical FP32 ONNX models device-agnostic (including export-time `onnxscript.optimizer` graph simplification), avoiding cross-EP regressions from precision/op-fusion tools, and a proposed content-addressed per-EP / per-device derived ONNX cache keyed on model hash and physical device identity.
 
 22. **[RVC Embedder Compatibility, Metadata Resolution & Per-Model Selection](./rvc-embedder-compatibility-and-selection.md)**
-    Documents the implemented runtime embedder support (`ContentVec` and `Japanese HuBERT (rinna)`), shared Applio (`embedder_model`) / ddpn (`embedder_name`) metadata resolution with verbatim fallback preservation, per-model same-channel embedder switching (`PUT /api/models/{model_id}` and Model Advanced Settings UI), and planned Applio `.onnx` / embedder follow-up work.
+    Documents the implemented runtime embedder support (`ContentVec` and `Japanese HuBERT (rinna)`), shared Applio (`embedder_model`) / ddpn (`embedder_name`) metadata resolution with verbatim fallback preservation, channel-independent per-model embedder selection (`auto`, `contentvec`, `japanese-hubert-base`) via `POST /api/models`, `PUT /api/models/{model_id}`, and the Model Advanced Settings UI, and planned Applio `.onnx` / embedder follow-up work.
 

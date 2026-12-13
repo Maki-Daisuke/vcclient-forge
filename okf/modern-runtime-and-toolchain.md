@@ -30,11 +30,11 @@ Forge inherits Python from upstream `w-okada/voice-changer`, and keeps the audio
 
 ## 3. Pure-ONNX Architecture and CUDA 13 Support
 
-VCClient Forge prioritizes high-performance, lightweight pure-ONNX inference:
+VCClient Forge runs real-time inference on ONNX Runtime without PyTorch in the audio path:
 
-- **ONNX Runtime GPU**: Uses the CUDA execution provider with unified CUDA 13 (`nvidia-cublas`, `nvidia-cudnn-cu13`, `nvidia-cufft`, `nvidia-cuda-runtime`, `nvidia-curand`) across Windows x64, Linux x64, and Linux ARM64 selected by the project's `cuda` extra.
-- **Transparent Hardware Acceleration Runtime Hook**: [`runtime_env.py`](../backend/vcclient/device/runtime_env.py) delegates to [`vcclient.device.providers`](../backend/vcclient/device/providers/) (`cuda.py`, `openvino.py`, `directml.py`, `coreml.py`, `webgpu.py`) to locate and preload CUDA/cuDNN runtime libraries and register OpenVINO and Linux WebGPU Execution Provider plugins via `os.add_dll_directory`, `onnxruntime.preload_dlls`, and `onnxruntime.register_execution_provider_library`, avoiding manual system-wide CUDA or OpenVINO installations.
-- **Hardware Backends**: Supports CUDA, OpenVINO (CPU/GPU/NPU), DirectML (Windows), CoreML (macOS), Linux WebGPU over Vulkan (`onnxruntime-ep-webgpu`, requiring system `libvulkan.so.1` and a Vulkan GPU driver), and CPU (`CPUExecutionProvider`).
+- **NVIDIA Edition (`nvidia` extra)**: Combines `onnxruntime-gpu` (`CUDAExecutionProvider` for Turing and newer GPUs) and `onnxruntime-ep-nv-tensorrt-rtx-cu13` (`NvTensorRTRTXExecutionProvider` with CUDA Graph acceleration for RTX 30 series / Ampere and newer GPUs) with unified CUDA 13 runtime wheels (`nvidia-cublas`, `nvidia-cudnn-cu13`, `nvidia-cufft`, `nvidia-cuda-runtime`, `nvidia-curand`) across Windows x64, Linux x64, and Linux ARM64.
+- **Hardware Acceleration Runtime Hook**: [`runtime_env.py`](../backend/vcclient/device/runtime_env.py) delegates to [`vcclient.device.providers`](../backend/vcclient/device/providers/) (`tensorrt_rtx.py`, `cuda.py`, `openvino.py`, `directml.py`, `coreml.py`, `webgpu.py`) to locate and preload CUDA/cuDNN runtime libraries and register TensorRT-RTX, OpenVINO, and Linux WebGPU Execution Provider plugins via `os.add_dll_directory`, `onnxruntime.preload_dlls`, and `onnxruntime.register_execution_provider_library`, avoiding manual system-wide CUDA or OpenVINO installations.
+- **Hardware Backends & Native Input DSP**: Supports TensorRT-RTX, CUDA, OpenVINO (CPU/GPU/NPU), DirectML (Windows), CoreML (macOS), Linux WebGPU over Vulkan (`onnxruntime-ep-webgpu`, requiring system `libvulkan.so.1` and a Vulkan GPU driver), and CPU (`CPUExecutionProvider`). Optional RNNoise input noise suppression loads `pyrnnoise`'s native shared library (`rnnoise.dll` / `librnnoise.so` / `librnnoise.dylib`) directly via `ctypes`.
 
 ## 4. Hybrid Task Runner via `package.json`
 
@@ -42,6 +42,7 @@ To bridge developer experience between the Node.js/Web frontend ecosystem and Py
 
 | Command                  | Action                                                 | Implementation                                                      |
 | ------------------------ | ------------------------------------------------------ | ------------------------------------------------------------------- |
+| `npm run setup:dev`      | Install locked npm/Go/Python dependencies for dev      | `npm ci && npm --prefix frontend ci && npm --prefix desktop/frontend ci && go -C desktop mod download && npm run build:backend --` |
 | `npm start`              | Launch VCClient from source                            | `uv run --project backend python backend/main.py`                   |
 | `npm test`               | Run frontend, backend, and desktop tests (skips Playwright locally if Chromium is absent) | `node scripts/test.js`                                              |
 | `npm run lint`           | Lint with Ruff                                         | `uv run --project backend ruff check backend`                       |
@@ -51,8 +52,12 @@ To bridge developer experience between the Node.js/Web frontend ecosystem and Py
 | `npm run clean`          | Clean build artifacts, venv, `node_modules`, and caches | `node scripts/clean.js`                                             |
 | `npm run build`          | Invoke frontend, desktop, and backend npm tasks        | `node scripts/build.js`                                             |
 | `npm run build:frontend` | Sync locked frontend deps when needed and build Svelte 5 assets | `node scripts/sync_npm_deps.js frontend && npm --prefix frontend run build --` |
+| `npm run check:frontend` | Run Svelte / TypeScript type checking                  | `npm --prefix frontend run check`                                   |
 | `npm run test:frontend`  | Run Playwright browser tests                           | `npm --prefix frontend test`                                        |
+| `npm run build:desktop`  | Build Wails v3 desktop executable                      | `wails3 task --dir desktop build`                                   |
+| `npm run test:desktop`   | Build desktop bootstrap UI and run Go tests            | `npm --prefix desktop/frontend run build && cd desktop && go test .` |
 | `npm run build:backend`  | Sync backend dependencies for target edition           | `uv run --no-project --python 3.14 python scripts/build_backend.py` |
+| `npm run test:backend`   | Run backend `mypy` typecheck and `pytest` suite        | `uv run --project backend mypy --config-file backend/pyproject.toml && uv run --project backend pytest backend/tests` |
 | `npm run package`        | Freeze backend (onedir) and package standalone archive | `uv run --no-project --python 3.14 python scripts/build_package.py` |
 
 ## 5. Portable Packaging Pipeline (`scripts/build_package.py`)
@@ -64,11 +69,11 @@ Build and sync artifacts first, then package into standalone distributions:
 npm run build
 npm run package
 
-# Build standalone CUDA package (verified under 2GB):
-npm run build -- --edition cuda
-npm run package -- --edition cuda
+# Build standalone NVIDIA package (under 2 GiB):
+npm run build -- --edition nvidia
+npm run package -- --edition nvidia
 ```
 
-Build command definitions live only in `package.json`; `scripts/build.js` invokes the named component tasks rather than maintaining another set of frontend/desktop commands in Python. The backend development task `scripts/build_backend.py` synchronizes backend dependencies for the target edition. The standalone packaging pipeline `scripts/build_package.py` synchronizes an isolated edition-specific build environment under `build/packaging/`, runs PyInstaller in **onedir** mode, validates prerequisites, and packages the desktop binary (`vcclient-forge.exe` on Windows, `vcclient-forge` on Linux/macOS) and frozen backend into a `.7z` archive. The distribution contains `main.exe` (or `main`) and `_internal/` with Python, its standard library, and required dependencies; it does not ship a virtual environment. Frontend assets and writable model/settings directories stay beside the executable, with `vcclient-forge.exe` / `vcclient-forge` alongside them. The optional `.7z` archive is written to `dist/` and must be smaller than 2 GiB. Existing artifacts are protected; select a new `--output-dir` when repackaging instead of cleaning user data.
+Build command definitions live only in `package.json`; `scripts/build.js` invokes the named component tasks rather than maintaining another set of frontend/desktop commands in Python. The backend development task `scripts/build_backend.py` synchronizes backend dependencies for the target edition. The standalone packaging pipeline `scripts/build_package.py` synchronizes an isolated edition-specific build environment under `build/packaging/<platform>-<edition>_<python>/`, runs PyInstaller in **onedir** mode (bundling only `pyrnnoise`'s native RNNoise shared library while excluding `pyrnnoise`, `audiolab`, `av`, and `matplotlib`), validates prerequisites, and packages the desktop binary (`vcclient-forge.exe` on Windows, `vcclient-forge` on Linux/macOS) and frozen backend into a `.7z` archive. The distribution contains `main.exe` (or `main`) and `_internal/` with Python, its standard library, and required dependencies; it does not ship a virtual environment. Frontend assets and writable model/settings directories stay beside the executable, with `vcclient-forge.exe` / `vcclient-forge` alongside them. The optional `.7z` archive is written to `dist/` and must be smaller than 2 GiB. Existing artifacts are protected; select a new `--output-dir` when repackaging instead of cleaning user data.
 
-For the full architectural analysis on achieving a sub-2GB CUDA portable distribution for direct GitHub Releases hosting, see **[Sub-2GB Portable Distribution and Packaging Architecture](./sub-2gb-portable-distribution-and-packaging.md)**.
+For the full architectural analysis on achieving a sub-2GB portable distribution for direct GitHub Releases hosting, see **[Sub-2GB Portable Distribution and Packaging Architecture](./sub-2gb-portable-distribution-and-packaging.md)**.

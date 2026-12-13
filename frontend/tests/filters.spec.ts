@@ -120,26 +120,26 @@ for (const mode of ['server', 'client'] as const) {
     const status = page.locator('main > .configuration-status');
     const toggle = page.getByRole('checkbox', { name: 'RNNoiseノイズ抑制を有効にする' });
     await expect(toggle).toBeEnabled();
-    await expect(toggle).not.toBeChecked();
+    await expect(toggle).toBeChecked();
 
-    await toggle.check();
+    await toggle.uncheck();
     await expect(status).toHaveAttribute('data-state', 'saved');
-    expect(state.config.enable_noise_suppression).toBe(true);
+    expect(state.config.enable_noise_suppression).toBe(false);
     expect(state.sessionWrites).toHaveLength(0);
 
     state.active = true;
     await page.reload();
     await openControlSections(page);
     await expect(toggle).toBeEnabled();
-    await expect(toggle).toBeChecked();
+    await expect(toggle).not.toBeChecked();
     if (mode === 'client') {
       await expect(page.getByRole('checkbox', { name: 'ノイズサプレッション', exact: true })).toBeDisabled();
     }
 
-    await toggle.uncheck();
+    await toggle.check();
     await expect(status).toHaveAttribute('data-state', 'saved');
-    expect(state.config.enable_noise_suppression).toBe(false);
+    expect(state.config.enable_noise_suppression).toBe(true);
     expect(state.sessionWrites).toHaveLength(1);
-    expect(state.sessionWrites[0].enable_noise_suppression).toBe(false);
+    expect(state.sessionWrites[0].enable_noise_suppression).toBe(true);
   });
 }

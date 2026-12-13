@@ -764,7 +764,7 @@ def test_user_settings_and_voice_changer_configuration_roundtrip_and_delete_pres
         input_gain=7.0,
         output_gain=1.5,
         audio_input_wasapi_exclusive=True,
-        enable_noise_suppression=True,
+        enable_noise_suppression=False,
     )
     for conf in (
         VoiceChangerConfiguration.model_validate(user_settings.model_dump()),
@@ -776,7 +776,7 @@ def test_user_settings_and_voice_changer_configuration_roundtrip_and_delete_pres
         assert conf.audio_input_device_gain == 7.0
         assert conf.audio_output_device_gain == 1.5
         assert conf.audio_input_wasapi_exclusive is True
-        assert conf.enable_noise_suppression is True
+        assert conf.enable_noise_suppression is False
 
     vc_conf = VoiceChangerConfiguration(
         model_id="test_model_id",
@@ -785,7 +785,7 @@ def test_user_settings_and_voice_changer_configuration_roundtrip_and_delete_pres
         audio_input_device_gain=7.0,
         audio_output_device_gain=1.5,
         audio_input_wasapi_exclusive=True,
-        enable_noise_suppression=True,
+        enable_noise_suppression=False,
     )
     for rt_settings in (
         UserSettings.model_validate(vc_conf.model_dump()),
@@ -797,7 +797,7 @@ def test_user_settings_and_voice_changer_configuration_roundtrip_and_delete_pres
         assert rt_settings.input_gain == 7.0
         assert rt_settings.output_gain == 1.5
         assert rt_settings.audio_input_wasapi_exclusive is True
-        assert rt_settings.enable_noise_suppression is True
+        assert rt_settings.enable_noise_suppression is False
 
     # 2. Deleting selected model preserves existing VoiceChangerConfiguration fields and keys on reload
     model_dir = tmp_path / "model_dir"

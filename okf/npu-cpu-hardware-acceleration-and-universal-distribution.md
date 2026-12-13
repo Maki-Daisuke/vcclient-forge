@@ -17,9 +17,9 @@ tags:
 # Modern Client Hardware Acceleration: AVX-512, NPUs, Execution Providers, and Standard Two-Tier Distribution
 
 > **Implementation Status Notice**:
-> The layered platform baselines, hardware catalog (`DeviceManager`), and Two-Tier Standard & CUDA distribution architecture described in this document are implemented in VCClient Forge. Catalog discovery enumerates providers and devices but does not execute a CUDA test graph. Real-time inference has been empirically verified across physical hardware including Windows NVIDIA CUDA, Windows Intel Arc GPU (via OpenVINO GPU EP with in-memory 4D ONNX patching), Windows AMD Radeon (via DirectML), and macOS Apple Silicon (M2 via CoreML NeuralNetwork format on ANE and GPU).
+> The layered platform baselines, hardware catalog (`DeviceManager`), and Two-Tier Standard & NVIDIA distribution architecture described in this document are implemented in VCClient Forge. Catalog discovery enumerates providers and devices without executing a CUDA test graph (explicit warmup verification runs in `POST /api/devices/compute/auto-select`). Real-time inference has been empirically verified across physical hardware including Windows NVIDIA TensorRT-RTX and CUDA, Windows Intel Arc GPU (via OpenVINO GPU EP with in-memory 4D ONNX patching), Windows AMD Radeon (via DirectML), and macOS Apple Silicon (M2 via CoreML on ANE and GPU).
 
-> **CUDA 13 transition:** The CUDA edition now resolves CUDA 13 packages on Windows x64, Linux x64 and Linux ARM64. The supported NVIDIA GPU baseline is Turing or newer with a CUDA 13-compatible driver. Windows users with older DirectX 12-compatible GPUs can use the standard edition's DirectML provider; performance depends on the device and model. Linux has no DirectML fallback. Previously recorded hardware validation does not establish validation of this CUDA 13 configuration on every platform.
+> **CUDA 13 & NVIDIA edition:** The `nvidia` edition (named `cuda` prior to `v2.0.78-forge.0.5.0`) resolves CUDA 13 packages and `onnxruntime-ep-nv-tensorrt-rtx-cu13` across Windows x64, Linux x64, and Linux ARM64. The supported NVIDIA GPU baseline is Turing or newer with a CUDA 13-compatible driver (`R580+`), with RTX 30 series (Ampere) and newer preferring `NvTensorRTRTXExecutionProvider` and Turing (`RTX 20` / `GTX 16`) using `CUDAExecutionProvider`. Windows users with older DirectX 12-compatible GPUs can use the `standard` edition's DirectML provider; performance depends on the device and model. Linux has no DirectML fallback (experimental WebGPU over Vulkan is bundled instead). Previously recorded hardware validation does not establish validation of this CUDA 13 configuration on every platform.
 
 ## Executive Summary
 
@@ -30,12 +30,14 @@ Through micro-benchmarks on modern x86/ARM hardware and architectural evaluation
 1. **CPU SIMD Acceleration**: On the Ryzen 9 7950X testbed, standalone ONNX Runtime execution achieves **7.35 ms** for RMVPE pitch estimation (batch size 1, 256 ms analysis window), outperforming an NVIDIA GeForce RTX 4090 (**16.91 ms**). As verified in micro-benchmarks, PCIe DMA transfers are negligible (tens of microseconds); the GPU latency floor is hypothesized to stem from driver kernel launch overhead across sequential micro-operators and low arithmetic intensity at batch size 1.
 2. **Integrated NPUs for Continuous Streaming**: Client processors (Intel Core Ultra with Intel AI Boost, AMD Ryzen AI with XDNA/XDNA 2) feature integrated NPUs rated at 10–55 TOPS within low TDP envelopes (typically 2–5 W silicon block power). Streaming audio with fixed chunk sizes aligns well with NPU execution characteristics, offering an architectural avenue to reduce thermal dissipation and decouple inference from 3D graphics rendering.
 3. **Execution Provider Landscape**:
-   - `OpenVINOExecutionProvider` (Intel): Available as an official standalone plugin package (`onnxruntime-ep-openvino`: ~75.8 MB on Windows, ~52.6 MB on Linux), exposing Level Zero and oneDNN acceleration across Intel CPUs, integrated GPUs, Arc discrete GPUs, and AI Boost NPUs with heterogeneous (`HETERO:`) and automatic (`AUTO:`) device selection.
-   - `DmlExecutionProvider` (DirectML): Microsoft's DirectX 12 compute provider across Windows. While DirectML is currently in a servicing phase with active development transitioning toward Windows ML, it remains the standard out-of-the-box accelerator for AMD Radeon GPUs (discrete and integrated).
+   - `NvTensorRTRTXExecutionProvider` (NVIDIA Ampere / RTX 30+): Standalone plugin package (`onnxruntime-ep-nv-tensorrt-rtx-cu13`, ~105.7 MB wheel on Windows x64) running all pipeline ONNX models with internal CUDA Graph capture alongside `CUDAExecutionProvider` (`onnxruntime-gpu`, baseline for Turing and newer GPUs).
+   - `OpenVINOExecutionProvider` (Intel): Official standalone plugin package (`onnxruntime-ep-openvino`: ~75.8 MB on Windows, ~52.6 MB on Linux), exposing Level Zero and oneDNN acceleration across Intel CPUs, integrated GPUs, Arc discrete GPUs, and AI Boost NPUs with heterogeneous (`HETERO:`) and automatic (`AUTO:`) device selection.
+   - `DmlExecutionProvider` (DirectML): Microsoft's DirectX 12 compute provider across Windows. While DirectML (`onnxruntime-directml 1.24.4`) is in a servicing/maintenance phase as Microsoft transitions new work toward Windows ML and plugin EPs, it remains the out-of-the-box accelerator for AMD Radeon GPUs on Windows.
+   - `WebGpuExecutionProvider` (Linux Vulkan): Standalone plugin package (`onnxruntime-ep-webgpu`) providing experimental Vulkan acceleration on Linux x64 and ARM64.
 4. **Target Distribution Architecture: Pragmatic Layered Editions**:
-   Rather than maintaining fragmented platform editions, Forge's packaging roadmap establishes a consolidated tiering:
-   - **Standard Edition**: Lightweight standard release bundling platform baselines (`onnxruntime-directml` + `onnxruntime-ep-openvino` plugin on Windows x64; `onnxruntime` + OpenVINO plugin on Linux x64; `onnxruntime` CPU on Linux ARM64; `onnxruntime` CoreML on macOS ARM64).
-   - **CUDA Edition**: Bundles CUDA 13 `onnxruntime-gpu` and the standalone `onnxruntime-ep-openvino` plugin on x64, with CUDA 13 also on ARM64 (including NVIDIA DGX Spark / GB10), respecting PyPI wheel coexistence boundaries.
+   Rather than maintaining fragmented platform editions, Forge's packaging establishes a consolidated two-tier layout:
+   - **Standard Edition (`--edition standard`)**: Bundles platform baselines (`onnxruntime-directml` + `onnxruntime-ep-openvino` on Windows x64; `onnxruntime` + OpenVINO + WebGPU plugins on Linux x64; `onnxruntime` + WebGPU plugin on Linux ARM64; `onnxruntime` CoreML on macOS ARM64).
+   - **NVIDIA Edition (`--edition nvidia`)**: Bundles CUDA 13 `onnxruntime-gpu`, `onnxruntime-ep-nv-tensorrt-rtx-cu13`, and `onnxruntime-ep-openvino` on Windows x64 (plus `onnxruntime-ep-webgpu` on Linux x64, and CUDA 13 + TensorRT-RTX + WebGPU on Linux ARM64 including NVIDIA DGX Spark / GB10), respecting PyPI wheel coexistence boundaries.
 
 ---
 
@@ -107,7 +109,7 @@ _(Note on Latency Budget vs. Analysis Window: The 256 ms audio window, or 4096 s
 
 | Pipeline Stage                             | Primary Recommended Target                        | NPU Feasibility & Strategic Role                                                                                                                                                              |
 | :----------------------------------------- | :------------------------------------------------ | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Pitch Estimation: FCPE (`fcpe.onnx`)**   | **Intel GPU (1.19 ms) / NPU (4.07 ms)**           | **Verified (High)**: 4.07 ms on Lunar Lake NPU 4000, 1.19 ms on Arc 140V GPU with ultra-low jitter (±0.12 ms) (Section 2.3).                                                                  |
+| **Pitch Estimation: FCPE (`fcpe.onnx`)**   | **Intel GPU (1.19 ms) / NPU (4.07 ms)**           | **Verified (High)**: 4.07 ms on Lunar Lake NPU 4000, 1.19 ms on Arc 140V GPU with low jitter (±0.12 ms) (Section 2.3).                                                                        |
 | **Pitch Estimation: RMVPE (`rmvpe.onnx`)** | **NPU (5.09 ms) / GPU (4.09 ms)**                 | **Verified (High)**: Compiles cleanly with static shapes, running 2.2× faster than CPU (5.09 ms vs 11.04 ms) (Section 2.3).                                                                   |
 | **Feature Extraction (ContentVec)**        | **GPU (3.15 ms) / NPU (5.52 ms)**                 | **Verified (High)**: Runs 3.0× faster on NPU (5.52 ms) and 4.4× faster on Arc GPU (3.15 ms) than CPU (Section 2.3).                                                                           |
 | **FAISS Vector Search**                    | **CPU (Host RAM)**                                | **Not Applicable**: Vector index search remains CPU-native.                                                                                                                                   |
@@ -148,10 +150,10 @@ flowchart LR
 flowchart TD
     App["VCClient Forge Audio Pipeline"] --> Router{"Hardware Dispatcher"}
 
-    Router -->|"NVIDIA discrete GPU"| CUDA["CUDAExecutionProvider<br/>(Tensor Cores / HiFi-GAN Vocoder)"]
+    Router -->|"NVIDIA RTX 30+ / Turing+ GPU"| NV["NvTensorRTRTXExecutionProvider (CUDA Graph)<br/>& CUDAExecutionProvider"]
     Router -->|"Intel CPU / iGPU / dGPU (Arc) / NPU"| OV["OpenVINOExecutionProvider<br/>(Level Zero / oneDNN / Arc / AI Boost)"]
-    Router -->|"AMD Radeon dGPU & iGPU / DirectX 12"| DML["DmlExecutionProvider<br/>(DirectX 12 / AMD Radeon)"]
-    Router -->|"x86_64 AVX2 / AVX-512"| CPU["CPUExecutionProvider<br/>(MLAS Native Assembly / RMVPE)"]
+    Router -->|"AMD Radeon dGPU & iGPU / DirectX 12"| DML["DmlExecutionProvider (Win)<br/>& WebGpuExecutionProvider (Linux Vulkan)"]
+    Router -->|"x86_64 AVX2 / AVX-512 & ARM64 NEON"| CPU["CPUExecutionProvider<br/>(MLAS Native Assembly)"]
 ```
 
 #### Intel Client Architecture (`OpenVINOExecutionProvider`)
@@ -166,13 +168,13 @@ flowchart TD
   - Windows download size (`win_amd64` wheel): **~75.8 MB**.
   - Linux download size (`manylinux_2_28_x86_64` wheel): **~52.6 MB**.
   - Uncompressed footprint: **~160–190 MB**.
-- **Dispatch Features**: Supports `AUTO:` (automatic device selection) and `HETERO:` targeting strings (e.g., `HETERO:NPU,GPU,CPU`) to split graph execution across multiple hardware targets. _(Note: Heterogeneous execution does not guarantee seamless failure-free operation for arbitrary custom operators; graph partitioning behavior must be validated per model)._
+- **Dispatch Features**: Supports `AUTO:` (automatic device selection) and `HETERO:` targeting strings (e.g., `HETERO:NPU,GPU,CPU`) to split graph execution across multiple hardware targets. _(Note: Heterogeneous execution does not guarantee failure-free operation for arbitrary custom operators; graph partitioning behavior must be validated per model)._
 
 #### AMD Client Architecture & Cross-Vendor DirectX (`DmlExecutionProvider`)
 
 - **Primary Role: Out-of-the-Box AMD Radeon GPU Coverage**:
   - DirectML serves as Microsoft's hardware-accelerated DirectX 12 compute API. On Windows, it is the **standard out-of-the-box accelerator for AMD Radeon discrete GPUs (RDNA / RDNA 2 / RDNA 3 / RDNA 4: RX 6000, 7000, 9000 series)** and **Radeon integrated GPUs (RDNA / Vega iGPUs in Ryzen APUs)**.
-  - In consumer Windows environments where AMD ROCm is unsupported, and following the upstream removal of `ROCmExecutionProvider` from ONNX Runtime (PR #25181), DirectML provides FP16/FP32 tensor compute across all AMD GPUs with zero external driver toolkits required.
+  - In consumer Windows environments where AMD ROCm is unsupported, and following the upstream removal of `ROCmExecutionProvider` from ONNX Runtime (PR #25181), DirectML provides FP16/FP32 tensor compute across AMD GPUs with no external driver toolkits required.
 - **API Lifecycle Status**:
   - DirectML is currently in a servicing and maintenance phase within Microsoft's ecosystem, with active developer initiatives shifting toward the broader Windows ML runtime stack. It remains fully functional for DirectX 12 GPU acceleration.
 - **AMD NPU Reality**:
@@ -206,8 +208,8 @@ Client NPUs (e.g., Intel AI Boost) enforce deterministic, ahead-of-time (AOT) me
 In VCClient Forge's streaming pipeline, the input audio tensor dimensions passed to acoustic models are not arbitrary; they derive deterministically from active slot configurations and audio buffering rules:
 
 - **Chunk Frame Size**: $S_{\text{chunk}} = \text{chunk\_sec} \times 16000$ (UI-configurable; default `0.5s` = 8,000 samples).
-- **Crossfade Overlap**: $S_{\text{cf}} = \min(\text{chunk\_sec}, \text{DEFAULT\_CROSSFADE\_SEC}) \times 16000$ (fixed pipeline constant `0.05s` = 800 samples).
-- **SOLA Search Window**: $S_{\text{sola}} = \text{sola\_search\_frame\_sec} \times 16000$ (default `0.012s` = 192 samples).
+- **Crossfade Overlap**: $S_{\text{cf}} = \min(\text{chunk\_sec}, \text{CROSSFADE\_SEC}) \times 16000$ (fixed pipeline constant `0.05s` = 800 samples).
+- **SOLA Search Window**: $S_{\text{sola}} = \text{SOLA\_SEARCH\_FRAME\_SEC} \times 16000$ (fixed pipeline constant `0.012s` = 192 samples).
 - **Past Context Frame (EXTRA)**: $S_{\text{extra}} = \text{extra\_frame\_sec} \times 16000$ (configurable via EXTRA dropdown; default `0.08s` = 1,280 samples).
 - **Hop Alignment**: Padded to a multiple of the 160-sample hop size ($\Delta_{\text{hop}}$).
 
@@ -253,13 +255,13 @@ Executing RVC on OpenVINO GPU uncovered two compiler barriers:
 
 #### 2.3.5 Dynamic Plugin Session Factory Contract (`DeviceConfig.create_session`)
 
-When using standalone dynamically registered execution provider plugins (`onnxruntime-ep-openvino`), ONNX Runtime exhibits a subtle initialization constraint:
+When using standalone dynamically registered execution provider plugins (`onnxruntime-ep-openvino`, `onnxruntime-ep-nv-tensorrt-rtx-cu13`, `onnxruntime-ep-webgpu`), ONNX Runtime exhibits a subtle initialization constraint:
 
 - Calling `so.add_provider_for_devices([ep_device], opts)` binds the target hardware device into `SessionOptions`.
 - However, if the caller subsequently instantiates `ort.InferenceSession(model, sess_options=so, providers=providers, provider_options=provider_options)`, ONNX Runtime detects the collision, logs a `UserWarning`, and discards the `SessionOptions` provider binding.
 - Because dynamically registered plugins are not enumerated in static `ort.get_available_providers()`, `InferenceSession` evaluates the explicit provider name as unavailable, causing a **silent fallback to `CPUExecutionProvider`**.
 
-Forge resolves this across all pipeline components (`ContentVecOnnx`, `RMVPEOnnxPitchEstimator`, `FCPEOnnxPitchEstimator`, `RVCInferencerOnnxF0`, `RVCInferencerOnnxNoF0`, and `RVCPipeline`) via a centralized method on `DeviceConfig`:
+Forge resolves this across all pipeline components (`ContentvecOnnx`, `RMVPEOnnxPitchEstimator`, `FCPEOnnxPitchEstimator`, `RVCInferencerOnnxF0`, and `RVCInferencerOnnxNoF0`) via a centralized method on `DeviceConfig`:
 
 ```python
 def create_session(
@@ -267,11 +269,14 @@ def create_session(
     model_payload: str | bytes | Path,
     patch_type: str | None = None,
     so: onnxruntime.SessionOptions | None = None,
+    *,
+    target_frames: int | None = None,
+    upsample_rate: int = 400,
 ) -> tuple[onnxruntime.InferenceSession, list[str], list[dict[str, Any]]]:
     ...
 ```
 
-If `so.has_providers()` evaluates to `True`, the `providers` and `provider_options` arguments are strictly omitted from `InferenceSession(...)`, ensuring hardware acceleration remains active on the bound OpenVINO GPU or NPU device.
+If `so.has_providers()` evaluates to `True`, the `providers` and `provider_options` arguments are omitted from `InferenceSession(...)`, keeping hardware acceleration active on the bound plugin EP device.
 
 #### 2.3.6 OpenVINO GPU Operator Quirks & Workarounds (RMVPE Clip Mask Bug)
 
@@ -284,7 +289,7 @@ During end-to-end audio validation, voice conversion produced a distorted, whisp
 2. **Resolution (`patch_rmvpe_model_for_openvino`)**:
    - An in-memory graph patch utility (`backend/vcclient/device/openvino_patch.py`) scans for `Clip` nodes with `min == ""` and injects an explicit constant initializer `min = 0` (matching the dtype of `max`, `int64`).
    - Because the input to `Clip_1` is `ArgMax + 5 >= 5`, `min = 0` is mathematically unconstraining and exact.
-   - When loaded under OpenVINO GPU, `RMVPEOnnxPitchEstimator` achieves pitch estimation parity with CPU (`301.18 Hz` mean vs CPU `301.18 Hz`, max diff `< 0.002 Hz`), and end-to-end vocoder synthesis matches CPU frequency band energy within 0.8%, completely eliminating the whisper distortion.
+   - When loaded under OpenVINO GPU, `RMVPEOnnxPitchEstimator` achieves pitch estimation parity with CPU (`301.18 Hz` mean vs CPU `301.18 Hz`, max diff `< 0.002 Hz`), and end-to-end vocoder synthesis matches CPU frequency band energy within 0.8%, eliminating the whisper distortion.
 
 #### 2.3.7 Candidate Stage Combinations
 
@@ -295,11 +300,11 @@ The component timings above can guide experiments with separate analysis and syn
 Building upon the empirical telemetry, Forge formulates a streamlined, two-stage hardware dispatch hypothesis for future pipeline routing:
 
 1. **Back-End (Vocoder Synthesis / RVC)**:
-   - **Rule**: If a GPU is present, allocate to **GPU** (CUDA > OpenVINO GPU with 4D patch > DirectML); otherwise, fall back to **CPU**.
-   - **Rationale**: Neural vocoding involves high-bandwidth transposed convolutions and dilation sweeps where GPUs deliver ~36–48 ms latency. Client NPUs fail under current SRAM constraints, leaving modern SIMD CPU as the single robust fallback (~87 ms).
-2. **Front-End (Acoustic Analysis / FCPE + ContentVec)**:
+   - **Rule**: If a GPU is present, allocate to **GPU** (`TensorRT-RTX` on Ampere+ > `CUDA` > `OpenVINO GPU` with 4D patch > `DirectML` / `WebGPU`); otherwise, fall back to **CPU**.
+   - **Rationale**: Neural vocoding involves high-bandwidth transposed convolutions and dilation sweeps where GPUs deliver ~3.5–48 ms latency depending on tier. Client NPUs fail under current SRAM constraints, leaving modern SIMD CPU as the fallback (~87 ms).
+2. **Front-End (Acoustic Analysis / FCPE + ContentVec / Japanese HuBERT)**:
    - **Rule**: If a client NPU is present, allocate to **NPU** (`OpenVINO NPU`); otherwise, fall back to **CPU** (or dedicated GPU if unconstrained).
-   - **Rationale**: Acoustic front-end tasks require ~9.5 ms on NPU within a ~2–5 W silicon envelope. Offloading front-end processing to NPU completely decouples audio intonation tracking from 3D gaming/OBS GPU queues and avoids CPU thermal throttling.
+   - **Rationale**: Acoustic front-end tasks require ~9.5 ms on NPU within a ~2–5 W silicon envelope. Offloading front-end processing to NPU decouples audio intonation tracking from 3D gaming/OBS GPU queues and reduces CPU thermal load.
 
 _(Status: Working architectural design hypothesis to be validated during [inference optimization experiments](./implementation-roadmap.md#4-evaluate-inference-optimizations))._
 
@@ -412,10 +417,10 @@ These mechanisms introduce maintenance fragmentation, slow down startup, and fai
 
 ### 4.2 Target Strategy & Current Implementation: In-Band, Framework-Native Detection
 
-The `vcclient.device.providers` modules (`cuda.py`, `openvino.py`, `directml.py`, `coreml.py`, `webgpu.py`) use ONNX Runtime provider enumeration where available and retain platform-specific subprocesses for device discovery or metadata:
+The `vcclient.device.providers` modules (`tensorrt_rtx.py`, `cuda.py`, `openvino.py`, `directml.py`, `coreml.py`, `webgpu.py`) use ONNX Runtime provider enumeration where available and retain platform-specific native/subprocess queries for device discovery or metadata:
 
-1. **Provider & Device Enumeration via `ort.get_ep_devices()` (Implemented for OpenVINO and DirectML)**:
-   - OpenVINO (`openvino.py`) and DirectML (`directml.py`) query `ort.get_ep_devices()` first to enumerate accelerator devices natively via ONNX Runtime; DirectML falls back to PowerShell CIM (`Win32_VideoController`) only if `get_ep_devices()` returns no adapters. Legacy Linux `lspci` probing has been removed.
+1. **Provider & Device Enumeration via `ort.get_ep_devices()` (Implemented for TensorRT-RTX, OpenVINO, DirectML, and WebGPU)**:
+   - TensorRT-RTX (`tensorrt_rtx.py`), OpenVINO (`openvino.py`), DirectML (`directml.py`), and Linux WebGPU (`webgpu.py`, paired with direct `libvulkan.so.1` adapter inspection via `ctypes`) query `ort.get_ep_devices()` to enumerate accelerator devices natively via ONNX Runtime; DirectML falls back to PowerShell CIM (`Win32_VideoController`) only if `get_ep_devices()` returns no adapters. Legacy Linux `lspci` probing has been removed.
 2. **CUDA Provider & Device Discovery (Implemented in `cuda.py`)**:
    - CUDA availability is checked through ONNX Runtime's provider and EP-device lists. GPU discovery uses `ort.get_ep_devices()` when available and falls back to `nvidia-smi`; macOS CoreML discovery uses `system_profiler`. Catalog discovery does not execute a test graph and therefore does not establish that CUDA inference will run successfully without fallback.
 3. **CPU Feature Telemetry via NumPy (Unimplemented)**:
@@ -453,30 +458,30 @@ In the Python ONNX Runtime ecosystem, Execution Providers fall into three distin
    - Packages such as `onnxruntime`, `onnxruntime-gpu`, and `onnxruntime-directml` each distribute full, standalone builds of the C++ engine.
    - Crucially, they install into the **identical Python package namespace** (`site-packages/onnxruntime`) and overwrite the core native bindings (`_pybind_state.pyd` on Windows, `_pybind_state.so` on Linux) and engine DLLs.
    - Consequently, attempting to `pip install` both `onnxruntime-gpu` and `onnxruntime-directml` in a standard Python environment can overwrite files from the other runtime and leave an inconsistent installation. Coexistence within a single wheel is only possible through custom C++ source builds (`--use_cuda --use_dml`), which imposes an unsustainable CI and maintenance burden that violates Forge's philosophy (_"Less code and less documentation is the ultimate virtue"_).
-2. **Out-of-Tree Modular Plugins (Cleanly Composable)**:
-   - In contrast, packages like `onnxruntime-ep-openvino` are engineered as official, modular out-of-tree plugins.
-   - The plugin installs into its own dedicated namespace and dynamically registers its Level Zero / oneDNN execution provider into the host ONNX Runtime session at runtime.
-   - This allows OpenVINO to register with the compatible host runtime used in the respective edition, **either** `onnxruntime-directml` (in Standard editions) or `onnxruntime-gpu` (in CUDA editions) using official PyPI wheels without binary collisions or custom builds.
+2. **Out-of-Tree Modular Plugins (Composable)**:
+   - In contrast, packages like `onnxruntime-ep-openvino`, `onnxruntime-ep-nv-tensorrt-rtx-cu13`, and `onnxruntime-ep-webgpu` are engineered as official, modular out-of-tree plugins.
+   - Each plugin installs into its own dedicated namespace and dynamically registers its execution provider into the host ONNX Runtime session at runtime via `register_execution_provider_library`.
+   - This allows plugins to register with the compatible host runtime used in the respective edition (`onnxruntime-directml` / `onnxruntime` in `standard` editions, or `onnxruntime-gpu` in `nvidia` editions) using official PyPI wheels without binary collisions or custom builds.
 3. **Unpackaged Execution Providers (Excluded from Baseline)**:
    - Execution providers that lack official pre-compiled PyPI wheels—such as `ACLExecutionProvider` (Arm Compute Library)—require local source compilation and manual C++ dependency linking.
    - In strict adherence to Forge's core principle of leveraging existing upstream ecosystems and minimizing self-maintained toolchains, unpackaged EPs are excluded from baseline distributions. Expansion to new hardware backends is strictly gated on the upstream availability of official plugin wheels.
 
 ### 5.3 Platform Baselines
 
-Forge uses separate `standard` and `cuda` builds. The Windows standard build uses the DirectML ONNX Runtime wheel; CUDA builds use the GPU wheel. OpenVINO is packaged as a plugin for Windows and Linux x64, and the WebGPU plugin is included in both Linux editions on x64 and ARM64. Linux WebGPU is experimental and requires a working Vulkan driver and system loader. macOS uses the CoreML provider in the Apple Silicon build.
+Forge uses separate `standard` and `nvidia` builds (named `cuda` before `v2.0.78-forge.0.5.0`). The Windows `standard` build uses the DirectML ONNX Runtime wheel; `nvidia` builds use `onnxruntime-gpu` together with the `onnxruntime-ep-nv-tensorrt-rtx-cu13` plugin. OpenVINO (`onnxruntime-ep-openvino`) is packaged as a plugin for Windows and Linux x64, and the WebGPU plugin (`onnxruntime-ep-webgpu`) is included in both Linux editions on x64 and ARM64. Linux WebGPU is experimental and requires a working Vulkan driver and system loader (`libvulkan.so.1`). macOS uses the CoreML provider in the Apple Silicon build.
 
 ### 5.4 Consolidated Production Edition Matrix
 
-Forge organizes distribution packages into a clean, hierarchical matrix across OS, architecture, and compute tier (`<os>-<architecture>-<edition>`):
+Forge organizes distribution packages into a matrix across OS, architecture, and compute tier (`<os>-<architecture>-<edition>`):
 
-| OS          | Architecture | Edition    | Bundled Execution Providers   | Intended Hardware                                                                           | Package Name Example   |
-| :---------- | :----------- | :--------- | :---------------------------- | :------------------------------------------------------------------------------------------ | :--------------------- |
-| **Windows** | `x64`        | `standard` | `OpenVINO`, `DirectML`, `CPU` | Non-NVIDIA systems (AMD Radeon/Ryzen, Intel Arc/Core/Ultra, CPU-only) & NVIDIA DML fallback | `win-x64-standard`     |
-| **Windows** | `x64`        | `cuda`     | **`CUDA`**, `OpenVINO`, `CPU` | NVIDIA hardware (GeForce / RTX desktops & hybrid laptops)                                   | `win-x64-cuda`         |
-| **Linux**   | `x64`        | `standard` | `OpenVINO`, `WebGPU`, `CPU`   | AMD / Intel GPUs and CPU-only systems                             | `linux-x64-standard`   |
-| **Linux**   | `x64`        | `cuda`     | **`CUDA`**, `OpenVINO`, `WebGPU`, `CPU` | NVIDIA hardware (desktop and server workstations)                                           | `linux-x64-cuda`       |
-| **Linux**   | `arm64`      | `standard` | `WebGPU`, `CPU`            | ARM64 systems with Vulkan-capable GPUs or CPU inference                                       | `linux-arm64-standard` |
-| **Linux**   | `arm64`      | `cuda`     | **`CUDA`**, `WebGPU`, `CPU` | NVIDIA hardware (e.g. DGX Spark)                               | `linux-arm64-cuda`     |
-| **macOS**   | `arm64`      | `standard` | `CoreML`, `CPU` (NEON)        | Apple Silicon (M1/M2/M3/M4: ANE + Metal GPU)                                                | `mac-arm64-standard`   |
+| OS          | Architecture | Edition    | Bundled Execution Providers                              | Intended Hardware                                                                           | Package Name Example     |
+| :---------- | :----------- | :--------- | :------------------------------------------------------- | :------------------------------------------------------------------------------------------ | :----------------------- |
+| **Windows** | `x64`        | `standard` | `OpenVINO`, `DirectML`, `CPU`                            | Non-NVIDIA systems (AMD Radeon/Ryzen, Intel Arc/Core/Ultra, CPU-only) & legacy NVIDIA DML   | `win-x64-standard`       |
+| **Windows** | `x64`        | `nvidia`   | **`TensorRT-RTX`**, **`CUDA`**, `OpenVINO`, `CPU`        | NVIDIA hardware (RTX 30+ via TensorRT-RTX, RTX 20 / GTX 16 Turing via CUDA; driver R580+)   | `win-x64-nvidia`         |
+| **Linux**   | `x64`        | `standard` | `OpenVINO`, `WebGPU`, `CPU`                              | AMD / Intel GPUs and CPU-only systems                                                       | `linux-x64-standard`     |
+| **Linux**   | `x64`        | `nvidia`   | **`TensorRT-RTX`**, **`CUDA`**, `OpenVINO`, `WebGPU`, `CPU` | NVIDIA hardware (desktop and server workstations; driver R580+)                          | `linux-x64-nvidia`       |
+| **Linux**   | `arm64`      | `standard` | `WebGPU`, `CPU`                                          | ARM64 systems with Vulkan-capable GPUs or CPU inference                                     | `linux-arm64-standard`   |
+| **Linux**   | `arm64`      | `nvidia`   | **`TensorRT-RTX`**, **`CUDA`**, `WebGPU`, `CPU`          | NVIDIA ARM64 hardware (e.g. DGX Spark / GB10; driver R580+)                                 | `linux-arm64-nvidia`     |
+| **macOS**   | `arm64`      | `standard` | `CoreML`, `CPU` (NEON)                                   | Apple Silicon (M-series: ANE + Metal GPU)                                                   | `mac-arm64-standard`     |
 
-The table describes what the build includes. Device discovery and execution depend on the host driver and model. The selected compute target applies to the inference pipeline as a whole. Availability of both CUDA and OpenVINO in the same package allows switching targets; per-stage CPU/NPU preparation and GPU synthesis remain [experiments](./implementation-roadmap.md#4-evaluate-inference-optimizations).
+The table describes what each build includes. Device discovery and execution depend on the host driver and model. The selected compute target applies to the inference pipeline as a whole. Availability of multiple providers in the same package allows switching targets; per-stage CPU/NPU preparation and GPU synthesis remain [experiments](./implementation-roadmap.md#4-evaluate-inference-optimizations).
