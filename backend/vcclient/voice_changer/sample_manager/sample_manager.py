@@ -1,4 +1,5 @@
 import math
+import os
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
@@ -133,7 +134,9 @@ def download_initial_samples(callback: Callable[[list[SampleDownloadStatus]], No
             flush=True,
         )
     except FileNotFoundError:
-        question = input("Do you want to download the initial samples? (Y/n): ")
+        question = "y"
+        if os.environ.get("CI", "false").lower() == "false":
+            question = input("Do you want to download the initial samples? (Y/n): ")
         if question.strip().lower() == "n":
             with open("./NO_DOWNLOAD_SAMPLES", "w+") as f:
                 f.write("1")
