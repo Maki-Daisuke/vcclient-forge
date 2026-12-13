@@ -10,6 +10,12 @@
 
 <section class="settings-section">
   <div class="filter-heading">
+    <h3>{ui.t('forge.rnnoise_suppression')}</h3>
+    <CheckField label={ui.t('forge.enable')} ariaLabel={ui.t('forge.enable_rnnoise_suppression')}
+      checked={settings?.noiseSuppressionEnabled ?? null}
+      disabled={!session.canAdjustNoiseGate} onchange={value => session.setNoiseSuppressionEnabled(value)} />
+  </div>
+  <div class="filter-heading">
     <h3>{ui.t('common.settings_dialog.noise_gate')}</h3>
     <CheckField label={ui.t('forge.enable')} ariaLabel={ui.t('forge.enable_noise_gate')}
       checked={settings?.noiseGate == null ? null : settings.noiseGate > -100}

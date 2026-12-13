@@ -23,6 +23,8 @@ NVIDIA_CUDA_PACKAGES = (
     "nvidia.cu13",
 )
 NVIDIA_BINARY_PATTERNS = ("*.dll", "*.dylib", "lib*.so", "lib*.so.*")
+PYRNNOISE_BINARY_NAMES = ("rnnoise.dll", "librnnoise.dylib", "librnnoise.so")
+PYRNNOISE_EXCLUDED_MODULES = ("pyrnnoise", "audiolab", "av", "matplotlib")
 
 
 def requires_nvidia_wheel_binaries(edition: str) -> bool:
@@ -64,6 +66,21 @@ def collect_nvidia_binary_args(runtime_dir: Path) -> list[str]:
     args: list[str] = []
     for src, dest in dict.fromkeys(found):
         args.extend(["--add-binary", f"{src}:{dest}"])
+    return args
+
+
+def collect_pyrnnoise_binary_args(runtime_dir: Path) -> list[str]:
+    found: list[str] = []
+    for pyrnnoise_dir in sorted(runtime_dir.rglob("site-packages/pyrnnoise")):
+        if not pyrnnoise_dir.is_dir():
+            continue
+        for name in PYRNNOISE_BINARY_NAMES:
+            candidate = pyrnnoise_dir / name
+            if candidate.is_file() or candidate.is_symlink():
+                found.append(str(candidate))
+    args: list[str] = []
+    for src in dict.fromkeys(found):
+        args.extend(["--add-binary", f"{src}:pyrnnoise"])
     return args
 
 
@@ -185,6 +202,9 @@ def freeze_backend(edition: str, python_version: str = "3.14") -> Path:
         "--hidden-import",
         "vcclient.voice_changer.slot_manager.onnx_exporter",
     ]
+    for excluded in PYRNNOISE_EXCLUDED_MODULES:
+        freeze_command.extend(["--exclude-module", excluded])
+    freeze_command.extend(collect_pyrnnoise_binary_args(runtime_dir))
     if requires_nvidia_wheel_binaries(edition):
         for package in ("nvidia.cu13", "nvidia.cudnn"):
             freeze_command.extend(

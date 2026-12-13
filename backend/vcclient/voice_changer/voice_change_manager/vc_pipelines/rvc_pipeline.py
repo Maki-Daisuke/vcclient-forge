@@ -31,11 +31,13 @@ from ...voice_changer_const import (
 from ..embedders.embedder_manager import EmbedderManager
 from ..inferencer.inferencer_manager import InferencerManager
 from ..inferencer.rvc_inferencer import RVCInferencer
+from ..noise_gate import (
+    has_noise_gate_onset,
+    update_noise_gate_state,
+)
 from ..pitch_estimator.pitch_estimator_manager import PitchEstimatorManager
 from .vc_pipeline import VCPipeline
 
-NOISE_GATE_HOLD_SEC = 0.2
-NOISE_GATE_ATTACK_WINDOW_SEC = 0.01
 EMBEDDER_HOP_SAMPLES = 320
 FAISS_TUNING_REPETITIONS = 3
 
@@ -374,36 +376,18 @@ class RVCPipeline(VCPipeline):
         )
 
     def _update_noise_gate(self, vol_db: float, threshold_db: float, sample_count: int) -> None:
-        if threshold_db <= -100.0:
-            self.is_gate_open = True
-            self.noise_gate_below_threshold_samples = 0
-        elif not self.is_gate_open:
-            if vol_db >= threshold_db:
-                self.is_gate_open = True
-                self.noise_gate_below_threshold_samples = 0
-        elif vol_db < threshold_db - 5.0:
-            hold_samples = round(NOISE_GATE_HOLD_SEC * self.get_input_sample_rate())
-            if self.noise_gate_below_threshold_samples >= hold_samples:
-                self.is_gate_open = False
-                self.noise_gate_below_threshold_samples = 0
-            else:
-                self.noise_gate_below_threshold_samples += sample_count
-        else:
-            self.noise_gate_below_threshold_samples = 0
+        self.is_gate_open, self.noise_gate_below_threshold_samples = update_noise_gate_state(
+            vol_db,
+            threshold_db,
+            sample_count,
+            self.get_input_sample_rate(),
+            is_gate_open=self.is_gate_open,
+            below_threshold_samples=self.noise_gate_below_threshold_samples,
+        )
 
     def _has_input_onset(self, samples: np.ndarray, threshold_db: float) -> bool:
         """Check short RMS windows through the newest input, including the crossfade region."""
-        window = round(NOISE_GATE_ATTACK_WINDOW_SEC * self.get_input_sample_rate())
-        full_size = samples.size // window * window
-        threshold_power = 10 ** (threshold_db / 10)
-        if full_size:
-            blocks = samples[:full_size].reshape(-1, window)
-            if np.any(np.mean(np.square(blocks), axis=1) >= threshold_power):
-                return True
-        if full_size < samples.size:
-            # Overlap the last window so a short remainder cannot trigger on a single sample.
-            return bool(np.mean(np.square(samples[-window:])) >= threshold_power)
-        return False
+        return has_noise_gate_onset(samples, threshold_db, self.get_input_sample_rate())
 
     def run(self, audio: np.ndarray, real_crossfade_sec: float) -> np.ndarray:
         if not isinstance(audio, np.ndarray):

@@ -32,6 +32,8 @@ from ..voice_changer_const import (
     PitchEstimatorType,
 )
 from .crossfade_processor import CrossfadeProcessor
+from .noise_gate import evaluate_chunk_noise_gate
+from .rnnoise_processor import RnnoiseProcessor
 from .vc_pipelines.pipeline_manager import PipelineManager
 from .vc_pipelines.rvc_pipeline import RVCPipeline
 from .vc_pipelines.vc_pipeline import VCPipeline
@@ -44,6 +46,8 @@ class VoiceChanger(EventEmitter):
 
     vc_info: VoiceChangerInformation
     crossfade_processor: CrossfadeProcessor
+    rnnoise_processor: RnnoiseProcessor
+    _rnnoise_active: bool
     bulk_process: threading.Thread | None
     vc_pipeline: VCPipeline | None
     output_record: list[np.ndarray]
@@ -64,6 +68,10 @@ class VoiceChanger(EventEmitter):
     ab: np.ndarray
     _active_snapshot: Any
     _filter_coeffs: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None
+    _filter_coeffs_key: tuple[int, float, float] | None
+    _passthrough_gate_active: bool
+    _passthrough_gate_open: bool
+    _passthrough_gate_below_samples: int
 
     @classmethod
     def peek_instance(cls) -> VoiceChanger | None:
@@ -99,14 +107,20 @@ class VoiceChanger(EventEmitter):
     def initialize(self) -> None:
         self.vc_info = VoiceChangerInformation()
         self.crossfade_processor = CrossfadeProcessor()
+        self.rnnoise_processor = RnnoiseProcessor()
+        self._rnnoise_active = False
         self.bulk_process = None
         self.vc_pipeline = None
         self._active_snapshot = None
         self._filter_coeffs = None
+        self._filter_coeffs_key = None
         self.output_record = []
         self.resampler_in = sr.Resampler("sinc_best", channels=1)
         self.resampler_out = sr.Resampler("sinc_best", channels=1)
         self.resampler_monitor = sr.Resampler("sinc_best", channels=1)
+        self._passthrough_gate_active = False
+        self._passthrough_gate_open = True
+        self._passthrough_gate_below_samples = 0
 
     def _require_pipeline(self) -> VCPipeline:
         if self.vc_pipeline is None:
@@ -306,10 +320,20 @@ class VoiceChanger(EventEmitter):
             self.input_sample_rate, conf.high_pass_filter_cutoff, conf.low_pass_filter_cutoff
         )
         self._filter_coeffs = coeffs
+        self._filter_coeffs_key = (
+            self.input_sample_rate,
+            float(conf.high_pass_filter_cutoff),
+            float(conf.low_pass_filter_cutoff),
+        )
         (self.bh, self.ah, self.bl, self.al, self.bb, self.ab) = coeffs
 
     def reset_client_stream_buffers(self) -> None:
         self.waveform_rest = np.array([], dtype=np.float32)
+        self.rnnoise_processor.reset()
+        self._rnnoise_active = False
+        self._passthrough_gate_active = False
+        self._passthrough_gate_open = True
+        self._passthrough_gate_below_samples = 0
         for queue_obj in (
             self.convert_chunk_bulk_queue_in,
             self.convert_chunk_bulk_queue_out,
@@ -352,6 +376,7 @@ class VoiceChanger(EventEmitter):
         self.vc_info.high_pass_filter_cutoff = snapshot.high_pass_filter_cutoff
         self.vc_info.enable_low_pass_filter = snapshot.enable_low_pass_filter
         self.vc_info.low_pass_filter_cutoff = snapshot.low_pass_filter_cutoff
+        self.vc_info.enable_noise_suppression = snapshot.enable_noise_suppression
         self._set_io_sample_rate()
         coeffs = self._compute_filter_coeffs(
             self.input_sample_rate,
@@ -359,9 +384,16 @@ class VoiceChanger(EventEmitter):
             snapshot.low_pass_filter_cutoff,
         )
         self._filter_coeffs = coeffs
+        self._filter_coeffs_key = (
+            self.input_sample_rate,
+            float(snapshot.high_pass_filter_cutoff),
+            float(snapshot.low_pass_filter_cutoff),
+        )
         (self.bh, self.ah, self.bl, self.al, self.bb, self.ab) = coeffs
         self.crossfade_processor = CrossfadeProcessor()
         self.reset_client_stream_buffers()
+        if snapshot.enable_noise_suppression:
+            self.rnnoise_processor.ensure_loaded()
         self.vc_info.pipeline_info = pipeline.get_pipeline_info()
         self._active_snapshot = snapshot
 
@@ -379,11 +411,19 @@ class VoiceChanger(EventEmitter):
                 snapshot.low_pass_filter_cutoff,
             )
             self._filter_coeffs = coeffs
+            self._filter_coeffs_key = (
+                self.input_sample_rate,
+                float(snapshot.high_pass_filter_cutoff),
+                float(snapshot.low_pass_filter_cutoff),
+            )
             (self.bh, self.ah, self.bl, self.al, self.bb, self.ab) = coeffs
+        if snapshot.enable_noise_suppression:
+            self.rnnoise_processor.ensure_loaded()
         self.vc_info.enable_high_pass_filter = snapshot.enable_high_pass_filter
         self.vc_info.high_pass_filter_cutoff = snapshot.high_pass_filter_cutoff
         self.vc_info.enable_low_pass_filter = snapshot.enable_low_pass_filter
         self.vc_info.low_pass_filter_cutoff = snapshot.low_pass_filter_cutoff
+        self.vc_info.enable_noise_suppression = snapshot.enable_noise_suppression
         self._active_snapshot = snapshot
         if snapshot.recording and not self.vc_info.recording_start_flag:
             self.start_recording()
@@ -395,6 +435,7 @@ class VoiceChanger(EventEmitter):
 
     def _check_and_update_filter(self) -> None:
         conf = ConfigurationManager.get_instance().get_voice_changer_configuration()
+        self.vc_info.enable_noise_suppression = conf.enable_noise_suppression
         if (
             self.vc_info.enable_high_pass_filter != conf.enable_high_pass_filter
             or self.vc_info.high_pass_filter_cutoff != conf.high_pass_filter_cutoff
@@ -651,6 +692,46 @@ class VoiceChanger(EventEmitter):
         (output, monitor) = self._convert_chunk(waveform)
         return (output, monitor)
 
+    def _get_effective_input_sample_rate(self, conf: Any | None = None) -> int:
+        sr_attr = getattr(self, "input_sample_rate", -1)
+        if isinstance(sr_attr, int) and sr_attr > 0:
+            return sr_attr
+        if conf is not None:
+            conf_sr = getattr(conf, "input_sample_rate", -1)
+            if isinstance(conf_sr, int) and conf_sr > 0:
+                return conf_sr
+        return 48000
+
+    def _apply_input_filters(
+        self,
+        waveform: np.ndarray,
+        *,
+        input_sample_rate: int,
+        enable_high_pass: bool,
+        high_cutoff: float,
+        enable_low_pass: bool,
+        low_cutoff: float,
+    ) -> np.ndarray:
+        if not enable_high_pass and not enable_low_pass:
+            return waveform
+        try:
+            key = (input_sample_rate, float(high_cutoff), float(low_cutoff))
+            coeffs = getattr(self, "_filter_coeffs", None)
+            if coeffs is None or getattr(self, "_filter_coeffs_key", None) != key:
+                coeffs = self._compute_filter_coeffs(input_sample_rate, high_cutoff, low_cutoff)
+                self._filter_coeffs = coeffs
+                self._filter_coeffs_key = key
+                (self.bh, self.ah, self.bl, self.al, self.bb, self.ab) = coeffs
+            bh, ah, bl, al, bb, ab = coeffs
+            if enable_high_pass and enable_low_pass:
+                return np.asarray(signal.filtfilt(bb, ab, waveform), dtype=np.float32)
+            if enable_high_pass:
+                return np.asarray(signal.filtfilt(bh, ah, waveform), dtype=np.float32)
+            return np.asarray(signal.filtfilt(bl, al, waveform), dtype=np.float32)
+        except Exception as e:
+            logger.warning("Failed to filter_in(ignored): %s", e)
+            return waveform
+
     def _convert_chunk(self, waveform: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
         """Convert waveform.
 
@@ -662,24 +743,76 @@ class VoiceChanger(EventEmitter):
             np.ndarray: converted waveform for monitor. int16 or float32. shape: (n,)
         """
         snap = getattr(self, "_active_snapshot", None)
-        if snap is not None:
-            pass_through = snap.pass_through
-            enable_high_pass_filter = snap.enable_high_pass_filter
-            enable_low_pass_filter = snap.enable_low_pass_filter
-        else:
-            conf = ConfigurationManager.get_instance().get_voice_changer_configuration()
-            pass_through = conf.pass_through
-            enable_high_pass_filter = conf.enable_high_pass_filter
-            enable_low_pass_filter = conf.enable_low_pass_filter
+        conf = None if snap is not None else ConfigurationManager.get_instance().get_voice_changer_configuration()
+        source = snap if snap is not None else conf
+        assert source is not None
+        pass_through = bool(source.pass_through)
+        enable_noise_suppression = bool(source.enable_noise_suppression)
+        enable_high_pass_filter = bool(source.enable_high_pass_filter)
+        high_pass_cutoff = float(source.high_pass_filter_cutoff)
+        enable_low_pass_filter = bool(source.enable_low_pass_filter)
+        low_pass_cutoff = float(source.low_pass_filter_cutoff)
+        noise_gate = float(source.noise_gate)
+        input_sr = self._get_effective_input_sample_rate(conf)
 
-        if pass_through is True or getattr(self, "vc_pipeline", None) is None:
-            waveform_out = self._exec_resample_pass_through_in_out(waveform)
+        input_data_type = waveform.dtype
+        float_waveform = (
+            waveform.astype(np.float32) / 32768.0
+            if input_data_type == np.int16
+            else waveform.astype(np.float32, copy=False)
+        )
+
+        if enable_noise_suppression:
+            if not hasattr(self, "rnnoise_processor"):
+                self.rnnoise_processor = RnnoiseProcessor()
+            self._rnnoise_active = True
+            float_waveform = self.rnnoise_processor.process(float_waveform, input_sr)
+        elif getattr(self, "_rnnoise_active", False):
+            self._rnnoise_active = False
+            if hasattr(self, "rnnoise_processor"):
+                self.rnnoise_processor.reset()
+
+        filtered_waveform = self._apply_input_filters(
+            float_waveform,
+            input_sample_rate=input_sr,
+            enable_high_pass=enable_high_pass_filter,
+            high_cutoff=high_pass_cutoff,
+            enable_low_pass=enable_low_pass_filter,
+            low_cutoff=low_pass_cutoff,
+        )
+
+        if pass_through or getattr(self, "vc_pipeline", None) is None:
+            if not getattr(self, "_passthrough_gate_active", False):
+                self._passthrough_gate_active = True
+                self._passthrough_gate_open = True
+                self._passthrough_gate_below_samples = 0
+            gate_open, below_samples = evaluate_chunk_noise_gate(
+                filtered_waveform,
+                noise_gate,
+                input_sr,
+                is_gate_open=getattr(self, "_passthrough_gate_open", True),
+                below_threshold_samples=getattr(self, "_passthrough_gate_below_samples", 0),
+            )
+            self._passthrough_gate_open = gate_open
+            self._passthrough_gate_below_samples = below_samples
+            gated_waveform = filtered_waveform if gate_open else np.zeros_like(filtered_waveform)
+            passthrough_input = (
+                np.clip(gated_waveform * 32768.0, -32768.0, 32767.0).astype(np.int16)
+                if input_data_type == np.int16
+                else gated_waveform
+            )
+            waveform_out = self._exec_resample_pass_through_in_out(passthrough_input)
             if self.vc_info.recording_start_flag is True:
-                self.output_record.append(waveform_out / 32768 if waveform.dtype == np.int16 else waveform_out)
+                self.output_record.append(waveform_out / 32768 if input_data_type == np.int16 else waveform_out)
             if self.vc_info.monitor_enabled is True:
-                waveform_monitor = self._exec_resample_pass_through_in_monitor(waveform)
+                waveform_monitor = self._exec_resample_pass_through_in_monitor(passthrough_input)
                 return (waveform_out, waveform_monitor)
             return (waveform_out, None)
+
+        if getattr(self, "_passthrough_gate_active", False):
+            self._passthrough_gate_active = False
+            self._passthrough_gate_open = True
+            self._passthrough_gate_below_samples = 0
 
         pipeline = self._require_pipeline()
         vc_chunk_sec = pipeline.get_chunk_sec()
@@ -690,37 +823,12 @@ class VoiceChanger(EventEmitter):
         input_size = int(self.vc_info.vc_input_sample_rate * vc_chunk_sec)
         output_size = int(self.vc_info.vc_output_sample_rate * vc_chunk_sec)
 
-        input_data_type = waveform.dtype
-        if vc_input_bitdepth == np.int16 and waveform.dtype != np.int16:
-            waveform = (waveform * 32768).astype(np.int16)
-        elif vc_input_bitdepth == np.float32 and waveform.dtype != np.float32:
-            waveform = (waveform / 32768).astype(np.float32)
-
-        coeffs = getattr(self, "_filter_coeffs", None)
-        try:
-            if snap is not None and coeffs is not None:
-                bh, ah, bl, al, bb, ab = coeffs
-                if enable_high_pass_filter is True and enable_low_pass_filter is True:
-                    filtered_waveform = signal.filtfilt(bb, ab, waveform)
-                elif enable_high_pass_filter is True:
-                    filtered_waveform = signal.filtfilt(bh, ah, waveform)
-                elif enable_low_pass_filter is True:
-                    filtered_waveform = signal.filtfilt(bl, al, waveform)
-                else:
-                    filtered_waveform = waveform
-            elif enable_high_pass_filter is True and enable_low_pass_filter is True:
-                filtered_waveform = self._exec_filter_in_band_pass(waveform)
-            elif enable_high_pass_filter is True:
-                filtered_waveform = self._exec_filter_in_high_pass(waveform)
-            elif enable_low_pass_filter is True:
-                filtered_waveform = self._exec_filter_in_low_pass(waveform)
-            else:
-                filtered_waveform = waveform
-        except Exception as e:
-            logger.warning("Failed to filter_in(ignored): %s", e)
-            filtered_waveform = waveform
-
-        resampled_waveform = self._exec_resample_in(filtered_waveform)
+        pipeline_input = (
+            np.clip(filtered_waveform * 32768.0, -32768.0, 32767.0).astype(np.int16)
+            if vc_input_bitdepth == np.int16
+            else filtered_waveform
+        )
+        resampled_waveform = self._exec_resample_in(pipeline_input)
         if resampled_waveform.shape[0] < input_size:
             original_shape = resampled_waveform.shape
             resampled_waveform = np.concatenate(
@@ -772,4 +880,6 @@ class VoiceChanger(EventEmitter):
         if self.vc_info.bulk_process_start_flag is True:
             logger.info("bulk_process is stopping.")
             self.stop_convert_chunk_bulk()
+        if hasattr(self, "rnnoise_processor"):
+            self.rnnoise_processor.close()
         logger.info("VoiceChanger is deleted.")

@@ -88,6 +88,7 @@ function buildSessionPayload(
   const highPassCutoff = overrides.highPassCutoff ?? base.highPassCutoff;
   const lowPassEnabled = overrides.lowPassEnabled ?? base.lowPassEnabled;
   const lowPassCutoff = overrides.lowPassCutoff ?? base.lowPassCutoff;
+  const noiseSuppressionEnabled = overrides.noiseSuppressionEnabled ?? base.noiseSuppressionEnabled;
   const noiseGate = overrides.noiseGate ?? base.noiseGate;
   const perfEnabled = overrides.performanceMonitorEnabled ?? base.performanceMonitorEnabled;
   const procEnabled = overrides.processAnalysisEnabled ?? base.processAnalysisEnabled;
@@ -107,6 +108,7 @@ function buildSessionPayload(
     || highPassCutoff === null
     || lowPassEnabled === null
     || lowPassCutoff === null
+    || noiseSuppressionEnabled === null
     || noiseGate === null
     || perfEnabled === null
     || procEnabled === null
@@ -144,6 +146,7 @@ function buildSessionPayload(
     high_pass_filter_cutoff: highPassCutoff,
     enable_low_pass_filter: lowPassEnabled,
     low_pass_filter_cutoff: lowPassCutoff,
+    enable_noise_suppression: noiseSuppressionEnabled,
     noise_gate: noiseGate,
     pass_through: overrides.passThrough ?? base.passThrough ?? false,
     recording,
@@ -484,6 +487,17 @@ export class NativeSession {
     if (!this.canAdjustNoiseGate || current == null || enabled === (current > -100)) return;
     if (!enabled && current > -100) this.lastEnabledNoiseGate = current;
     this.edit({ noiseGate: enabled ? this.lastEnabledNoiseGate : -100 }, true);
+  }
+
+  setNoiseSuppressionEnabled(enabled: boolean) {
+    if (
+      !this.canAdjustNoiseGate
+      || this.settings?.noiseSuppressionEnabled == null
+      || this.settings.noiseSuppressionEnabled === enabled
+    ) {
+      return;
+    }
+    this.edit({ noiseSuppressionEnabled: enabled }, true);
   }
 
   get realtimeDisplayEnabled(): boolean | null {

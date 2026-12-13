@@ -37,8 +37,10 @@ def recorder(tmp_path, monkeypatch):
     monkeypatch.setattr(vc, "_exec_resample_pass_through_in_out", lambda waveform: waveform)
     monkeypatch.setattr(vc, "_exec_resample_pass_through_in_monitor", lambda waveform: waveform)
     conf = ConfigurationManager.get_instance().get_voice_changer_configuration()
+    monkeypatch.setattr(conf, "enable_noise_suppression", False)
     monkeypatch.setattr(conf, "enable_high_pass_filter", False)
     monkeypatch.setattr(conf, "enable_low_pass_filter", False)
+    monkeypatch.setattr(conf, "noise_gate", -100.0)
     return vc, conf, tmp_path
 
 

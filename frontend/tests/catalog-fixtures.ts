@@ -78,6 +78,7 @@ export const configuration = {
   high_pass_filter_cutoff: 140,
   enable_low_pass_filter: false,
   low_pass_filter_cutoff: 9500,
+  enable_noise_suppression: false,
   noise_gate: -55,
   enable_performance_monitor: true,
   realtime_process_status_enabled: false,

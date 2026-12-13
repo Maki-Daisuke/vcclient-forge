@@ -54,6 +54,7 @@ export interface ConfigurationSnapshot {
   highPassCutoff: number | null;
   lowPassEnabled: boolean | null;
   lowPassCutoff: number | null;
+  noiseSuppressionEnabled: boolean | null;
   noiseGate: number | null;
   extraSeconds: number | null;
   ioAnalysisEnabled: boolean | null;
@@ -102,6 +103,7 @@ export interface ConfigurationEdits {
   performanceMonitorEnabled?: boolean;
   inputGain?: number;
   outputGain?: number;
+  noiseSuppressionEnabled?: boolean;
   noiseGate?: number;
   highPassEnabled?: boolean;
   lowPassEnabled?: boolean;
@@ -158,6 +160,7 @@ export interface SessionSnapshotPayload {
   high_pass_filter_cutoff: number;
   enable_low_pass_filter: boolean;
   low_pass_filter_cutoff: number;
+  enable_noise_suppression: boolean;
   noise_gate: number;
   pass_through: boolean;
   recording: boolean;
