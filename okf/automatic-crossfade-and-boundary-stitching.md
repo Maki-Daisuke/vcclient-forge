@@ -30,19 +30,17 @@ When converting real-time streaming audio chunk-by-chunk, each chunk is synthesi
 
 Rather than performing a crossfade at a fixed offset—which causes destructive interference when harmonics are out of phase—`CrossfadeProcessor.apply` searches for an alignment offset $\Delta \in [0, S_{\text{sola}}]$ (where $S_{\text{sola}}$ corresponds to `SOLA_SEARCH_FRAME_SEC = 0.012` s = 12 ms).
 
-At the end of chunk $k-1$, the processor extracts the trailing $L$ samples (`crossfade_size`) immediately following the emitted chunk and pre-multiplies them by a raised-cosine fade-out window to form `prev_rest_buffer`:
+At the end of chunk $k-1$, `CrossfadeProcessor.apply` extracts the trailing $L$ samples (`crossfade_size`) immediately following the emitted chunk and stores the unwindowed waveform $y_{k-1}(n)$ in `prev_rest_buffer`.
 
-$$\tilde{y}_{k-1}(n) = y_{k-1}(n) \cdot \cos^2\left(\frac{n}{L} \frac{\pi}{2}\right), \quad 0 \le n < L$$
+When chunk $k$ arrives (`audio_with_overlap_buffer`, denoted $x_k$), `CrossfadeProcessor.apply` evaluates the cross-correlation score against the unwindowed `prev_rest_buffer` across the search window using 1D valid convolution (`np.convolve`):
 
-When chunk $k$ arrives (`audio_with_overlap_buffer`, denoted $x_k$), `CrossfadeProcessor.apply` evaluates the cross-correlation score across the search window using 1D valid convolution (`np.convolve`):
+$$R(\Delta) = \frac{\sum_{n=0}^{L-1} x_k(n + \Delta) \cdot y_{k-1}(n)}{\sqrt{\sum_{n=0}^{L-1} x_k^2(n + \Delta) + \epsilon}}, \quad 0 \le \Delta \le S_{\text{sola}}$$
 
-$$R(\Delta) = \frac{\sum_{n=0}^{L-1} x_k(n + \Delta) \cdot \tilde{y}_{k-1}(n)}{\sqrt{\sum_{n=0}^{L-1} x_k^2(n + \Delta) + \epsilon}}, \quad 0 \le \Delta \le S_{\text{sola}}$$
+where $\epsilon = 0.001$ prevents division by zero during silence. Using the unwindowed $y_{k-1}(n)$ matches the uniform energy window in the denominator and avoids envelope-induced offset bias. Because the energy of $y_{k-1}$ is constant with respect to the candidate shift $\Delta$, omitting $\sum y_{k-1}^2(n)$ from the denominator preserves $\Delta_{\text{opt}} = \arg\max_{\Delta} R(\Delta)$ without redundant computation.
 
-where $\epsilon = 0.001$ prevents division by zero during silence. Because the energy of $\tilde{y}_{k-1}$ is constant with respect to the candidate shift $\Delta$, omitting $\sum \tilde{y}_{k-1}^2(n)$ from the denominator preserves $\Delta_{\text{opt}} = \arg\max_{\Delta} R(\Delta)$ without redundant computation.
+Once $\Delta_{\text{opt}}$ is selected, the current chunk is sliced from $\Delta_{\text{opt}}$ and blended with `prev_rest_buffer` over the first $L$ samples using both complementary raised-cosine windows (`np_cur_strength` and `np_prev_strength`) at overlap-add blending time:
 
-Once $\Delta_{\text{opt}}$ is selected, the current chunk is sliced from $\Delta_{\text{opt}}$ and blended with `prev_rest_buffer` over the first $L$ samples using the complementary fade-in window (`np_cur_strength`):
-
-$$y_{\text{out}}(n) = x_k(n + \Delta_{\text{opt}}) \cdot \cos^2\left(\left(1 - \frac{n}{L}\right)\frac{\pi}{2}\right) + \tilde{y}_{k-1}(n), \quad 0 \le n < L$$
+$$y_{\text{out}}(n) = x_k(n + \Delta_{\text{opt}}) \cdot \cos^2\left(\left(1 - \frac{n}{L}\right)\frac{\pi}{2}\right) + y_{k-1}(n) \cdot \cos^2\left(\frac{n}{L}\frac{\pi}{2}\right), \quad 0 \le n < L$$
 
 Since $\cos^2(\theta) + \cos^2\left(\frac{\pi}{2} - \theta\right) = 1$, in-phase signals maintain constant amplitude across the transition.
 
@@ -114,7 +112,7 @@ When `actual_chunk_sec <= 0.05` s (such as at the minimum standard `chunk_sec = 
 1. **50% Overlap-Add Synthesis Geometry ($L = N$ within $2N$)**:
    In `RVCPipeline._generate_inputs`, the synthesized waveform length per step is:
    $$\text{real\_convert\_size} = \underbrace{\text{output\_audio\_size}}_{N} + \underbrace{\text{crossfade\_size}}_{L} + \underbrace{\text{sola\_search\_frame}}_{S}$$
-   When $L = N$ (e.g., $N = 50\text{ ms}$ hop size and $L = 50\text{ ms}$ crossfade), each inference step synthesizes $2N = 100\text{ ms}$ of audio (plus the 12 ms SOLA search margin) and advances by $N = 50\text{ ms}$. In `CrossfadeProcessor.apply`, the emitted slice $[\Delta_{\text{opt}} : \Delta_{\text{opt}} + N]$ and the next chunk's fade-out tail `prev_rest_buffer` ($[\Delta_{\text{opt}} + N : \Delta_{\text{opt}} + N + L]$) remain disjoint segments of the synthesized buffer. Consequently, $L = N$ corresponds to the standard **50% overlap-add (OLA)** condition with complementary $\cos^2$ + $\sin^2 = 1$ windows.
+   When $L = N$ (e.g., $N = 50\text{ ms}$ hop size and $L = 50\text{ ms}$ crossfade), each inference step synthesizes $2N = 100\text{ ms}$ of audio (plus the 12 ms SOLA search margin) and advances by $N = 50\text{ ms}$. In `CrossfadeProcessor.apply`, the emitted slice $[\Delta_{\text{opt}} : \Delta_{\text{opt}} + N]$ and the next chunk's overlap tail `prev_rest_buffer` ($[\Delta_{\text{opt}} + N : \Delta_{\text{opt}} + N + L]$) remain disjoint segments of the synthesized buffer. Consequently, $L = N$ corresponds to the standard **50% overlap-add (OLA)** condition with complementary $\cos^2$ + $\sin^2 = 1$ windows.
 
 2. **Preserving Maximum Available Pitch Cycles on Minimum Chunks**:
    Applying a fractional multiplier such as `0.75` would have no effect on chunks $\ge 0.08\text{ s}$ (`min(0.05, 0.08 * 0.75) = 0.05`), while reducing the crossfade at `chunk_sec = 0.05` s from **50 ms to 37.5 ms** (and reducing sub-50ms buffers even further). Shortening the window on the smallest chunks—where boundary transitions occur most frequently—reduces ContentVec overlap below 2 frames (37.5 ms = 1.875 frames) and reduces 80 Hz pitch coverage from 4 cycles to 3 cycles, increasing susceptibility to boundary roughness.
