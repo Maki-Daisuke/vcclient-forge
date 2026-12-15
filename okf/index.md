@@ -90,7 +90,7 @@ For recommended implementation order, dependencies, and conditional experiments,
     Describes catalog indices, per-provider adapter selection (including TensorRT-RTX, CUDA, CoreML, OpenVINO, DirectML, and Linux WebGPU), and automatic compute-device recommendation. Covers compatibility with the legacy settings field and the current `/api/devices/compute*` API.
 
 17. **[Automatic Crossfade & Buffer-Boundary Stitching](./automatic-crossfade-and-boundary-stitching.md)**
-    Analyzes why manual crossfade duration configuration (`crossfade_sec`) is eliminated in favor of a fixed pipeline target (`CROSSFADE_SEC = 0.05`). Discusses SOLA phase alignment and how adaptive clamping prevents array broadcast exceptions on short output chunks.
+    Analyzes why manual crossfade duration configuration (`crossfade_sec`) is eliminated in favor of a fixed pipeline target (`CROSSFADE_SEC = 0.03`). Discusses unwindowed SOLA phase alignment, the latency-quality tradeoff behind 30 ms, and how adaptive clamping prevents array broadcast exceptions on short output chunks.
 
 18. **[Snapshot-Driven Conversion Engine & Decoupled Storage/Device APIs](./snapshot-driven-pipeline-and-stateless-control-api.md)**
     Documents the historical pre-refactor control coupling and the implemented architecture: a RESTful snapshot-driven session resource (`GET` / `PUT` / `DELETE /api/session`, engine execution driven by immutable active snapshots with server-enforced `409 Conflict` policies), pure persistence APIs (`/api/settings`, `/api/models*` with NanoID folders and `catalog.json`), and explicit device discovery/auto-selection (`/api/devices/*`).
@@ -106,4 +106,3 @@ For recommended implementation order, dependencies, and conditional experiments,
 
 22. **[RVC Embedder Compatibility, Metadata Resolution & Per-Model Selection](./rvc-embedder-compatibility-and-selection.md)**
     Documents the implemented runtime embedder support (`ContentVec` and `Japanese HuBERT (rinna)`), shared Applio (`embedder_model`) / ddpn (`embedder_name`) metadata resolution with verbatim fallback preservation, channel-independent per-model embedder selection (`auto`, `contentvec`, `japanese-hubert-base`) via `POST /api/models`, `PUT /api/models/{model_id}`, and the Model Advanced Settings UI, and planned Applio `.onnx` / embedder follow-up work.
-
