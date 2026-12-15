@@ -91,15 +91,16 @@ class CrossfadeProcessor:
         sola_end = sola_offset + output_audio_size
 
         output_wav = audio_with_overlap_buffer[sola_offset:sola_end].astype(np.float32)
+        self.prev_rest_buffer *= self.np_prev_strength
         output_wav[:crossfade_size] *= self.np_cur_strength
-        output_wav[:crossfade_size] += self.prev_rest_buffer * self.np_prev_strength
+        output_wav[:crossfade_size] += self.prev_rest_buffer
         result = output_wav
 
         if sola_offset < sola_search_frame:
             offset = -1 * (sola_search_frame + crossfade_size - sola_offset)
             end = -1 * (sola_search_frame - sola_offset)
-            self.prev_rest_buffer = audio_with_overlap_buffer[offset:end].astype(np.float32, copy=True)
+            np.copyto(self.prev_rest_buffer, audio_with_overlap_buffer[offset:end])
             return result
 
-        self.prev_rest_buffer = audio_with_overlap_buffer[-crossfade_size:].astype(np.float32, copy=True)
+        np.copyto(self.prev_rest_buffer, audio_with_overlap_buffer[-crossfade_size:])
         return result

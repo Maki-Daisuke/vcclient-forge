@@ -166,6 +166,9 @@ def test_crossfade_processor_stores_raw_copy_and_preserves_unity_gain():
     assert processor.prev_rest_buffer.shape == (crossfade_size,)
     assert np.allclose(processor.prev_rest_buffer, 1.0, atol=1e-6)
 
+    prev_buf = processor.prev_rest_buffer
+    prev_data_ptr = prev_buf.ctypes.data
+
     chunk2 = np.ones(buf_len, dtype=np.float32)
     out2 = processor.apply(
         audio_with_overlap_buffer=chunk2,
@@ -177,3 +180,20 @@ def test_crossfade_processor_stores_raw_copy_and_preserves_unity_gain():
     )
 
     assert np.allclose(out2, 1.0, atol=1e-6)
+    assert processor.prev_rest_buffer is prev_buf
+    assert processor.prev_rest_buffer.ctypes.data == prev_data_ptr
+
+    chunk3 = np.zeros(buf_len, dtype=np.float64)
+    processor.apply(
+        audio_with_overlap_buffer=chunk3,
+        output_audio_size=output_audio_size,
+        crossfade_size=crossfade_size,
+        crossfade_offset=0.0,
+        crossfade_end=1.0,
+        sola_search_frame=sola_search_frame,
+    )
+
+    assert processor.prev_rest_buffer is prev_buf
+    assert processor.prev_rest_buffer.ctypes.data == prev_data_ptr
+    assert processor.prev_rest_buffer.dtype == np.float32
+    assert np.allclose(processor.prev_rest_buffer, 0.0)
