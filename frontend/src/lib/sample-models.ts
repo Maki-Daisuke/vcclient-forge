@@ -1,0 +1,73 @@
+import catalog from './sample-models.json' with { type: 'json' };
+
+interface SampleFile {
+  filename: string;
+  downloadUrl: string;
+}
+
+interface VerifiedSampleFile extends SampleFile {
+  sha256: string;
+  sizeBytes?: number;
+}
+
+export interface SampleModel extends VerifiedSampleFile {
+  id: string;
+  name: string;
+  description?: { en: string; ja: string };
+  sourceUrl: string;
+  termsUrl: string;
+  license: string;
+  credit: string;
+  creditUrl?: string;
+  icon?: SampleFile;
+  index?: VerifiedSampleFile;
+}
+
+export const sampleModels: readonly SampleModel[] = catalog;
+
+export class SampleIntegrityError extends Error {
+  constructor(public filename: string) {
+    super(filename);
+  }
+}
+
+export async function downloadVerifiedSampleFile(
+  file: VerifiedSampleFile,
+  signal: AbortSignal,
+  onProgress: (bytes: number) => void,
+): Promise<File> {
+  if (!/^[a-f0-9]{64}$/.test(file.sha256)) throw new SampleIntegrityError(file.filename);
+  const response = await fetch(file.downloadUrl, { credentials: 'omit', signal });
+  if (!response.ok || !response.body) throw new Error('Sample download failed');
+  let received = 0;
+  const progress = new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      received += chunk.byteLength;
+      if (file.sizeBytes != null && received > file.sizeBytes) throw new SampleIntegrityError(file.filename);
+      onProgress(received);
+      controller.enqueue(chunk);
+    },
+  });
+  const bytes = await new Response(response.body.pipeThrough(progress)).arrayBuffer();
+  if (bytes.byteLength === 0 || (file.sizeBytes != null && bytes.byteLength !== file.sizeBytes)) {
+    throw new SampleIntegrityError(file.filename);
+  }
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  signal.throwIfAborted();
+  const sha256 = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+  if (sha256 !== file.sha256) throw new SampleIntegrityError(file.filename);
+  return new File([bytes], file.filename, { type: 'application/octet-stream' });
+}
+
+export async function downloadSampleIcon(icon: SampleFile, signal: AbortSignal): Promise<File | null> {
+  try {
+    const response = await fetch(icon.downloadUrl, { credentials: 'omit', signal });
+    if (!response.ok) return null;
+    const blob = await response.blob();
+    if (!blob.size || !/^image\//i.test(blob.type)) return null;
+    return new File([blob], icon.filename, { type: blob.type });
+  } catch {
+    signal.throwIfAborted();
+    return null;
+  }
+}

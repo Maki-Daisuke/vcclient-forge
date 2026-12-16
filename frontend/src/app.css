@@ -206,6 +206,8 @@ select, input:not([type='checkbox']):not([type='radio']), textarea { border: 1px
 .delete-confirm-dialog { width: min(460px, calc(100vw - 64px)); }
 .dialog-header { justify-content: space-between; padding: 17px 22px; border-bottom: 1px solid var(--border); flex-shrink: 0; }
 .dialog-title { font-size: 1.1rem; font-weight: 600; }
+.dialog-header-link { margin-inline-start: auto; border: none; padding: 4px 0; background: none; font: inherit; font-size: .82rem; white-space: nowrap; }
+.dialog-header-link:disabled { color: var(--muted); text-decoration: none; }
 .preview-notice { padding: 9px 13px; margin: 16px 22px 0; flex-shrink: 0; }
 .dialog-body { overflow-y: auto; min-height: 0; padding: 18px 22px; display: flex; flex-direction: column; gap: 10px; }
 .dialog-body p { font-size: .85rem; line-height: 1.7; }

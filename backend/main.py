@@ -86,10 +86,7 @@ from vcclient.device import (
     reload_device_catalog,
 )
 from vcclient.exception import VCClientError
-from vcclient.initializer import (
-    _check_and_download_initial_samples,
-    _check_and_download_rvc_modules,
-)
+from vcclient.initializer import _check_and_download_rvc_modules
 from vcclient.logger import init_logger, logger
 from vcclient.server.vcserver import VCServer
 from vcclient.voice_changer.audio_device_manager import reload_audio_devices
@@ -135,8 +132,7 @@ def start_server(
     if first_start:
         ConfigurationManager.get_instance(defer_initial_save=True)
     _check_and_download_rvc_modules()
-    list_models()
-    _check_and_download_initial_samples()
+    models = list_models()
     if is_app_stopping():
         return
 
@@ -147,9 +143,8 @@ def start_server(
         reload_audio_devices()
     except VCClientError as e:
         logger.warning("Audio devices are unavailable; local audio I/O is disabled until reloaded: %s", e)
-
     conf = ConfigurationManager.get_instance().get_voice_changer_configuration()
-    if first_start or conf.compute_device_key is None:
+    if (first_start or conf.compute_device_key is None) and models:
         try:
             selected_device, recommended_chunk_sec = recommend_compute_device_and_chunk()
         except LookupError:

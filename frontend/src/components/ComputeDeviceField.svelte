@@ -11,6 +11,7 @@
   const id = $derived(session.settings?.gpuDevice ?? null);
   const state = $derived(catalog.computeDeviceState);
   const devices = $derived(state.status === 'ready' ? state.devices : []);
+  const canProbe = $derived(catalog.models.some(model => model.status === 'ready'));
   const value = $derived(computeDeviceLabel(id, state, (key, options) => ui.t(key, options)));
 </script>
 
@@ -25,7 +26,7 @@
       {#each devices as device (device.id)}<option value={String(device.id)}>{device.name}</option>{/each}
     </select>
   </label>
-  <button class="button small" disabled={!session.canConfigure || !session.settings?.inputMode || state.status !== 'ready'}
+  <button class="button small" disabled={!session.canConfigure || !session.settings?.inputMode || state.status !== 'ready' || !canProbe}
     aria-busy={session.computeSelecting} onclick={() => session.autoSelectComputeDevice()}>
     {#if session.computeSelecting}<span class="pending-spinner" aria-hidden="true"></span>{/if}
     {ui.t(session.computeSelecting ? 'forge.compute_selecting' : 'forge.compute_auto_select')}

@@ -43,8 +43,11 @@ test('shows loading until both the model list and the selection arrive', async (
 
 test('empty catalog shows an empty state with no fake models', async ({ page }) => {
   await page.route('**/api/**', route => fulfillCatalog(route, [], null));
+  await page.route('https://huggingface.co/**', route => route.abort());
   await page.goto('/');
-  await expect(page.locator('.models-panel .catalog-message[role=status]')).toHaveText('保存されているモデルはありません。モデルをアップロードしてください。');
+  await page.getByRole('dialog', { name: 'サンプルモデル', exact: true })
+    .getByRole('button', { name: '閉じる', exact: true }).click();
+  await expect(page.locator('.models-panel .catalog-message[role=status]')).toHaveText('保存されているモデルはありません。サンプルを追加するか、手持ちのモデルをアップロードしてください。');
   await expect(page.locator('.model-card')).toHaveCount(0);
   await expect(page.getByRole('heading', { name: 'モデルが選択されていません' })).toBeVisible();
   await expect(page.getByRole('region', { name: 'モデル選択' }).getByRole('button', { name: '詳細設定', exact: true })).toBeDisabled();

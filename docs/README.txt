@@ -89,9 +89,10 @@ original installation or restore both backups.
 ----------------------------------------------------------------------
 
 On startup, Forge downloads missing RVC modules (ContentVec, pitch
-estimators, etc.) and fetches sample voices if the model catalog is empty.
-This initial download may take several minutes depending on your network
-connection, so please be patient and wait until it completes.
+estimators, etc.). This may take several minutes on the first launch.
+If your model list is empty when the app opens, Forge shows the Sample
+models dialog. To open it later, choose Sample models in the Model Upload header.
+You can also upload a model you already have.
 
 ----------------------------------------------------------------------
 4. Resetting Settings

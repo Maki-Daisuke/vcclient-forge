@@ -3,7 +3,7 @@ from pathlib import Path
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
-from ..voice_changer_const import AudioDeviceType, InferencerType, VoiceChangerInputMode, VoiceChangerType
+from ..voice_changer_const import AudioDeviceType, VoiceChangerInputMode
 
 
 class PerformanceData(BaseModel):
@@ -126,22 +126,3 @@ class ModuleStatus(BaseModel):
     info: ModuleInfo
     downloaded: bool
     valid: bool
-
-
-class SampleInfo(BaseModel):
-    model_config = ConfigDict(protected_namespaces=())
-
-    id: str
-    voice_changer_type: VoiceChangerType
-    lang: str
-    tag: list[str]
-    name: str
-    icon_url: str | None = None
-
-
-class RVCSampleInfo(SampleInfo):
-    model_url: str
-    index_url: str | None = None
-    inferencer_type: InferencerType
-    f0: bool
-    sample_rate: int

@@ -15,7 +15,7 @@ import {
 } from './api';
 import { ClientAudio } from './client-audio.svelte';
 import { ApiError } from './api-error';
-import { importModel } from './model-upload';
+import { importModel, type ModelUploadOptions } from './model-upload';
 import type { ModelCatalogState } from './catalog.svelte';
 import type {
   ConfigurationEdits,
@@ -501,21 +501,23 @@ export class NativeSession {
     }
   }
 
-  async uploadModel(model: File, index: File | null) {
+  async uploadModel(model: File, index: File | null, options: ModelUploadOptions = {}) {
     if (!this.canManageModels) return;
     this.uploadStatus = 'uploading';
     this.uploadError = null;
     this.uploadBytes = 0;
-    this.uploadTotal = model.size + (index?.size ?? 0);
+    this.uploadTotal = model.size + (index?.size ?? 0) + (options.icon?.size ?? 0);
     const phase = { registering: false };
     try {
-      await this.request(signal => importModel(model, index, signal,
+      const id = await this.request(signal => importModel(model, index, signal,
         bytes => { this.uploadBytes = Math.min(bytes, this.uploadTotal); },
-        () => { phase.registering = true; this.uploadStatus = 'registering'; }), 30 * 60_000);
+        () => { phase.registering = true; this.uploadStatus = 'registering'; }, options), 30 * 60_000);
       if (this.disposed) return;
       await this.catalog.reload();
       await this.refreshActive();
-      if (!this.disposed) this.uploadStatus = this.catalog.state.status === 'ready' ? 'success' : 'refresh_failed';
+      if (this.disposed) return;
+      this.uploadStatus = this.catalog.state.status === 'ready' ? 'success' : 'refresh_failed';
+      if (this.uploadStatus === 'success' && this.currentModelId === null) this.selectModel(id);
     } catch (error) {
       if (!this.disposed) {
         this.uploadError = this.apiError(error);
