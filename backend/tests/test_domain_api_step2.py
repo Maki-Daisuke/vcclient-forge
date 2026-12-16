@@ -250,11 +250,23 @@ def test_model_crud_rename_order_and_active_guards(domain_env: tuple[TestClient,
 
     param_put = client.put(
         f"/api/models/{id1}",
-        json={"pitch_shift": 5, "index_ratio": 0.6, "chunk_sec": 0.25, "pitch_estimator": "fcpe"},
+        json={
+            "input_pitch_shift": -4,
+            "pitch_shift": 5,
+            "index_ratio": 0.6,
+            "chunk_sec": 0.25,
+            "pitch_estimator": "fcpe",
+        },
     )
     assert param_put.status_code == 200
+    assert param_put.json()["input_pitch_shift"] == -4
     assert param_put.json()["pitch_shift"] == 5
     assert param_put.json()["pitch_estimator"] == "fcpe"
+
+    for invalid_input_pitch in (-13, 13):
+        bad_input_pitch = client.put(f"/api/models/{id1}", json={"input_pitch_shift": invalid_input_pitch})
+        assert bad_input_pitch.status_code == 422
+        assert bad_input_pitch.json()["code"] == "validation_error"
 
     rename_active = client.put(f"/api/models/{id1}", json={"name": "RenamedWhileActive"})
     assert rename_active.status_code == 200

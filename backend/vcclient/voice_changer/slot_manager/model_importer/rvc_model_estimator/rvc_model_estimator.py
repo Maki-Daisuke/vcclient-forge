@@ -163,6 +163,7 @@ def onnx_v3_x(
         pitch_estimator="rmvpe",
         version=version,
         chunk_sec=0.5,
+        input_pitch_shift=0,
         pitch_shift=0,
         index_ratio=0,
     )
@@ -257,6 +258,7 @@ def onnx_v2_x(
         pitch_estimator="rmvpe",
         version=version,
         chunk_sec=0.5,
+        input_pitch_shift=0,
         pitch_shift=0,
         index_ratio=0,
     )

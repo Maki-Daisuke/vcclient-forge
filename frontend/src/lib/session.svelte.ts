@@ -23,6 +23,7 @@ import type {
   ModelEdits,
   PitchEstimator,
   SessionLastError,
+  SessionRuntimeSnapshot,
   SessionSnapshotPayload,
   SessionStateSnapshot,
 } from './settings';
@@ -93,6 +94,8 @@ function buildSessionPayload(
   const perfEnabled = overrides.performanceMonitorEnabled ?? base.performanceMonitorEnabled;
   const procEnabled = overrides.processAnalysisEnabled ?? base.processAnalysisEnabled;
   const ioEnabled = overrides.ioAnalysisEnabled ?? base.ioAnalysisEnabled;
+  const baseInputPitch = 'inputPitch' in base ? (base as SessionRuntimeSnapshot).inputPitch : null;
+  const inputPitch = overrides.inputPitch ?? baseInputPitch ?? modelSettings.inputPitch ?? 0;
   const pitch = overrides.pitch ?? modelSettings.pitch;
   const indexRatio = overrides.indexRatio ?? modelSettings.indexRatio;
   const chunkSec = overrides.chunkSeconds ?? modelSettings.chunkSeconds;
@@ -123,6 +126,7 @@ function buildSessionPayload(
 
   return {
     model_id: modelId,
+    input_pitch_shift: inputPitch,
     pitch_shift: pitch,
     index_ratio: indexRatio,
     chunk_sec: chunkSec,
@@ -200,6 +204,10 @@ export class NativeSession {
   private reconnectVersion = 0;
   private reconnecting = false;
   private disposed = false;
+  private inputPitchPreviewTimer: ReturnType<typeof setTimeout> | undefined;
+  private inputPitchPreviewFlight: Promise<void> | null = null;
+  private inputPitchPreviewDesired: { id: string; value: number } | null = null;
+  private lastInputPitchPreviewStarted = -Infinity;
 
   constructor(readonly catalog: ModelCatalogState) {}
 
@@ -238,6 +246,7 @@ export class NativeSession {
     const snap = this.sessionState?.status !== 'stopped' ? this.sessionState?.snapshot : null;
     const liveOverrides: ModelEdits = snap && snap.modelId === model.id
       ? {
+          ...(snap.inputPitch !== null ? { inputPitch: snap.inputPitch } : {}),
           ...(snap.pitch !== null ? { pitch: snap.pitch } : {}),
           ...(snap.indexRatio !== null ? { indexRatio: snap.indexRatio } : {}),
           ...(snap.pitchEstimator === 'rmvpe' || snap.pitchEstimator === 'fcpe'
@@ -374,25 +383,108 @@ export class NativeSession {
     }
   }
 
-  async saveModelInfo(id: string, name: string, icon: File | null, embedder?: string | null): Promise<boolean> {
+  previewInputPitch(id: string, value: number, immediate = false) {
+    if (!Number.isInteger(value) || value < -12 || value > 12) return;
+    if (this.disposed || this.active !== true || this.sessionState?.snapshot?.modelId !== id) return;
+    this.inputPitchPreviewDesired = { id, value };
+    this.scheduleInputPitchPreview(immediate);
+  }
+
+  flushInputPitchPreview() {
+    if (this.inputPitchPreviewDesired !== null) this.scheduleInputPitchPreview(true);
+  }
+
+  revertInputPitchPreview(id: string, persistedValue: number) {
+    clearTimeout(this.inputPitchPreviewTimer);
+    if (this.disposed || this.active !== true || this.sessionState?.snapshot?.modelId !== id) {
+      this.inputPitchPreviewDesired = null;
+      return;
+    }
+    if (this.sessionState.snapshot.inputPitch === persistedValue && this.inputPitchPreviewFlight === null) {
+      this.inputPitchPreviewDesired = null;
+      return;
+    }
+    this.inputPitchPreviewDesired = { id, value: persistedValue };
+    this.scheduleInputPitchPreview(true);
+  }
+
+  private scheduleInputPitchPreview(immediate = false) {
+    if (this.disposed || this.inputPitchPreviewFlight !== null || this.inputPitchPreviewDesired === null) return;
+    clearTimeout(this.inputPitchPreviewTimer);
+    const delay = immediate ? 0 : Math.max(0, updateIntervalMs - (performance.now() - this.lastInputPitchPreviewStarted));
+    this.inputPitchPreviewTimer = setTimeout(() => {
+      if (!this.disposed && this.inputPitchPreviewFlight === null && this.inputPitchPreviewDesired !== null) {
+        const flight = this.drainInputPitchPreview();
+        this.inputPitchPreviewFlight = flight;
+        void flight.finally(() => {
+          if (this.inputPitchPreviewFlight === flight) {
+            this.inputPitchPreviewFlight = null;
+          }
+          if (!this.disposed && this.inputPitchPreviewDesired !== null) {
+            this.scheduleInputPitchPreview(true);
+          }
+        });
+      }
+    }, delay);
+  }
+
+  private async drainInputPitchPreview(): Promise<void> {
+    while (!this.disposed && this.inputPitchPreviewDesired !== null) {
+      const target = this.inputPitchPreviewDesired;
+      this.inputPitchPreviewDesired = null;
+      if (this.active !== true || this.sessionState?.snapshot?.modelId !== target.id) break;
+      if (this.sessionState.snapshot.inputPitch === target.value) continue;
+      this.lastInputPitchPreviewStarted = performance.now();
+      try {
+        await this.request(signal => this.putLiveSessionWithRetry({ inputPitch: target.value }, signal), 15_000);
+      } catch (error) {
+        console.warn('Failed to preview input pitch shift:', error);
+      }
+    }
+  }
+
+  async saveModelInfo(
+    id: string,
+    name: string,
+    icon: File | null,
+    embedder?: string | null,
+    inputPitch?: number | null,
+  ): Promise<boolean> {
     const model = this.currentModel;
     if (!this.canManageModels || !model || model.id !== id || model.status !== 'ready' || !name.trim()) return false;
+    if (inputPitch != null && (!Number.isInteger(inputPitch) || inputPitch < -12 || inputPitch > 12)) return false;
     const extension = icon ? /\.(png|jpe?g|webp|gif|avif|bmp)$/i.exec(icon.name)?.[0].toLowerCase() : null;
     if (icon && (!extension || !icon.size || (icon.type && !icon.type.startsWith('image/')))) return false;
     const embedderChanged = embedder != null && embedder !== '' && embedder !== model.settings?.embedder;
+    const inputPitchChanged = inputPitch != null && inputPitch !== (model.settings?.inputPitch ?? 0);
     this.modelInfoSaving = true;
     this.modelInfoError = null;
+    clearTimeout(this.inputPitchPreviewTimer);
+    this.inputPitchPreviewDesired = null;
     try {
+      await this.inputPitchPreviewFlight;
       await this.request(async signal => {
-        const { session } = await readSessionState(signal);
+        const freshSession = await readSessionState(signal);
+        this.applySessionConfirmed(freshSession);
+        const { session } = freshSession;
         if (session.status === 'starting') throw new ApiError('starting');
         if (embedderChanged && session.status !== 'stopped') throw new ApiError('active');
-        const updates: { name?: string; embedder?: string; icon?: File } = {};
+        const updates: { name?: string; embedder?: string; inputPitch?: number; icon?: File } = {};
         if (icon && extension) updates.icon = icon;
         if (name !== model.name) updates.name = name;
         if (embedderChanged) updates.embedder = embedder;
-        if (!updates.icon && updates.name === undefined && updates.embedder === undefined) return;
-        this.catalog.applyModel(await updateModelInfo(id, updates, signal));
+        if (inputPitchChanged) updates.inputPitch = inputPitch;
+        const needsLiveSync = inputPitch != null
+          && session.status === 'running'
+          && session.snapshot?.modelId === id
+          && session.snapshot?.inputPitch !== inputPitch;
+        if (!updates.icon && updates.name === undefined && updates.embedder === undefined && updates.inputPitch === undefined && !needsLiveSync) return;
+        if (updates.icon || updates.name !== undefined || updates.embedder !== undefined || updates.inputPitch !== undefined) {
+          this.catalog.applyModel(await updateModelInfo(id, updates, signal));
+        }
+        if (needsLiveSync && inputPitch != null) {
+          await this.putLiveSessionWithRetry({ inputPitch }, signal);
+        }
       }, 120_000);
       return true;
     } catch (error) {
@@ -1021,7 +1113,11 @@ export class NativeSession {
 
   async operate(operation: 'start' | 'stop') {
     if (this.disposed || (operation === 'start' ? !this.canStart : !this.canStop)) return;
-    if (operation === 'stop') ++this.reconnectVersion;
+    if (operation === 'stop') {
+      ++this.reconnectVersion;
+      clearTimeout(this.inputPitchPreviewTimer);
+      this.inputPitchPreviewDesired = null;
+    }
     this.operation = operation;
     this.operationError = null;
     ++this.statusVersion;
@@ -1186,7 +1282,9 @@ export class NativeSession {
   private schedulePoll() {
     if (this.disposed) return;
     this.poll = setTimeout(async () => {
-      if (!this.operation && !this.isSaving) await this.refreshActive();
+      if (!this.operation && !this.isSaving && !this.inputPitchPreviewFlight && !this.inputPitchPreviewDesired) {
+        await this.refreshActive();
+      }
       this.schedulePoll();
     }, 2_000);
   }
@@ -1209,6 +1307,8 @@ export class NativeSession {
     ++this.statusVersion;
     clearTimeout(this.timer);
     clearTimeout(this.poll);
+    clearTimeout(this.inputPitchPreviewTimer);
+    this.inputPitchPreviewDesired = null;
     for (const request of this.requests) request.abort();
     this.requests.clear();
   }

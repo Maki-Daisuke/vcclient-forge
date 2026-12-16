@@ -1079,6 +1079,7 @@ def test_audio_device_manager_runs_portaudio_ops_on_dedicated_thread(monkeypatch
     ("override_key", "override_value", "expected_builds"),
     [
         (None, None, 1),
+        ("input_pitch_shift", 4, 1),
         ("pitch_shift", 5, 1),
         ("input_gain", 1.5, 1),
         ("noise_gate", -50.0, 1),
@@ -1244,3 +1245,36 @@ def test_session_releases_webgpu_pipeline_before_rebuilding(
 
     # On rebuild after a WebGPU session, the previous pipeline must already be cleared before get_pipeline runs.
     assert seen_old_pipeline_during_build == [None, None]
+
+
+def test_session_updates_and_validates_live_input_pitch_shift_without_mutating_model_params(
+    session_env: tuple[TestClient, str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, id1, _id2 = session_env
+
+    def fake_get_pipeline(cls, slot_info, *, device=None, extra_frame_sec=None, snapshot_getter=None):
+        return _DummyPipeline(slot_info, snapshot_getter=snapshot_getter, extra_frame_sec=extra_frame_sec)
+
+    monkeypatch.setattr(PipelineManager, "get_pipeline", classmethod(fake_get_pipeline))
+
+    base_snapshot = {"model_id": id1, "input_mode": "client", "input_pitch_shift": 0, "pitch_shift": 0}
+    assert client.put("/api/session", json=base_snapshot).status_code == 202
+    _wait_for_status(client, "running")
+
+    live_res = client.put("/api/session", json={**base_snapshot, "input_pitch_shift": 6})
+    assert live_res.status_code == 200
+    assert live_res.json()["snapshot"]["input_pitch_shift"] == 6
+
+    vc = VoiceChanger.peek_instance()
+    assert vc is not None
+    assert vc._active_snapshot is not None
+    assert vc._active_snapshot.input_pitch_shift == 6
+
+    # Persisted model default remains untouched by session preview updates.
+    assert client.get(f"/api/models/{id1}").json()["input_pitch_shift"] == 0
+
+    for invalid_value in (-13, 13):
+        bad_res = client.put("/api/session", json={**base_snapshot, "input_pitch_shift": invalid_value})
+        assert bad_res.status_code == 422
+        assert bad_res.json()["code"] == "validation_error"

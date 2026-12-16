@@ -53,6 +53,7 @@ class RVCSlotInfo(SlotInfo):
     pitch_estimator: PitchEstimatorType = "rmvpe"
     version: str = ""
     chunk_sec: float = 0.5
+    input_pitch_shift: int = 0
     pitch_shift: int = 0
     index_ratio: float = 0
 

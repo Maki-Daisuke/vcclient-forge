@@ -36,6 +36,7 @@ class SessionSnapshot(BaseModel):
     model_config = ConfigDict(frozen=True, populate_by_name=True)
 
     model_id: str
+    input_pitch_shift: int = 0
     pitch_shift: int = 0
     index_ratio: float = 0.0
     chunk_sec: float = 0.5
