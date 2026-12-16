@@ -8,6 +8,7 @@ from typing import Any, cast
 
 import faiss
 import numpy as np
+import samplerate as sr
 
 from vcclient.device import (
     DeviceConfig,
@@ -40,6 +41,90 @@ from .vc_pipeline import VCPipeline
 
 EMBEDDER_HOP_SAMPLES = 320
 FAISS_TUNING_REPETITIONS = 3
+MIN_FORMANT_SHIFT = -3.0
+MAX_FORMANT_SHIFT = 3.0
+_RVC_F0_MIN = 50.0
+_RVC_F0_MAX = 1100.0
+_RVC_F0_MEL_MIN = 1127.0 * math.log(1.0 + _RVC_F0_MIN / 700.0)
+_RVC_F0_MEL_MAX = 1127.0 * math.log(1.0 + _RVC_F0_MAX / 700.0)
+
+
+def _quantize_f0_coarse(f0: np.ndarray) -> np.ndarray:
+    """Quantize continuous Hz pitch into RVC coarse mel bins 1..255."""
+    f0_mel = 1127.0 * np.log(1.0 + np.maximum(f0, 0.0) / 700.0)
+    positive = f0_mel > 0.0
+    f0_mel[positive] = (f0_mel[positive] - _RVC_F0_MEL_MIN) * 254.0 / (_RVC_F0_MEL_MAX - _RVC_F0_MEL_MIN) + 1.0
+    f0_mel[f0_mel <= 1.0] = 1.0
+    f0_mel[f0_mel > 255.0] = 255.0
+    return np.rint(f0_mel).astype(np.int64)
+
+
+def _align_right_frames(
+    feats: np.ndarray,
+    pitch: np.ndarray | None,
+    pitch_coarse: np.ndarray | None,
+    target_frames: int,
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
+    """Pad on the left or trim from the left so the newest frame stays right-aligned at target_frames."""
+    current_frames = feats.shape[1]
+    if current_frames == target_frames:
+        return feats, pitch, pitch_coarse
+    if current_frames < target_frames:
+        pad = target_frames - current_frames
+        feats = np.pad(feats, ((0, 0), (pad, 0), (0, 0)), mode="edge")
+        if pitch is not None:
+            pitch = np.pad(pitch, ((0, 0), (pad, 0)), mode="edge")
+        if pitch_coarse is not None:
+            pitch_coarse = np.pad(pitch_coarse, ((0, 0), (pad, 0)), mode="edge")
+        return feats, pitch, pitch_coarse
+    feats = feats[:, -target_frames:, :]
+    if pitch is not None:
+        pitch = pitch[:, -target_frames:]
+    if pitch_coarse is not None:
+        pitch_coarse = pitch_coarse[:, -target_frames:]
+    return feats, pitch, pitch_coarse
+
+
+def _prepare_formant_shifted_inputs(
+    feats: np.ndarray,
+    pitch: np.ndarray,
+    formant_shift: float,
+    target_frames: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Time-warp features and inversely shift continuous/coarse F0 into fixed target_frames."""
+    alpha = 2.0 ** (formant_shift / 12.0)
+    src_frames = feats.shape[1]
+    if src_frames <= 1:
+        src_positions = np.zeros(target_frames, dtype=np.float64)
+    else:
+        src_positions = (src_frames - 1) - (target_frames - 1 - np.arange(target_frames, dtype=np.float64)) / alpha
+        src_positions = np.clip(src_positions, 0.0, float(src_frames - 1))
+
+    idx_low = np.floor(src_positions).astype(np.intp)
+    idx_high = np.minimum(idx_low + 1, src_frames - 1)
+    frac = src_positions - idx_low
+
+    feat_weight = frac.astype(feats.dtype, copy=False)[np.newaxis, :, np.newaxis]
+    feats_warped = (1.0 - feat_weight) * feats[:, idx_low, :] + feat_weight * feats[:, idx_high, :]
+
+    f0_src = pitch[0] / alpha
+    p_low = f0_src[idx_low]
+    p_high = f0_src[idx_high]
+    both_voiced = (p_low > 0.0) & (p_high > 0.0)
+    # Keep voiced/unvoiced edges discrete rather than interpolating toward 0 Hz.
+    nearest = np.where(frac < 0.5, p_low, p_high)
+    f0_warped = np.where(both_voiced, (1.0 - frac) * p_low + frac * p_high, nearest)
+    pitch_warped = f0_warped.astype(pitch.dtype, copy=False)[np.newaxis, :]
+    pitch_coarse_warped = _quantize_f0_coarse(f0_warped)[np.newaxis, :]
+    return feats_warped, pitch_coarse_warped, pitch_warped
+
+
+def _resample_formant_output(converted: np.ndarray, real_output_size: int, alpha: float) -> np.ndarray:
+    """Resample vocoder audio by 1/alpha so formant shifts cleanly while preserving duration and pitch."""
+    resampled = sr.resample(converted, 1.0 / alpha, converter_type="sinc_fastest")
+    if resampled.shape[0] < real_output_size:
+        return np.pad(resampled, (real_output_size - resampled.shape[0], 0))
+    return resampled[-real_output_size:]
 
 
 class RVCPipeline(VCPipeline):
@@ -247,6 +332,7 @@ class RVCPipeline(VCPipeline):
                         "pitch_estimator": snap.pitch_estimator,
                         "pitch_shift": snap.pitch_shift,
                         "index_ratio": snap.index_ratio,
+                        "formant_shift": snap.formant_shift,
                     }
                 )
         model_id = getattr(self, "model_id", None)
@@ -317,6 +403,7 @@ class RVCPipeline(VCPipeline):
         return calculate_target_feats_length(
             chunk_sec=chunk_sec,
             extra_frame_sec=extra_frame_sec,
+            max_formant_shift=MAX_FORMANT_SHIFT if self._slot_info.is_f0 else 0.0,
         )
 
     def needs_crossfade(self) -> bool:
@@ -404,6 +491,7 @@ class RVCPipeline(VCPipeline):
             noise_gate = float(snap.noise_gate)
             pitch_shift = int(snap.pitch_shift)
             index_ratio = float(snap.index_ratio)
+            formant_shift = float(snap.formant_shift)
             is_f0 = bool(self._slot_info.is_f0)
         else:
             slot_info = self.slot_info
@@ -412,6 +500,7 @@ class RVCPipeline(VCPipeline):
             noise_gate = conf.noise_gate
             pitch_shift = slot_info.pitch_shift
             index_ratio = slot_info.index_ratio
+            formant_shift = float(slot_info.formant_shift)
             is_f0 = slot_info.is_f0
         crossfacde_overlap_sec = real_crossfade_sec
         index_data = self.index_data
@@ -482,16 +571,42 @@ class RVCPipeline(VCPipeline):
             pitch = pitch[:, -feats.shape[1] :]
             pitch_coarse = pitch_coarse[:, -feats.shape[1] :]
 
-        feats_len_np = np.array([feats.shape[1]], dtype=np.int64)
+        unshifted_feats = feats
+        unshifted_pitch = pitch
+
+        target_frames = getattr(self, "target_frames", None) or feats.shape[1]
+        apply_formant_shift = is_f0 and pitch is not None and abs(formant_shift) >= 1e-6
+        feats_in: np.ndarray
+        pitch_in: np.ndarray | None
+        pitch_coarse_in: np.ndarray | None
+        if apply_formant_shift:
+            assert pitch is not None
+            alpha = 2.0 ** (formant_shift / 12.0)
+            feats_in, pitch_coarse_in, pitch_in = _prepare_formant_shifted_inputs(
+                feats,
+                pitch,
+                formant_shift,
+                target_frames,
+            )
+            convert_length = math.ceil(real_output_size * alpha) + 64
+        else:
+            alpha = 1.0
+            feats_in, pitch_in, pitch_coarse_in = _align_right_frames(feats, pitch, pitch_coarse, target_frames)
+            convert_length = real_output_size
+
+        feats_len_np = np.array([feats_in.shape[1]], dtype=np.int64)
         sid = np.array([0], dtype=np.int64)
-        pitch_coarse_input = pitch_coarse if pitch_coarse is not None else np.empty(0, dtype=np.int64)
-        pitchf_input = pitch if pitch is not None else np.empty(0, dtype=np.float32)
+        pitch_coarse_input = pitch_coarse_in if pitch_coarse_in is not None else np.empty(0, dtype=np.int64)
+        pitchf_input = pitch_in if pitch_in is not None else np.empty(0, dtype=np.float32)
         converted = self.rvc.infer(
-            feats, feats_len_np, pitch_coarse_input, pitchf_input, sid, convert_length=real_output_size
+            feats_in, feats_len_np, pitch_coarse_input, pitchf_input, sid, convert_length=convert_length
         )
-        converted = converted[-real_output_size:]
-        self.pitchf_buffer = pitch
-        self.feature_buffer = feats
+        if apply_formant_shift:
+            converted = _resample_formant_output(converted, real_output_size, alpha)
+        else:
+            converted = converted[-real_output_size:]
+        self.pitchf_buffer = unshifted_pitch
+        self.feature_buffer = unshifted_feats
 
         converted = converted * np.sqrt(vol)
 

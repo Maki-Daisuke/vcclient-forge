@@ -97,6 +97,7 @@ function buildSessionPayload(
   const baseInputPitch = 'inputPitch' in base ? (base as SessionRuntimeSnapshot).inputPitch : null;
   const inputPitch = overrides.inputPitch ?? baseInputPitch ?? modelSettings.inputPitch ?? 0;
   const pitch = overrides.pitch ?? modelSettings.pitch;
+  const formantShift = overrides.formantShift ?? modelSettings.formantShift;
   const indexRatio = overrides.indexRatio ?? modelSettings.indexRatio;
   const chunkSec = overrides.chunkSeconds ?? modelSettings.chunkSeconds;
   const estimator = (overrides.pitchEstimator ?? modelSettings.pitchEstimator) as PitchEstimator | null;
@@ -117,6 +118,7 @@ function buildSessionPayload(
     || procEnabled === null
     || ioEnabled === null
     || pitch === null
+    || formantShift === null
     || indexRatio === null
     || chunkSec === null
     || (estimator !== 'rmvpe' && estimator !== 'fcpe')
@@ -128,6 +130,7 @@ function buildSessionPayload(
     model_id: modelId,
     input_pitch_shift: inputPitch,
     pitch_shift: pitch,
+    formant_shift: formantShift,
     index_ratio: indexRatio,
     chunk_sec: chunkSec,
     pitch_estimator: estimator,
@@ -248,6 +251,7 @@ export class NativeSession {
       ? {
           ...(snap.inputPitch !== null ? { inputPitch: snap.inputPitch } : {}),
           ...(snap.pitch !== null ? { pitch: snap.pitch } : {}),
+          ...(snap.formantShift !== null ? { formantShift: snap.formantShift } : {}),
           ...(snap.indexRatio !== null ? { indexRatio: snap.indexRatio } : {}),
           ...(snap.pitchEstimator === 'rmvpe' || snap.pitchEstimator === 'fcpe'
             ? { pitchEstimator: snap.pitchEstimator } : {}),
@@ -655,14 +659,20 @@ export class NativeSession {
     this.edit({ [key]: value }, typeof value === 'boolean');
   }
 
-  setModelValue(key: 'pitch' | 'indexRatio', value: number) {
+  setModelValue(key: 'pitch' | 'indexRatio' | 'formantShift', value: number) {
     const model = this.currentModel;
     const settings = this.modelSettings;
     if (!this.canAdjustModel || !model || !settings || settings[key] === null || !Number.isFinite(value)) return;
-    if (key === 'pitch' && (!settings.supportsPitch || !Number.isInteger(value) || value < -24 || value > 24)) return;
-    if (key === 'indexRatio' && (!settings.hasIndex || value < 0 || value > 1)) return;
-    if (settings[key] === value) return;
-    this.modelDraft = { id: model.id, edits: { ...this.modelDraft?.edits, [key]: value } };
+    let nextValue = value;
+    if (key === 'pitch' && (!settings.supportsPitch || !Number.isInteger(nextValue) || nextValue < -24 || nextValue > 24)) return;
+    if (key === 'formantShift') {
+      if (!settings.supportsPitch || nextValue < -3 || nextValue > 3) return;
+      const rounded = Math.round(nextValue * 10) / 10;
+      nextValue = Object.is(rounded, -0) ? 0 : rounded;
+    }
+    if (key === 'indexRatio' && (!settings.hasIndex || nextValue < 0 || nextValue > 1)) return;
+    if (settings[key] === nextValue) return;
+    this.modelDraft = { id: model.id, edits: { ...this.modelDraft?.edits, [key]: nextValue } };
     this.saved = false;
     this.schedule();
   }

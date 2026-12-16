@@ -25,7 +25,7 @@ test('places voice controls with the selected model and groups other controls in
   await expect(groups.nth(0).getByRole('combobox', { name: '優先デバイス' })).toBeVisible();
   await expect(page.locator('.models-panel .voice-settings').getByRole('radio', { name: 'RMVPE' })).toBeDisabled();
   await expect(page.locator('.models-panel .voice-settings').getByRole('slider', { name: 'ピッチ調整' })).toBeVisible();
-  for (const name of ['ピッチ調整', 'Index使用率', 'ピッチ推定器']) {
+  for (const name of ['ピッチ推定器', 'Index使用率', 'ピッチ調整', 'フォルマント調整']) {
     await expect(page.locator('.voice-settings').getByRole('heading', { name, exact: true })).toBeVisible();
   }
   await groups.nth(1).locator('summary').click();
@@ -62,9 +62,9 @@ test('initialization only reads backend data and keeps browser audio and device 
   await expect(page.getByRole('button', { name: 'パススルー', exact: true })).toBeDisabled();
   await expect(page.getByRole('button', { name: '録音', exact: true })).toBeEnabled();
   const sliders = page.getByRole('slider');
-  await expect(sliders).toHaveCount(9);
+  await expect(sliders).toHaveCount(10);
   for (const name of ['入力音量', '出力音量']) await expect(page.getByRole('slider', { name, exact: true })).toBeEnabled();
-  for (const name of ['ピッチ調整', 'Index使用率']) await expect(page.getByRole('slider', { name, exact: true })).toBeDisabled();
+  for (const name of ['ピッチ調整', 'フォルマント調整', 'Index使用率']) await expect(page.getByRole('slider', { name, exact: true })).toBeDisabled();
   await page.getByRole('button', { name: '配色を切り替える' }).click();
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
   await expect.poll(() => [...new Set(backendRequests.map(url => new URL(url).pathname))].sort()).toEqual([

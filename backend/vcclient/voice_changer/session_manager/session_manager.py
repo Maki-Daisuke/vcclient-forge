@@ -135,6 +135,13 @@ def _validate_live_scalars(snapshot: SessionSnapshot, input_sr: int | None) -> N
             "index_ratio must be between 0.0 and 1.0.",
             {"field": "index_ratio"},
         )
+    if not math.isfinite(snapshot.formant_shift) or not (-3.0 <= snapshot.formant_shift <= 3.0):
+        raise DomainApiError(
+            422,
+            "validation_error",
+            "formant_shift must be between -3.0 and 3.0.",
+            {"field": "formant_shift"},
+        )
     if not math.isfinite(snapshot.input_gain) or snapshot.input_gain < 0.0:
         raise DomainApiError(
             422,
@@ -401,6 +408,7 @@ def _run_startup(
             "input_pitch_shift": snapshot.input_pitch_shift,
             "pitch_shift": snapshot.pitch_shift,
             "index_ratio": snapshot.index_ratio,
+            "formant_shift": snapshot.formant_shift,
         }
     )
 

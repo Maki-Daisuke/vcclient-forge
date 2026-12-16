@@ -3,6 +3,7 @@ import { test, expect, type Page } from './test-fixtures';
 import { mockSession } from './session-fixtures';
 
 const pitch = (page: Page) => page.getByRole('slider', { name: 'ピッチ調整', exact: true });
+const formant = (page: Page) => page.getByRole('slider', { name: 'フォルマント調整', exact: true });
 const index = (page: Page) => page.getByRole('slider', { name: 'Index使用率', exact: true });
 const saved = (page: Page) => expect(page.locator('main > .configuration-status')).toHaveAttribute('data-state', 'saved');
 
@@ -20,7 +21,7 @@ test('stages the selected model pitch estimator and applies it on start', async 
   let release!: () => void;
   state.modelGate = new Promise(resolve => { release = resolve; });
   await page.goto('/');
-  await expect(page.locator('.voice-settings h3')).toHaveText(['ピッチ推定器', 'ピッチ調整', 'Index使用率']);
+  await expect(page.locator('.voice-settings h3')).toHaveText(['ピッチ推定器', 'Index使用率', 'ピッチ調整', 'フォルマント調整']);
   await expect(page.getByText('ピッチ推定器は音声の停止中に変更できます。')).toHaveCount(0);
   const rmvpe = page.getByRole('radio', { name: 'RMVPE' });
   const fcpe = page.getByRole('radio', { name: 'FCPE' });
@@ -257,23 +258,47 @@ test('unsupported pitch and missing index remain disabled with an explanation', 
   await openControlSections(page);
   await expect(page.getByRole('heading', { name: '2. Test model B' })).toBeVisible();
   await expect(pitch(page)).toBeDisabled();
+  await expect(formant(page)).toBeDisabled();
   await expect(index(page)).toBeDisabled();
   const pitchGroup = page.getByRole('group', { name: 'ピッチ調整', exact: true });
+  const formantGroup = page.getByRole('group', { name: 'フォルマント調整', exact: true });
   const indexGroup = page.getByRole('group', { name: 'Index使用率', exact: true });
   const pitchTooltip = pitchGroup.locator('[role="tooltip"]');
+  const formantTooltip = formantGroup.locator('[role="tooltip"]');
   const indexTooltip = indexGroup.locator('[role="tooltip"]');
   await expect(pitchTooltip).toBeHidden();
+  await expect(formantTooltip).toBeHidden();
   await expect(indexTooltip).toBeHidden();
   await pitchGroup.hover();
   await expect(pitchTooltip).toBeVisible();
   await expect(pitchTooltip).toContainText('このモデルはピッチ調整に対応していません');
-  await indexGroup.hover();
+  await formantGroup.hover();
   await expect(pitchTooltip).toBeHidden();
+  await expect(formantTooltip).toBeVisible();
+  await expect(formantTooltip).toContainText('このモデルはフォルマント調整に対応していません');
+  await indexGroup.hover();
+  await expect(formantTooltip).toBeHidden();
   await expect(indexTooltip).toBeVisible();
   await expect(indexTooltip).toContainText('Indexファイルが設定されていません');
   await page.mouse.move(0, 0);
   await indexGroup.focus();
   await expect(indexTooltip).toBeVisible();
+});
+
+test('adjusts formant shift by 0.1 steps and updates active session without float drift', async ({ page }) => {
+  const state = await mockEditableModel(page);
+  state.active = true;
+  await page.goto('/');
+  const field = page.locator('.range-field').filter({ hasText: 'フォルマント調整' });
+  await expect(field.locator('output')).toHaveText('0.0');
+  await expect(field.locator('.range-limits span')).toHaveText(['-3', '3']);
+  await formant(page).press('ArrowRight');
+  await formant(page).press('ArrowRight');
+  await saved(page);
+  await expect(field.locator('output')).toHaveText('0.2');
+  expect(state.modelWrites.map(write => write.data)).toEqual([{ formant_shift: 0.1 }, { formant_shift: 0.2 }]);
+  expect(state.sessionWrites.map(write => write.formant_shift)).toEqual([0.1, 0.2]);
+  expect(state.models.find(model => model.id === 'model_b')!.formant_shift).toBe(0.2);
 });
 
 test('stop waits for the active model write', async ({ page }) => {

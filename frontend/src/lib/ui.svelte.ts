@@ -17,6 +17,8 @@ export const languages = [
 const previewMessages = {
   en: {
     pitch_unavailable: 'This model does not support pitch adjustment.',
+    formant_shift: 'Formant Shift',
+    formant_unavailable: 'This model does not support formant shifting.',
     index_unavailable: 'No index file is configured for this model.',
     index_rate: 'Index Rate',
     advanced_readonly: 'Analysis settings are read-only; unavailable values are shown as —.',
@@ -165,6 +167,8 @@ const previewMessages = {
   },
   ja: {
     pitch_unavailable: 'このモデルはピッチ調整に対応していません。',
+    formant_shift: 'フォルマント調整',
+    formant_unavailable: 'このモデルはフォルマント調整に対応していません。',
     index_unavailable: 'このモデルにはIndexファイルが設定されていません。',
     index_rate: 'Index使用率',
     advanced_readonly: '解析設定は読み取り専用です。取得できない値は「—」で示しています。',

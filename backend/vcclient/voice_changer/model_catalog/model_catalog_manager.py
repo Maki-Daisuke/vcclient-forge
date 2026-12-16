@@ -229,6 +229,7 @@ def _to_rvc_slot_info(stored: StoredModelParams, entry_dir: Path) -> RVCSlotInfo
         input_pitch_shift=stored.input_pitch_shift,
         pitch_shift=stored.pitch_shift,
         index_ratio=stored.index_ratio,
+        formant_shift=stored.formant_shift,
     )
 
 
@@ -505,6 +506,7 @@ def _migrate_single_legacy_slot(
         input_pitch_shift=int(raw_params.get("input_pitch_shift", 0)),
         pitch_shift=int(raw_params.get("pitch_shift", 0)),
         index_ratio=float(raw_params.get("index_ratio", 0.0)),
+        formant_shift=float(raw_params.get("formant_shift", 0.0)),
     )
     if estimated is None:
         stored.mark_onnx_migration_pending(
@@ -786,6 +788,7 @@ def create_model(
                 input_pitch_shift=estimated.input_pitch_shift,
                 pitch_shift=estimated.pitch_shift,
                 index_ratio=estimated.index_ratio,
+                formant_shift=estimated.formant_shift,
             )
             _atomic_write_text(target_dir / voice_changer_const.SLOT_PARAM_FILE, stored.dump_params_json())
 
@@ -836,6 +839,10 @@ def update_model(
             not math.isfinite(update.index_ratio) or not (0.0 <= update.index_ratio <= 1.0)
         ):
             raise DomainApiError(422, "validation_error", "index_ratio must be between 0.0 and 1.0.")
+        if update.formant_shift is not None and (
+            not math.isfinite(update.formant_shift) or not (-3.0 <= update.formant_shift <= 3.0)
+        ):
+            raise DomainApiError(422, "validation_error", "formant_shift must be between -3.0 and 3.0.")
         if update.chunk_sec is not None and (
             not math.isfinite(update.chunk_sec) or not (0.05 <= update.chunk_sec <= 5.0)
         ):
@@ -893,6 +900,8 @@ def update_model(
             stored.pitch_shift = update.pitch_shift
         if update.index_ratio is not None:
             stored.index_ratio = update.index_ratio
+        if update.formant_shift is not None:
+            stored.formant_shift = update.formant_shift
         if update.chunk_sec is not None:
             stored.chunk_sec = update.chunk_sec
         if update.pitch_estimator is not None:

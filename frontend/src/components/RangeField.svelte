@@ -8,6 +8,11 @@
   } = $props();
   let keyboardActive = false;
   let interacting = false;
+  const decimals = $derived.by(() => {
+    const stepText = step.toString();
+    const dot = stepText.indexOf('.');
+    return dot === -1 ? 0 : stepText.length - dot - 1;
+  });
 </script>
 
 <div class="range-field">
@@ -16,7 +21,7 @@
       {#if heading}<h3>{label}</h3>{:else}<span>{label}</span>{/if}
       {#if hint}<span class="muted">{hint}</span>{/if}
     </div>
-    <output>{value === null ? '—' : `${value.toFixed(step < 1 ? 2 : 0)}${unit}`}</output>
+    <output>{value === null ? '—' : `${value.toFixed(decimals)}${unit}`}</output>
   </div>
   <Slider.Root type="single" value={value ?? 0} {min} {max} {step} disabled={disabled || value === null}
     onValueChange={value => { if (interacting) onchange?.(value); }} class="slider" aria-label={label}

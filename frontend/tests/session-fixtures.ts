@@ -82,6 +82,7 @@ export async function mockSession(page: Page) {
         model_id: activeModelId,
         input_pitch_shift: activeModel?.input_pitch_shift ?? 0,
         pitch_shift: activeModel?.pitch_shift ?? 0,
+        formant_shift: activeModel?.formant_shift ?? 0,
         index_ratio: activeModel?.index_ratio ?? 0,
         chunk_sec: activeModel?.chunk_sec ?? 0.5,
         pitch_estimator: activeModel?.pitch_estimator ?? 'rmvpe',

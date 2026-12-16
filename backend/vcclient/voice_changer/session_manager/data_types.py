@@ -39,6 +39,7 @@ class SessionSnapshot(BaseModel):
     input_pitch_shift: int = 0
     pitch_shift: int = 0
     index_ratio: float = 0.0
+    formant_shift: float = 0.0
     chunk_sec: float = 0.5
     pitch_estimator: PitchEstimatorType = "rmvpe"
     extra_frame_sec: float = 0.5

@@ -166,6 +166,7 @@ def onnx_v3_x(
         input_pitch_shift=0,
         pitch_shift=0,
         index_ratio=0,
+        formant_shift=0.0,
     )
 
 
@@ -261,4 +262,5 @@ def onnx_v2_x(
         input_pitch_shift=0,
         pitch_shift=0,
         index_ratio=0,
+        formant_shift=0.0,
     )

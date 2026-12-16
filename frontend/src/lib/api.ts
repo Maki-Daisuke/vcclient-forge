@@ -111,6 +111,7 @@ function parseRuntimeSnapshot(raw: unknown): SessionRuntimeSnapshot {
     recording: boolean(snap.recording),
     inputPitch: snap.input_pitch_shift === undefined ? 0 : numeric(snap.input_pitch_shift),
     pitch: numeric(snap.pitch_shift),
+    formantShift: snap.formant_shift === undefined ? 0 : numeric(snap.formant_shift),
     indexRatio: numeric(snap.index_ratio),
     pitchEstimator: pitchEstimator || null,
     chunkSeconds: numeric(snap.chunk_sec),
@@ -183,6 +184,7 @@ function parseModel(entry: Record<string, unknown>): ModelSummary {
       hasIndex: entry.has_index,
       inputPitch: entry.input_pitch_shift === undefined ? 0 : numeric(entry.input_pitch_shift),
       pitch: numeric(entry.pitch_shift),
+      formantShift: entry.formant_shift === undefined ? 0 : numeric(entry.formant_shift),
       indexRatio: numeric(entry.index_ratio),
       pitchEstimator: text(entry.pitch_estimator) || null,
       embedder,
@@ -674,6 +676,10 @@ export async function updateModelSettings(id: string, edits: ModelEdits, signal:
     if (edits.pitch !== undefined) {
       if (!model.settings.supportsPitch || model.settings.pitch === null || !Number.isInteger(edits.pitch) || edits.pitch < -24 || edits.pitch > 24) invalidResponse();
       changes.pitch_shift = edits.pitch;
+    }
+    if (edits.formantShift !== undefined) {
+      if (!model.settings.supportsPitch || model.settings.formantShift === null || !Number.isFinite(edits.formantShift) || edits.formantShift < -3 || edits.formantShift > 3) invalidResponse();
+      changes.formant_shift = edits.formantShift;
     }
     if (edits.indexRatio !== undefined) {
       if (!model.settings.hasIndex || model.settings.indexRatio === null || !Number.isFinite(edits.indexRatio) || edits.indexRatio < 0 || edits.indexRatio > 1) invalidResponse();
