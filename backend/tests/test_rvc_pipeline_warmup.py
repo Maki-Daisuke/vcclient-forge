@@ -88,11 +88,14 @@ def test_warmup_skips_when_pipeline_incomplete():
 
 @pytest.mark.parametrize("search_fails", [False, True])
 def test_warmup_tunes_faiss_with_index_ratio_zero(mock_rvc_pipeline, monkeypatch, search_fails):
+    import faiss
+
     pipeline = mock_rvc_pipeline
     assert pipeline.slot_info.index_ratio == 0
     pipeline.run = MagicMock()
-    index = MagicMock(d=768)
-    pipeline.index_data = index, np.ones((32, 768), dtype=np.float32)
+    index = faiss.IndexFlatL2(768)
+    index.add(np.ones((32, 768), dtype=np.float32))
+    pipeline.index_data = index
 
     active_threads = 8
     clock_ns = 0
@@ -112,7 +115,7 @@ def test_warmup_tunes_faiss_with_index_ratio_zero(mock_rvc_pipeline, monkeypatch
             raise RuntimeError("FAISS search failed")
         clock_ns += {1: 1_000_000, 2: 350_000, 4: 300_000, 6: 400_000}[active_threads]
 
-    index.search.side_effect = search
+    monkeypatch.setattr(index, "search", search)
     monkeypatch.setattr(rvc_pipeline.os, "process_cpu_count", lambda: 6)
     monkeypatch.setattr(rvc_pipeline.faiss, "omp_get_max_threads", lambda: active_threads)
     monkeypatch.setattr(rvc_pipeline.faiss, "omp_set_num_threads", set_threads)

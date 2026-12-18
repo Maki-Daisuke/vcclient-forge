@@ -122,6 +122,26 @@ def _resample_formant_output(converted: np.ndarray, real_output_size: int, alpha
     return resampled[-real_output_size:]
 
 
+def _reconstruct_faiss_queries(
+    index: faiss.Index,
+    ntotal: int,
+    i_buf: np.ndarray,
+    queries: np.ndarray,
+    dest: np.ndarray,
+) -> None:
+    """Reconstruct matched FAISS vectors in-place, leaving unmatched (-1) rows unblended."""
+    keys = i_buf.reshape(-1)
+    if int(keys.min()) >= 0 and int(keys.max()) < ntotal:
+        index.reconstruct_batch(keys, dest)
+        return
+    for row_idx in range(keys.shape[0]):
+        key = int(keys[row_idx])
+        if 0 <= key < ntotal:
+            index.reconstruct(key, dest[row_idx])
+        else:
+            np.copyto(dest[row_idx], queries[row_idx])
+
+
 class RVCPipeline(VCPipeline):
     processing_window: int = 160
     rvc: RVCInferencer
@@ -130,7 +150,7 @@ class RVCPipeline(VCPipeline):
     gpu_device_id: int
     device: DeviceConfig
     pitch_estimator_type: PitchEstimatorType
-    index_data: tuple[faiss.Index, np.ndarray] | None
+    index_data: faiss.Index | None
     _faiss_thread_count: int | None = None
     pitchf_buffer: np.ndarray | None
     feature_buffer: np.ndarray
@@ -303,8 +323,9 @@ class RVCPipeline(VCPipeline):
     def _tune_faiss_threads(self, sample_count: int) -> None:
         if self.index_data is None or self._faiss_thread_count is not None:
             return
-        index, vectors = self.index_data
-        if len(vectors) == 0:
+        index = self.index_data
+        ntotal = int(index.ntotal)
+        if ntotal <= 0:
             return
 
         original_threads = faiss.omp_get_max_threads()
@@ -316,12 +337,15 @@ class RVCPipeline(VCPipeline):
         if candidates[-1] != max_threads:
             candidates.append(max_threads)
 
-        # Sample the reconstructed vectors to exercise the index without another embedder run.
+        # Sample reconstructed index vectors to exercise search without another embedder run.
         query_count = max(1, round(sample_count / EMBEDDER_HOP_SAMPLES))
-        positions = np.linspace(0, len(vectors) - 1, FAISS_TUNING_REPETITIONS * query_count, dtype=np.intp)
-        batches = vectors[positions].reshape(FAISS_TUNING_REPETITIONS, query_count, index.d)
+        sample_total = FAISS_TUNING_REPETITIONS * query_count
+        positions = np.linspace(0, ntotal - 1, sample_total, dtype=np.int64)
+        sampled = np.empty((sample_total, index.d), dtype=np.float32)
         median_times: dict[int, float] = {}
         try:
+            index.reconstruct_batch(positions, sampled)
+            batches = sampled.reshape(FAISS_TUNING_REPETITIONS, query_count, index.d)
             for thread_count in candidates:
                 faiss.omp_set_num_threads(thread_count)
                 index.search(batches[0], 1)
@@ -379,7 +403,7 @@ class RVCPipeline(VCPipeline):
                 pass
         return self._slot_info
 
-    def _load_index(self, index_file: Path) -> tuple[faiss.Index, np.ndarray]:
+    def _load_index(self, index_file: Path) -> faiss.Index:
         try:
             # Stream via Python file I/O + PyCallbackIOReader because faiss::FileIOReader uses narrow C fopen
             # and fails on non-ASCII Windows paths, without reading the whole file into memory at once.
@@ -392,11 +416,16 @@ class RVCPipeline(VCPipeline):
                 )
                 buffered_reader = faiss.BufferedIOReader(callback_reader)
                 index = faiss.read_index(buffered_reader)
+            ivf_index = faiss.try_extract_index_ivf(index)
+            if ivf_index is not None:
+                ivf_index.make_direct_map()
+            if index.ntotal > 0:
+                probe = np.empty(index.d, dtype=np.float32)
+                index.reconstruct(0, probe)
         except Exception as e:
             logger.error("load index failed. %s", index_file)
             raise RuntimeError(f"Failed to load index '{index_file}': {e}") from e
-        big_npy = index.reconstruct_n(0, index.ntotal)
-        return index, big_npy
+        return index
 
     def get_input_sample_rate(self) -> int:
         return 16000
@@ -746,8 +775,9 @@ class RVCPipeline(VCPipeline):
             pitch_coarse, pitch = None, None
 
         feats = self.embedder.extract_features(audio)
-        if index_data is not None and index_ratio > 0 and feats.shape[1] > 0:
-            index, big_npy = index_data
+        if index_data is not None and index_ratio > 0 and feats.shape[1] > 0 and index_data.ntotal > 0:
+            index = index_data
+            ntotal = int(index.ntotal)
             new_feats = feats[0]
             feats_length = new_feats.shape[0]
             feats_channels = new_feats.shape[1]
@@ -760,13 +790,24 @@ class RVCPipeline(VCPipeline):
             blended_buf = self._feats_blended_buf
 
             if query_len > 0:
-                queries = np.ascontiguousarray(new_feats[feats_length - query_len :, :], dtype=np.float32)
+                query_slice = new_feats[feats_length - query_len :, :]
+                queries = (
+                    query_slice
+                    if query_slice.dtype == np.float32 and query_slice.flags.c_contiguous
+                    else np.ascontiguousarray(query_slice, dtype=np.float32)
+                )
                 if self._faiss_d_buf is None or self._faiss_d_buf.shape[0] != query_len:
                     self._faiss_d_buf = np.empty((query_len, 1), dtype=np.float32)
                     self._faiss_i_buf = np.empty((query_len, 1), dtype=np.int64)
                 assert self._faiss_i_buf is not None
                 index.search(queries, 1, D=self._faiss_d_buf, I=self._faiss_i_buf)
-                np.take(big_npy, self._faiss_i_buf[:, 0], axis=0, out=full_buf[feats_length - query_len :])
+                _reconstruct_faiss_queries(
+                    index,
+                    ntotal,
+                    self._faiss_i_buf,
+                    queries,
+                    full_buf[feats_length - query_len :],
+                )
 
             rem = feats_length - query_len
             if rem > 0:

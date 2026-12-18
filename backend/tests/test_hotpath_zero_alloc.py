@@ -400,31 +400,40 @@ def test_rvc_pipeline_sliding_buffer_and_faiss_blending_match_reference() -> Non
     pipeline._fixed_extra_frame_sec = 0.2
     pipeline.target_frames = 22
 
-    vectors = rng.standard_normal((64, 256), dtype=np.float32)
-    index = faiss.IndexFlatL2(256)
+    vectors = rng.standard_normal((160, 256), dtype=np.float32)
+    quantizer = faiss.IndexFlatL2(256)
+    index = faiss.IndexIVFFlat(quantizer, 256, 4)
+    index.train(vectors)
     index.add(vectors)
-    pipeline.index_data = (index, vectors)
+    index.make_direct_map()
+    pipeline.index_data = index
 
-    raw_feats_seq = [rng.standard_normal((1, 22, 256), dtype=np.float32) for _ in range(3)]
+    raw_feats_seq = [rng.standard_normal((1, 22, 256), dtype=np.float32) for _ in range(5)]
     call_idx = 0
 
     def extract_features(_audio: np.ndarray) -> np.ndarray:
         nonlocal call_idx
-        out = raw_feats_seq[call_idx]
+        out = raw_feats_seq[call_idx % len(raw_feats_seq)]
         call_idx += 1
         return out
 
     captured_feats: list[np.ndarray] = []
+    capture_enabled = True
+    stub_audio_out = np.empty(9280, dtype=np.float32)
 
     def infer(feats, feats_len, pitch_coarse, pitchf, sid, convert_length=None):
         del feats_len, pitch_coarse, pitchf, sid
-        captured_feats.append(feats.copy())
-        return np.full(convert_length or 9280, 0.25, dtype=np.float32)
+        if capture_enabled:
+            captured_feats.append(feats.copy())
+        n = convert_length or 9280
+        out = stub_audio_out[:n]
+        out.fill(0.25)
+        return out
 
     pipeline.embedder = SimpleNamespace(extract_features=extract_features)  # type: ignore[assignment]
     pipeline.pitch_estimator = SimpleNamespace(estimate=lambda *_a, **_k: (None, None))  # type: ignore[assignment]
     pipeline.rvc = SimpleNamespace(infer=infer)  # type: ignore[assignment]
-    pipeline._snapshot_getter = lambda: SimpleNamespace(
+    snapshot = SimpleNamespace(
         extra_frame_sec=0.2,
         noise_gate=-100.0,
         pitch_shift=0,
@@ -433,9 +442,10 @@ def test_rvc_pipeline_sliding_buffer_and_faiss_blending_match_reference() -> Non
         chunk_sec=0.2,
         pitch_estimator="rmvpe",
     )
+    pipeline._snapshot_getter = lambda: snapshot
     pipeline.reset_buffers()
 
-    chunks = [rng.uniform(0.05, 0.2, 3200).astype(np.float32) for _ in range(3)]
+    chunks = [rng.uniform(0.05, 0.2, 3200).astype(np.float32) for _ in range(4)]
     pipeline.run(chunks[0], real_crossfade_sec=0.03)
     ptr_after_first = pipeline.audio_buffer.ctypes.data
     pipeline.run(chunks[1], real_crossfade_sec=0.03)
@@ -462,3 +472,8 @@ def test_rvc_pipeline_sliding_buffer_and_faiss_blending_match_reference() -> Non
     expected_feats_in = upsampled_ref[:, npy_offset * 2 :, :][:, -pipeline.target_frames :, :]
 
     np.testing.assert_allclose(captured_feats[2], expected_feats_in, atol=1e-6)
+
+    # Steady-state FAISS direct-map reconstruct_batch must not allocate a per-chunk feature matrix
+    capture_enabled = False
+    peak = _measure_peak_alloc_bytes(lambda: pipeline.run(chunks[3], real_crossfade_sec=0.03))
+    assert peak < 6144
