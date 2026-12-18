@@ -65,7 +65,9 @@ export interface ConfigurationSnapshot {
 export interface ModelSettingsSnapshot {
   supportsPitch: boolean;
   hasIndex: boolean;
+  inputPitch: number | null;
   pitch: number | null;
+  formantShift: number | null;
   indexRatio: number | null;
   pitchEstimator: string | null;
   embedder: EmbedderSelection | null;
@@ -75,7 +77,9 @@ export interface ModelSettingsSnapshot {
 }
 
 export interface ModelEdits {
+  inputPitch?: number;
   pitch?: number;
+  formantShift?: number;
   indexRatio?: number;
   pitchEstimator?: PitchEstimator;
   chunkSeconds?: number;
@@ -119,7 +123,9 @@ export interface SessionLastError {
 
 export interface SessionRuntimeSnapshot extends ConfigurationSnapshot {
   modelId: string;
+  inputPitch: number | null;
   pitch: number | null;
+  formantShift: number | null;
   indexRatio: number | null;
   pitchEstimator: string | null;
   chunkSeconds: number | null;
@@ -137,7 +143,9 @@ export interface SessionStateSnapshot {
 
 export interface SessionSnapshotPayload {
   model_id: string;
+  input_pitch_shift: number;
   pitch_shift: number;
+  formant_shift: number;
   index_ratio: number;
   chunk_sec: number;
   pitch_estimator: PitchEstimator;

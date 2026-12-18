@@ -3,6 +3,19 @@ import captureUrl from './audio-capture.worklet.js?url';
 
 type SinkAudioContext = AudioContext & { setSinkId?: (id: string) => Promise<void> };
 type BrowserAudioOption = 'echoCancellation' | 'noiseSuppression' | 'autoGainControl';
+
+interface PlaybackTarget {
+  context: AudioContext;
+  gainNode: GainNode;
+  sources: Set<AudioBufferSourceNode>;
+  nextPlayback: number;
+  prerollNeeded: boolean;
+}
+
+function isDuplicateMonitorSink(outputId: string, monitorId: string): boolean {
+  return Boolean(monitorId) && (monitorId === outputId || (outputId === '' && monitorId === 'default'));
+}
+
 const browserAudioStorageKey = 'vcclient-forge.browser-audio.v1';
 const clientGainStorageKey = 'vcclient-forge.client-gain.v1';
 const minOutputPrerollSec = 0.02;
@@ -46,11 +59,12 @@ export class ClientAudio {
   outputs = $state<MediaDeviceInfo[]>([]);
   inputId = $state('');
   outputId = $state('');
+  monitorId = $state('');
   private options = $state(loadBrowserAudioOptions());
   private gains = $state(loadClientGains());
   private inputGainNode: GainNode | null = null;
-  private outputGainNode: GainNode | null = null;
   private context: AudioContext | null = null;
+  private monitorContext: AudioContext | null = null;
   private stream: MediaStream | null = null;
   private socket: WebSocket | null = null;
   private capture: AudioWorkletNode | null = null;
@@ -58,12 +72,13 @@ export class ClientAudio {
   private outputAnalyser: AnalyserNode | null = null;
   private readonly inputSamples = new Float32Array(2048);
   private readonly outputSamples = new Float32Array(2048);
-  private sources = new Set<AudioBufferSourceNode>();
-  private nextPlayback = 0;
-  private prerollNeeded = true;
+  private outputPlayback: PlaybackTarget | null = null;
+  private monitorPlayback: PlaybackTarget | null = null;
   private generation = 0;
 
-  get canSelectOutput() { return typeof AudioContext !== 'undefined' && 'setSinkId' in AudioContext.prototype; }
+  get canSelectOutput() {
+    return typeof AudioContext !== 'undefined' && typeof (AudioContext.prototype as SinkAudioContext).setSinkId === 'function';
+  }
 
   get echoCancellation() { return this.options.echoCancellation; }
   get noiseSuppression() { return this.options.noiseSuppression; }
@@ -74,8 +89,12 @@ export class ClientAudio {
   setGain(key: 'inputGain' | 'outputGain', value: number) {
     if (!Number.isFinite(value) || value < 0 || value > 10 || (key === 'inputGain' && this.autoGainControl)) return;
     this.gains = { ...this.gains, [key]: value };
-    const node = key === 'inputGain' ? this.inputGainNode : this.outputGainNode;
-    if (node) node.gain.value = value;
+    if (key === 'inputGain') {
+      if (this.inputGainNode) this.inputGainNode.gain.value = value;
+    } else {
+      if (this.outputPlayback) this.outputPlayback.gainNode.gain.value = value;
+      if (this.monitorPlayback) this.monitorPlayback.gainNode.gain.value = value;
+    }
     try { localStorage.setItem(clientGainStorageKey, JSON.stringify(this.gains)); }
     catch { /* Keep the current page usable if browser storage is unavailable. */ }
   }
@@ -96,6 +115,17 @@ export class ClientAudio {
     const devices = await navigator.mediaDevices.enumerateDevices();
     this.inputs = devices.filter(device => device.kind === 'audioinput' && device.deviceId);
     this.outputs = devices.filter(device => device.kind === 'audiooutput' && device.deviceId);
+    if (this.inputs.length > 0 && this.inputId && !this.inputs.some(device => device.deviceId === this.inputId)) {
+      this.inputId = '';
+    }
+    if (this.outputs.length > 0) {
+      if (this.outputId && !this.outputs.some(device => device.deviceId === this.outputId)) {
+        this.outputId = '';
+      }
+      if (this.monitorId && (!this.outputs.some(device => device.deviceId === this.monitorId) || isDuplicateMonitorSink(this.outputId, this.monitorId))) {
+        this.monitorId = '';
+      }
+    }
   }
 
   async requestDevices() {
@@ -107,7 +137,8 @@ export class ClientAudio {
 
   readMeters(): { input: number; output: number; outputBuffer: number } | null {
     const context = this.context;
-    if (!context || context.state !== 'running' || !this.inputAnalyser || !this.outputAnalyser) return null;
+    const outputPlayback = this.outputPlayback;
+    if (!context || context.state !== 'running' || !this.inputAnalyser || !this.outputAnalyser || !outputPlayback) return null;
     const rms = (analyser: AnalyserNode, samples: Float32Array<ArrayBuffer>) => {
       analyser.getFloatTimeDomainData(samples);
       let sum = 0;
@@ -117,8 +148,55 @@ export class ClientAudio {
     return {
       input: rms(this.inputAnalyser, this.inputSamples),
       output: rms(this.outputAnalyser, this.outputSamples),
-      outputBuffer: Math.max(0, this.nextPlayback - context.currentTime),
+      outputBuffer: Math.max(0, outputPlayback.nextPlayback - context.currentTime),
     };
+  }
+
+  private async setContextSink(context: AudioContext, sinkId: string): Promise<void> {
+    const setSinkId = (context as SinkAudioContext).setSinkId;
+    if (typeof setSinkId !== 'function') throw new Error('Selecting an output device is not supported by this browser.');
+    await setSinkId.call(context, sinkId);
+  }
+
+  private schedulePlayback(
+    target: PlaybackTarget,
+    samples: Float32Array<ArrayBuffer>,
+    outputRate: number,
+    hasSignal: boolean,
+    tailHasSignal: boolean,
+  ): void {
+    const { context } = target;
+    if (target.nextPlayback - context.currentTime > 1) {
+      for (const source of target.sources) source.stop();
+      target.sources.clear();
+      target.nextPlayback = 0;
+      target.prerollNeeded = true;
+    }
+    const buffer = context.createBuffer(1, samples.length, outputRate);
+    buffer.copyToChannel(samples, 0);
+    const source = context.createBufferSource();
+    source.buffer = buffer;
+    source.connect(target.gainNode);
+    source.onended = () => target.sources.delete(source);
+    target.sources.add(source);
+    if (hasSignal && target.prerollNeeded) {
+      const prerollSec = Math.max(minOutputPrerollSec, buffer.duration * outputPrerollChunkRatio);
+      target.nextPlayback = Math.max(target.nextPlayback, context.currentTime + prerollSec);
+    } else {
+      target.nextPlayback = Math.max(target.nextPlayback, context.currentTime);
+    }
+    target.prerollNeeded = !tailHasSignal;
+    source.start(target.nextPlayback);
+    target.nextPlayback += buffer.duration;
+  }
+
+  private stopPlayback(target: PlaybackTarget | null): void {
+    if (!target) return;
+    target.gainNode.disconnect();
+    for (const source of target.sources) source.stop();
+    target.sources.clear();
+    target.nextPlayback = 0;
+    target.prerollNeeded = true;
   }
 
   async prepareCapture(inputRate: number): Promise<void> {
@@ -131,18 +209,19 @@ export class ClientAudio {
       || (this.options.autoGainControl && !this.supportsOption('autoGainControl'))) {
       throw new Error('The browser does not support the selected audio processing.');
     }
+    if (isDuplicateMonitorSink(this.outputId, this.monitorId)) {
+      throw new Error('The monitor device must be different from the output device.');
+    }
     const generation = ++this.generation;
-    this.nextPlayback = 0;
-    this.prerollNeeded = true;
     const context = new AudioContext({ sampleRate: inputRate, latencyHint: 'interactive' });
     this.context = context;
+    const monitorContext = this.monitorId ? new AudioContext({ latencyHint: 'interactive' }) : null;
+    this.monitorContext = monitorContext;
     try {
       if (context.sampleRate !== inputRate) throw new Error('The browser does not support the required input sample rate.');
-      if (this.outputId) {
-        const setSinkId = (context as SinkAudioContext).setSinkId;
-        if (!setSinkId) throw new Error('Selecting an output device is not supported by this browser.');
-        await setSinkId.call(context, this.outputId);
-      }
+      if (this.outputId) await this.setContextSink(context, this.outputId);
+      if (monitorContext && this.monitorId) await this.setContextSink(monitorContext, this.monitorId);
+      if (generation !== this.generation) return;
       const stream = await navigator.mediaDevices.getUserMedia({ audio: {
         ...(this.inputId ? { deviceId: { exact: this.inputId } } : {}), channelCount: 1,
         echoCancellation: this.options.echoCancellation ? { exact: true } : false,
@@ -159,7 +238,7 @@ export class ClientAudio {
       }
       await this.refreshDevices();
       await context.audioWorklet.addModule(captureUrl);
-      await context.resume();
+      await (monitorContext ? Promise.all([context.resume(), monitorContext.resume()]) : context.resume());
       if (generation !== this.generation) return;
       const inputAnalyser = context.createAnalyser();
       const outputAnalyser = context.createAnalyser();
@@ -168,13 +247,19 @@ export class ClientAudio {
       inputGainNode.gain.value = this.autoGainControl ? 1 : this.inputGain;
       outputGainNode.gain.value = this.outputGain;
       this.inputGainNode = inputGainNode;
-      this.outputGainNode = outputGainNode;
       inputAnalyser.fftSize = this.inputSamples.length;
       outputAnalyser.fftSize = this.outputSamples.length;
       this.inputAnalyser = inputAnalyser;
       this.outputAnalyser = outputAnalyser;
       outputGainNode.connect(outputAnalyser);
       outputAnalyser.connect(context.destination);
+      this.outputPlayback = { context, gainNode: outputGainNode, sources: new Set(), nextPlayback: 0, prerollNeeded: true };
+      if (monitorContext) {
+        const monitorGainNode = monitorContext.createGain();
+        monitorGainNode.gain.value = this.outputGain;
+        monitorGainNode.connect(monitorContext.destination);
+        this.monitorPlayback = { context: monitorContext, gainNode: monitorGainNode, sources: new Set(), nextPlayback: 0, prerollNeeded: true };
+      }
     } catch (error) {
       this.stop();
       throw error;
@@ -185,9 +270,10 @@ export class ClientAudio {
     const context = this.context;
     const stream = this.stream;
     const inputGainNode = this.inputGainNode;
-    const outputGainNode = this.outputGainNode;
+    const outputPlayback = this.outputPlayback;
+    const monitorPlayback = this.monitorPlayback;
     const inputAnalyser = this.inputAnalyser;
-    if (!context || !stream || !inputGainNode || !outputGainNode || !inputAnalyser) {
+    if (!context || !stream || !inputGainNode || !outputPlayback || !inputAnalyser) {
       throw new Error('Audio capture is not prepared.');
     }
     const generation = this.generation;
@@ -236,12 +322,6 @@ export class ClientAudio {
         if (generation !== this.generation || !(data instanceof ArrayBuffer) || data.byteLength % 4) return;
         const samples = new Float32Array(data);
         if (!samples.length) return;
-        if (this.nextPlayback - context.currentTime > 1) {
-          for (const source of this.sources) source.stop();
-          this.sources.clear();
-          this.nextPlayback = 0;
-          this.prerollNeeded = true;
-        }
         const hasSignal = samples.some(sample => sample !== 0);
         const tailStart = Math.max(0, samples.length - Math.max(1, Math.round(outputRate * 0.01)));
         let tailHasSignal = false;
@@ -251,22 +331,10 @@ export class ClientAudio {
             break;
           }
         }
-        const buffer = context.createBuffer(1, samples.length, outputRate);
-        buffer.copyToChannel(samples, 0);
-        const source = context.createBufferSource();
-        source.buffer = buffer;
-        source.connect(outputGainNode);
-        source.onended = () => this.sources.delete(source);
-        this.sources.add(source);
-        if (hasSignal && this.prerollNeeded) {
-          const prerollSec = Math.max(minOutputPrerollSec, buffer.duration * outputPrerollChunkRatio);
-          this.nextPlayback = Math.max(this.nextPlayback, context.currentTime + prerollSec);
-        } else {
-          this.nextPlayback = Math.max(this.nextPlayback, context.currentTime);
+        this.schedulePlayback(outputPlayback, samples, outputRate, hasSignal, tailHasSignal);
+        if (monitorPlayback) {
+          this.schedulePlayback(monitorPlayback, samples, outputRate, hasSignal, tailHasSignal);
         }
-        this.prerollNeeded = !tailHasSignal;
-        source.start(this.nextPlayback);
-        this.nextPlayback += buffer.duration;
       };
       const capture = new AudioWorkletNode(context, 'audio-capture');
       this.capture = capture;
@@ -300,9 +368,11 @@ export class ClientAudio {
     this.capture?.disconnect();
     this.capture = null;
     this.inputGainNode?.disconnect();
-    this.outputGainNode?.disconnect();
     this.inputGainNode = null;
-    this.outputGainNode = null;
+    this.stopPlayback(this.outputPlayback);
+    this.outputPlayback = null;
+    this.stopPlayback(this.monitorPlayback);
+    this.monitorPlayback = null;
     this.inputAnalyser?.disconnect();
     this.outputAnalyser?.disconnect();
     this.inputAnalyser = null;
@@ -318,11 +388,9 @@ export class ClientAudio {
       socket.onclose = null;
       socket.close();
     }
-    for (const source of this.sources) source.stop();
-    this.sources.clear();
-    this.nextPlayback = 0;
-    this.prerollNeeded = true;
     if (this.context) void this.context.close();
     this.context = null;
+    if (this.monitorContext) void this.monitorContext.close();
+    this.monitorContext = null;
   }
 }

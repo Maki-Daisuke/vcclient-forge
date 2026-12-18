@@ -109,7 +109,9 @@ function parseRuntimeSnapshot(raw: unknown): SessionRuntimeSnapshot {
     modelId: snap.model_id,
     passThrough: boolean(snap.pass_through),
     recording: boolean(snap.recording),
+    inputPitch: snap.input_pitch_shift === undefined ? 0 : numeric(snap.input_pitch_shift),
     pitch: numeric(snap.pitch_shift),
+    formantShift: snap.formant_shift === undefined ? 0 : numeric(snap.formant_shift),
     indexRatio: numeric(snap.index_ratio),
     pitchEstimator: pitchEstimator || null,
     chunkSeconds: numeric(snap.chunk_sec),
@@ -180,7 +182,9 @@ function parseModel(entry: Record<string, unknown>): ModelSummary {
     settings: {
       supportsPitch: entry.supports_f0,
       hasIndex: entry.has_index,
+      inputPitch: entry.input_pitch_shift === undefined ? 0 : numeric(entry.input_pitch_shift),
       pitch: numeric(entry.pitch_shift),
+      formantShift: entry.formant_shift === undefined ? 0 : numeric(entry.formant_shift),
       indexRatio: numeric(entry.index_ratio),
       pitchEstimator: text(entry.pitch_estimator) || null,
       embedder,
@@ -619,14 +623,15 @@ export async function readModel(id: string, signal: AbortSignal): Promise<ModelS
 
 export async function updateModelInfo(
   id: string,
-  updates: { name?: string; embedder?: string; icon?: File | null },
+  updates: { name?: string; embedder?: string; inputPitch?: number; icon?: File | null },
   signal: AbortSignal,
 ): Promise<ModelSummary> {
   if (!id.trim()) invalidResponse();
   let latestRaw: Record<string, unknown> | null = null;
-  const payload: Record<string, string> = {};
+  const payload: Record<string, string | number> = {};
   if (updates.name !== undefined) payload.name = updates.name;
   if (updates.embedder !== undefined) payload.embedder = updates.embedder;
+  if (updates.inputPitch !== undefined) payload.input_pitch_shift = updates.inputPitch;
   if (Object.keys(payload).length > 0) {
     latestRaw = object(await responseJson(await fetch(`/api/models/${encodeURIComponent(id)}`, {
       method: 'PUT',
@@ -650,6 +655,7 @@ export async function updateModelInfo(
   if (model.id !== id) invalidResponse();
   if (updates.name !== undefined && model.name !== updates.name.trim()) throw new ApiError('not_applied');
   if (updates.embedder !== undefined && model.settings?.embedder !== updates.embedder) throw new ApiError('not_applied');
+  if (updates.inputPitch !== undefined && model.settings?.inputPitch !== updates.inputPitch) throw new ApiError('not_applied');
   if (updates.icon && !model.imageUrl) throw new ApiError('not_applied');
   return model;
 }
@@ -663,9 +669,17 @@ export async function updateModelSettings(id: string, edits: ModelEdits, signal:
     const model = parseModel(raw);
     if (model.id !== id || !model.settings) invalidResponse();
     const changes: Record<string, number | string> = {};
+    if (edits.inputPitch !== undefined) {
+      if (!Number.isInteger(edits.inputPitch) || edits.inputPitch < -12 || edits.inputPitch > 12) invalidResponse();
+      changes.input_pitch_shift = edits.inputPitch;
+    }
     if (edits.pitch !== undefined) {
       if (!model.settings.supportsPitch || model.settings.pitch === null || !Number.isInteger(edits.pitch) || edits.pitch < -24 || edits.pitch > 24) invalidResponse();
       changes.pitch_shift = edits.pitch;
+    }
+    if (edits.formantShift !== undefined) {
+      if (!model.settings.supportsPitch || model.settings.formantShift === null || !Number.isFinite(edits.formantShift) || edits.formantShift < -3 || edits.formantShift > 3) invalidResponse();
+      changes.formant_shift = edits.formantShift;
     }
     if (edits.indexRatio !== undefined) {
       if (!model.settings.hasIndex || model.settings.indexRatio === null || !Number.isFinite(edits.indexRatio) || edits.indexRatio < 0 || edits.indexRatio > 1) invalidResponse();

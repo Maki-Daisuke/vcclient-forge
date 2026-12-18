@@ -34,8 +34,10 @@ class StoredModelParams(BaseModel):
     pitch_estimator: PitchEstimatorType = "rmvpe"
     version: str = ""
     chunk_sec: float = 0.5
+    input_pitch_shift: int = 0
     pitch_shift: int = 0
     index_ratio: float = 0.0
+    formant_shift: float = 0.0
 
     _onnx_migrated: bool = PrivateAttr(default=True)
     _legacy_raw_embedder: object = PrivateAttr(default=None)
@@ -114,8 +116,10 @@ class StoredModelParams(BaseModel):
             version=self.version,
             has_icon=has_icon,
             icon_revision=self.icon_revision,
+            input_pitch_shift=self.input_pitch_shift,
             pitch_shift=self.pitch_shift,
             index_ratio=self.index_ratio,
+            formant_shift=self.formant_shift,
             chunk_sec=self.chunk_sec,
             pitch_estimator=self.pitch_estimator,
         )
@@ -135,8 +139,10 @@ class Model(BaseModel):
     version: str
     has_icon: bool
     icon_revision: int
+    input_pitch_shift: int = 0
     pitch_shift: int
     index_ratio: float
+    formant_shift: float = 0.0
     chunk_sec: float
     pitch_estimator: PitchEstimatorType
 
@@ -146,8 +152,10 @@ class ModelUpdate(BaseModel):
 
     name: str | None = None
     embedder: EmbedderSelection | None = None
+    input_pitch_shift: int | None = None
     pitch_shift: int | None = None
     index_ratio: float | None = None
+    formant_shift: float | None = None
     chunk_sec: float | None = None
     pitch_estimator: PitchEstimatorType | None = None
 

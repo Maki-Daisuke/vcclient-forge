@@ -153,6 +153,7 @@ class _RecordingStubPipeline(VCPipeline):
 def _make_snapshot(
     *,
     enable_noise_suppression: bool,
+    input_pitch_shift: int = 0,
     pass_through: bool = False,
     input_mode: str = "client",
     audio_monitor_device_index: int = -1,
@@ -167,6 +168,7 @@ def _make_snapshot(
         compute_device_id=0,
         input_mode=input_mode,
         audio_monitor_device_index=audio_monitor_device_index,
+        input_pitch_shift=input_pitch_shift,
         enable_noise_suppression=enable_noise_suppression,
         enable_high_pass_filter=enable_high_pass_filter,
         high_pass_filter_cutoff=high_pass_filter_cutoff,

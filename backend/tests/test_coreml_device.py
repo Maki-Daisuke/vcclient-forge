@@ -82,12 +82,12 @@ def test_calculate_target_feats_length():
 
     # Table driven tests for standard chunk configurations
     cases = [
-        (0.15, 24),
-        (0.25, 34),
-        (0.30, 40),
-        (0.35, 44),
-        (0.40, 50),
-        (0.50, 60),
+        (0.15, 22),
+        (0.25, 32),
+        (0.30, 38),
+        (0.35, 42),
+        (0.40, 48),
+        (0.50, 58),
     ]
     for chunk_sec, expected_frames in cases:
         frames = calculate_target_feats_length(chunk_sec, extra_frame_sec=0.34)

@@ -32,6 +32,7 @@ from ..voice_changer_const import (
     PitchEstimatorType,
 )
 from .crossfade_processor import CrossfadeProcessor
+from .input_pitch_shifter import InputPitchShifter
 from .noise_gate import evaluate_chunk_noise_gate
 from .rnnoise_processor import RnnoiseProcessor
 from .vc_pipelines.pipeline_manager import PipelineManager
@@ -48,6 +49,8 @@ class VoiceChanger(EventEmitter):
     crossfade_processor: CrossfadeProcessor
     rnnoise_processor: RnnoiseProcessor
     _rnnoise_active: bool
+    input_pitch_shifter: InputPitchShifter
+    _input_pitch_active: bool
     bulk_process: threading.Thread | None
     vc_pipeline: VCPipeline | None
     output_record: list[np.ndarray]
@@ -109,6 +112,8 @@ class VoiceChanger(EventEmitter):
         self.crossfade_processor = CrossfadeProcessor()
         self.rnnoise_processor = RnnoiseProcessor()
         self._rnnoise_active = False
+        self.input_pitch_shifter = InputPitchShifter()
+        self._input_pitch_active = False
         self.bulk_process = None
         self.vc_pipeline = None
         self._active_snapshot = None
@@ -331,6 +336,8 @@ class VoiceChanger(EventEmitter):
         self.waveform_rest = np.array([], dtype=np.float32)
         self.rnnoise_processor.reset()
         self._rnnoise_active = False
+        self.input_pitch_shifter.reset()
+        self._input_pitch_active = False
         self._passthrough_gate_active = False
         self._passthrough_gate_open = True
         self._passthrough_gate_below_samples = 0
@@ -753,6 +760,11 @@ class VoiceChanger(EventEmitter):
         enable_low_pass_filter = bool(source.enable_low_pass_filter)
         low_pass_cutoff = float(source.low_pass_filter_cutoff)
         noise_gate = float(source.noise_gate)
+        if snap is not None:
+            input_pitch_shift = int(snap.input_pitch_shift)
+        else:
+            slot_info = getattr(getattr(self, "vc_pipeline", None), "slot_info", None)
+            input_pitch_shift = slot_info.input_pitch_shift if isinstance(slot_info, RVCSlotInfo) else 0
         input_sr = self._get_effective_input_sample_rate(conf)
 
         input_data_type = waveform.dtype
@@ -780,6 +792,20 @@ class VoiceChanger(EventEmitter):
             enable_low_pass=enable_low_pass_filter,
             low_cutoff=low_pass_cutoff,
         )
+
+        if input_pitch_shift != 0:
+            if not hasattr(self, "input_pitch_shifter"):
+                self.input_pitch_shifter = InputPitchShifter()
+            self._input_pitch_active = True
+            filtered_waveform = self.input_pitch_shifter.process(
+                filtered_waveform,
+                input_sr,
+                input_pitch_shift,
+            )
+        elif getattr(self, "_input_pitch_active", False):
+            self._input_pitch_active = False
+            if hasattr(self, "input_pitch_shifter"):
+                self.input_pitch_shifter.reset()
 
         if pass_through or getattr(self, "vc_pipeline", None) is None:
             if not getattr(self, "_passthrough_gate_active", False):

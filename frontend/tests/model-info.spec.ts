@@ -102,7 +102,7 @@ test('keeps the dialog open while saving', async ({ page }) => {
   const editor = await openEditor(page);
   await editor.getByLabel('名前', { exact: true }).fill('保存中の名前');
   await editor.getByRole('button', { name: '保存' }).click();
-  await expect(editor.getByRole('status')).toHaveText('モデル情報を保存しています…');
+  await expect(editor.locator('p[role="status"]')).toHaveText('モデル情報を保存しています…');
   await expect(editor.getByRole('button', { name: 'キャンセル' })).toBeDisabled();
   await page.keyboard.press('Escape');
   await expect(editor).toBeVisible();
@@ -178,4 +178,128 @@ test('cancels unsaved embedder changes', async ({ page }) => {
   await page.getByRole('region', { name: 'モデル選択' }).getByRole('button', { name: '詳細設定', exact: true }).click();
   await expect(editor.getByRole('combobox', { name: '特徴抽出器', exact: true })).toHaveValue('auto');
   expect(state.modelWrites).toHaveLength(0);
+});
+
+async function nudgeInputPitch(editor: ReturnType<Page['getByRole']>, delta: number) {
+  const slider = editor.getByRole('slider', { name: '入力ピッチ調整' });
+  await slider.focus();
+  const key = delta >= 0 ? 'ArrowRight' : 'ArrowLeft';
+  for (let i = 0; i < Math.abs(delta); i++) {
+    await slider.press(key);
+  }
+}
+
+test('saves input pitch shift while stopped without sending session updates', async ({ page }) => {
+  const state = await mockSession(page);
+  const editor = await openEditor(page);
+  const slider = editor.getByRole('slider', { name: '入力ピッチ調整' });
+  await expect(slider).toBeEnabled();
+  await expect(slider).toHaveAttribute('aria-valuenow', '0');
+
+  await nudgeInputPitch(editor, 4);
+  await expect(slider).toHaveAttribute('aria-valuenow', '4');
+  await editor.getByRole('button', { name: '保存' }).click();
+
+  await expect(editor).toHaveCount(0);
+  expect(state.sessionWrites).toHaveLength(0);
+  expect(state.modelWrites).toHaveLength(1);
+  expect(state.modelWrites[0].data).toEqual({ input_pitch_shift: 4 });
+  expect(state.models.find(model => model.id === 'model_b')!.input_pitch_shift).toBe(4);
+});
+
+test('previews input pitch live while running and reverts on cancel or Escape', async ({ page }) => {
+  const state = await mockSession(page);
+  state.active = true;
+  const modelB = state.models.find(model => model.id === 'model_b')!;
+  modelB.input_pitch_shift = 2;
+
+  const editor = await openEditor(page);
+  const slider = editor.getByRole('slider', { name: '入力ピッチ調整' });
+  await expect(slider).toHaveAttribute('aria-valuenow', '2');
+
+  await nudgeInputPitch(editor, 3);
+  await expect.poll(() => state.sessionWrites.at(-1)?.input_pitch_shift).toBe(5);
+  expect(state.modelWrites).toHaveLength(0);
+
+  await editor.getByRole('button', { name: 'キャンセル', exact: true }).click();
+  await expect(editor).toHaveCount(0);
+  await expect.poll(() => state.sessionWrites.at(-1)?.input_pitch_shift).toBe(2);
+  expect(state.modelWrites).toHaveLength(0);
+  expect(modelB.input_pitch_shift).toBe(2);
+
+  // Reopen, preview again, and dismiss with Escape -> reverts cleanly.
+  await page.getByRole('region', { name: 'モデル選択' }).getByRole('button', { name: '詳細設定', exact: true }).click();
+  await nudgeInputPitch(editor, -4);
+  await expect.poll(() => state.sessionWrites.at(-1)?.input_pitch_shift).toBe(-2);
+  await page.keyboard.press('Escape');
+  await expect(editor).toHaveCount(0);
+  await expect.poll(() => state.sessionWrites.at(-1)?.input_pitch_shift).toBe(2);
+});
+
+test('previews input pitch live while running and persists on save without reverting', async ({ page }) => {
+  const state = await mockSession(page);
+  state.active = true;
+  const editor = await openEditor(page);
+
+  await nudgeInputPitch(editor, 5);
+  await expect.poll(() => state.sessionWrites.at(-1)?.input_pitch_shift).toBe(5);
+  const writesBeforeSave = state.sessionWrites.length;
+
+  await editor.getByRole('button', { name: '保存' }).click();
+  await expect(editor).toHaveCount(0);
+
+  expect(state.modelWrites).toHaveLength(1);
+  expect(state.modelWrites[0].data).toEqual({ input_pitch_shift: 5 });
+  expect(state.models.find(model => model.id === 'model_b')!.input_pitch_shift).toBe(5);
+  expect(state.sessionWrites).toHaveLength(writesBeforeSave);
+});
+
+test('reverts live input pitch preview on cancel after a failed save', async ({ page }) => {
+  const state = await mockSession(page);
+  state.active = true;
+  state.modelStatus = 500;
+  const modelB = state.models.find(model => model.id === 'model_b')!;
+  modelB.input_pitch_shift = 1;
+
+  const editor = await openEditor(page);
+  await nudgeInputPitch(editor, 4);
+  await expect.poll(() => state.sessionWrites.at(-1)?.input_pitch_shift).toBe(5);
+
+  await editor.getByRole('button', { name: '保存' }).click();
+  await expect(editor.getByRole('alert')).toContainText('モデル情報を保存できませんでした');
+
+  await editor.getByRole('button', { name: 'キャンセル', exact: true }).click();
+  await expect(editor).toHaveCount(0);
+  await expect.poll(() => state.sessionWrites.at(-1)?.input_pitch_shift).toBe(1);
+  expect(modelB.input_pitch_shift).toBe(1);
+});
+
+test('continues sending live input pitch previews across track clicks and thumb drags', async ({ page }) => {
+  const state = await mockSession(page);
+  state.active = true;
+  const modelB = state.models.find(model => model.id === 'model_b')!;
+  modelB.input_pitch_shift = 5;
+
+  const editor = await openEditor(page);
+  const sliderTrack = editor.locator('.slider').first();
+  const thumb = editor.getByRole('slider', { name: '入力ピッチ調整' });
+  const box = (await sliderTrack.boundingBox())!;
+
+  // Track click moves away from 5 -> sends PUT /api/session.
+  await page.mouse.click(box.x + box.width * 0.1, box.y + box.height * 0.5);
+  await expect.poll(() => state.sessionWrites.length).toBe(1);
+  const clickedPitch = state.sessionWrites[0].input_pitch_shift as number;
+  expect(clickedPitch).toBeLessThan(0);
+
+  // Grabbing the thumb itself emits pointerdown with the unchanged value before dragging right.
+  const tbox = (await thumb.boundingBox())!;
+  await page.mouse.move(tbox.x + tbox.width / 2, tbox.y + tbox.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width * 0.9, box.y + box.height * 0.5, { steps: 10 });
+  await page.mouse.up();
+  await expect.poll(() => state.sessionWrites.at(-1)?.input_pitch_shift).toBeGreaterThan(0);
+
+  await editor.getByRole('button', { name: 'キャンセル', exact: true }).click();
+  await expect(editor).toHaveCount(0);
+  await expect.poll(() => state.sessionWrites.at(-1)?.input_pitch_shift).toBe(5);
 });

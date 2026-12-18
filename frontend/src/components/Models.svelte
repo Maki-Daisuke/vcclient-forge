@@ -1,8 +1,9 @@
 <script lang="ts">
   import { Trash2, SlidersHorizontal, RefreshCw } from '@lucide/svelte';
   import { Dialog, Tooltip } from 'bits-ui';
-  import { untrack } from 'svelte';
+  import { onDestroy, untrack } from 'svelte';
   import PreviewDialog from './PreviewDialog.svelte';
+  import RangeField from './RangeField.svelte';
   import UploadDialog from './UploadDialog.svelte';
   import CatalogStatus from './CatalogStatus.svelte';
   import ModelImage from './ModelImage.svelte';
@@ -22,7 +23,11 @@
   let editModelId = $state<string | null>(null);
   let editName = $state('');
   let editEmbedder = $state('');
+  let editInputPitch = $state(0);
   let editIcon = $state<File | null>(null);
+  let initialInputPitch = 0;
+  let wasEditOpen = false;
+  let editSaved = false;
   let iconPreviewUrl = $state<string | null>(null);
   let confirmOpen = $state(false);
   let reordering = $state(false);
@@ -40,18 +45,43 @@
   );
   const validIcon = $derived(!editIcon || (editIcon.size > 0 && /\.(png|jpe?g|webp|gif|avif|bmp)$/i.test(editIcon.name)
     && (!editIcon.type || editIcon.type.startsWith('image/'))));
-  const editChanged = $derived(editName !== (currentModel?.name ?? '') || editIcon !== null || embedderChanged);
+  const inputPitchChanged = $derived(editInputPitch !== (currentModel?.settings?.inputPitch ?? 0));
+  const editChanged = $derived(
+    editName !== (currentModel?.name ?? '') || editIcon !== null || embedderChanged || inputPitchChanged,
+  );
 
   $effect(() => {
-    if (editOpen) {
+    if (editOpen && !wasEditOpen) {
+      wasEditOpen = true;
+      editSaved = false;
       const model = untrack(() => session.currentModel);
       editModelId = model?.id ?? null;
       editName = model?.name ?? '';
       editEmbedder = model?.settings?.embedder ?? 'auto';
+      editInputPitch = model?.settings?.inputPitch ?? 0;
+      initialInputPitch = editInputPitch;
       editIcon = null;
       session.modelInfoError = null;
+    } else if (!editOpen && wasEditOpen) {
+      wasEditOpen = false;
+      if (!editSaved && editModelId !== null) {
+        session.revertInputPitchPreview(editModelId, initialInputPitch);
+      }
     }
   });
+
+  onDestroy(() => {
+    if (wasEditOpen && !editSaved && editModelId !== null) {
+      session.revertInputPitchPreview(editModelId, initialInputPitch);
+    }
+  });
+
+  function handleInputPitchChange(value: number) {
+    editInputPitch = value;
+    if (editModelId !== null && session.active === true && session.sessionState?.snapshot?.modelId === editModelId) {
+      session.previewInputPitch(editModelId, value);
+    }
+  }
 
   $effect(() => {
     const file = editOpen && validIcon ? editIcon : null;
@@ -63,7 +93,10 @@
   async function saveModelInfo() {
     if (editModelId === null || !validIcon || !editChanged || !editName.trim()) return;
     if (embedderChanged && session.active === true) return;
-    if (await session.saveModelInfo(editModelId, editName, editIcon, editEmbedder)) editOpen = false;
+    if (await session.saveModelInfo(editModelId, editName, editIcon, editEmbedder, editInputPitch)) {
+      editSaved = true;
+      editOpen = false;
+    }
   }
 
   function beginReorder() {
@@ -200,6 +233,10 @@
       </select>
     </label>
     <p class="muted field-hint">{ui.t(session.active === true ? 'forge.embedder_stopped' : 'forge.embedder_hint')}</p>
+    <RangeField label={ui.t('forge.input_pitch')} value={editInputPitch} min={-12} max={12} step={1}
+      disabled={!session.canManageModels || currentModel?.status !== 'ready'}
+      onchange={handleInputPitchChange} oncommit={() => session.flushInputPitchPreview()} />
+    <p class="muted field-hint">{ui.t('forge.input_pitch_hint')}</p>
     {#if !validIcon}<p role="alert">{ui.t('forge.model_icon_invalid')}</p>{/if}
     {#if session.modelInfoError}<p role="alert">{ui.t('forge.model_info_save_failed')}</p>{/if}
     {#if session.modelInfoSaving}<p role="status">{ui.t('forge.model_info_saving')}</p>{/if}

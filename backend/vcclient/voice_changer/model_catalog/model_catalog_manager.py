@@ -226,8 +226,10 @@ def _to_rvc_slot_info(stored: StoredModelParams, entry_dir: Path) -> RVCSlotInfo
         pitch_estimator=stored.pitch_estimator,
         version=stored.version,
         chunk_sec=stored.chunk_sec,
+        input_pitch_shift=stored.input_pitch_shift,
         pitch_shift=stored.pitch_shift,
         index_ratio=stored.index_ratio,
+        formant_shift=stored.formant_shift,
     )
 
 
@@ -501,8 +503,10 @@ def _migrate_single_legacy_slot(
         pitch_estimator=raw_params.get("pitch_estimator", "rmvpe"),
         version=version_val,
         chunk_sec=float(raw_params.get("chunk_sec", 0.5)),
+        input_pitch_shift=int(raw_params.get("input_pitch_shift", 0)),
         pitch_shift=int(raw_params.get("pitch_shift", 0)),
         index_ratio=float(raw_params.get("index_ratio", 0.0)),
+        formant_shift=float(raw_params.get("formant_shift", 0.0)),
     )
     if estimated is None:
         stored.mark_onnx_migration_pending(
@@ -781,8 +785,10 @@ def create_model(
                 pitch_estimator=estimated.pitch_estimator,
                 version=estimated.version,
                 chunk_sec=estimated.chunk_sec,
+                input_pitch_shift=estimated.input_pitch_shift,
                 pitch_shift=estimated.pitch_shift,
                 index_ratio=estimated.index_ratio,
+                formant_shift=estimated.formant_shift,
             )
             _atomic_write_text(target_dir / voice_changer_const.SLOT_PARAM_FILE, stored.dump_params_json())
 
@@ -825,12 +831,18 @@ def update_model(
             next_name = update.name.strip()
             if not next_name:
                 raise DomainApiError(422, "validation_error", "Model name must not be empty.")
+        if update.input_pitch_shift is not None and not (-12 <= update.input_pitch_shift <= 12):
+            raise DomainApiError(422, "validation_error", "input_pitch_shift must be between -12 and 12.")
         if update.pitch_shift is not None and not (-24 <= update.pitch_shift <= 24):
             raise DomainApiError(422, "validation_error", "pitch_shift must be between -24 and 24.")
         if update.index_ratio is not None and (
             not math.isfinite(update.index_ratio) or not (0.0 <= update.index_ratio <= 1.0)
         ):
             raise DomainApiError(422, "validation_error", "index_ratio must be between 0.0 and 1.0.")
+        if update.formant_shift is not None and (
+            not math.isfinite(update.formant_shift) or not (-3.0 <= update.formant_shift <= 3.0)
+        ):
+            raise DomainApiError(422, "validation_error", "formant_shift must be between -3.0 and 3.0.")
         if update.chunk_sec is not None and (
             not math.isfinite(update.chunk_sec) or not (0.05 <= update.chunk_sec <= 5.0)
         ):
@@ -882,10 +894,14 @@ def update_model(
                 stored.emb_channels = inspected_meta.emb_channels
                 stored.metadata_embedder = inspected_meta.metadata_embedder
                 stored.mark_onnx_migrated()
+        if update.input_pitch_shift is not None:
+            stored.input_pitch_shift = update.input_pitch_shift
         if update.pitch_shift is not None:
             stored.pitch_shift = update.pitch_shift
         if update.index_ratio is not None:
             stored.index_ratio = update.index_ratio
+        if update.formant_shift is not None:
+            stored.formant_shift = update.formant_shift
         if update.chunk_sec is not None:
             stored.chunk_sec = update.chunk_sec
         if update.pitch_estimator is not None:
