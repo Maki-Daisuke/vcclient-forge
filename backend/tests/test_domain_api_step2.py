@@ -12,6 +12,8 @@ from vcclient.device import DeviceConfig
 from vcclient.server.api_common import set_active_model_id_getter
 from vcclient.server.vcserver_rest_api import get_rest_api
 from vcclient.voice_changer import voice_changer_const
+from vcclient.voice_changer.configuration_manager import configuration_manager as configuration_manager_mod
+from vcclient.voice_changer.configuration_manager.configuration_manager import ConfigurationManager
 from vcclient.voice_changer.data_types.slot_manager_data_types import RVCSlotInfo
 from vcclient.voice_changer.model_catalog import model_catalog_manager, sanitize_model_dirname
 from vcclient.voice_changer.settings_manager import settings_manager
@@ -26,6 +28,8 @@ def domain_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generator[tup
 
     monkeypatch.setattr(voice_changer_const, "ModelDir", model_dir)
     monkeypatch.setattr(voice_changer_const, "ConfigFile", config_file)
+    monkeypatch.setattr(configuration_manager_mod, "ConfigFile", config_file)
+    monkeypatch.setattr(ConfigurationManager, "_instance", None)
     set_active_model_id_getter(None)
 
     def fake_estimate(model_path: Path) -> RVCSlotInfo:
@@ -1150,6 +1154,8 @@ def test_model_channel_validation_uses_model_onnx_body_on_create_and_update(
     config_file = tmp_path / "settings" / "vc_conf.json"
     monkeypatch.setattr(voice_changer_const, "ModelDir", model_dir)
     monkeypatch.setattr(voice_changer_const, "ConfigFile", config_file)
+    monkeypatch.setattr(configuration_manager_mod, "ConfigFile", config_file)
+    monkeypatch.setattr(ConfigurationManager, "_instance", None)
     monkeypatch.setattr(api_common, "_active_model_id_getter", None)
     monkeypatch.setattr(model_catalog_manager, "_cached_model_dir", None)
     monkeypatch.setattr(model_catalog_manager, "_cached_slot_infos", {})
@@ -1267,6 +1273,8 @@ def test_unsupported_embedder_preserved_in_metadata_with_auto_reset_runtime_fall
     config_file = tmp_path / "settings" / "vc_conf.json"
     monkeypatch.setattr(voice_changer_const, "ModelDir", model_dir)
     monkeypatch.setattr(voice_changer_const, "ConfigFile", config_file)
+    monkeypatch.setattr(configuration_manager_mod, "ConfigFile", config_file)
+    monkeypatch.setattr(ConfigurationManager, "_instance", None)
     monkeypatch.setattr(api_common, "_active_model_id_getter", None)
     monkeypatch.setattr(model_catalog_manager, "_cached_model_dir", None)
     monkeypatch.setattr(model_catalog_manager, "_cached_slot_infos", {})
@@ -1443,6 +1451,8 @@ def test_create_model_rejects_fixed_512ch_v3_onnx_and_cleans_up(
     config_file = tmp_path / "settings" / "vc_conf.json"
     monkeypatch.setattr(voice_changer_const, "ModelDir", model_dir)
     monkeypatch.setattr(voice_changer_const, "ConfigFile", config_file)
+    monkeypatch.setattr(configuration_manager_mod, "ConfigFile", config_file)
+    monkeypatch.setattr(ConfigurationManager, "_instance", None)
     monkeypatch.setattr(api_common, "_active_model_id_getter", None)
     monkeypatch.setattr(model_catalog_manager, "_cached_model_dir", None)
     monkeypatch.setattr(model_catalog_manager, "_cached_slot_infos", {})
@@ -1497,6 +1507,8 @@ def test_unreadable_onnx_keeps_entry_eligible_for_migration_until_file_restored(
     config_file = tmp_path / "settings" / "vc_conf.json"
     monkeypatch.setattr(voice_changer_const, "ModelDir", model_dir)
     monkeypatch.setattr(voice_changer_const, "ConfigFile", config_file)
+    monkeypatch.setattr(configuration_manager_mod, "ConfigFile", config_file)
+    monkeypatch.setattr(ConfigurationManager, "_instance", None)
     monkeypatch.setattr(api_common, "_active_model_id_getter", None)
     monkeypatch.setattr(model_catalog_manager, "_cached_model_dir", None)
     monkeypatch.setattr(model_catalog_manager, "_cached_slot_infos", {})

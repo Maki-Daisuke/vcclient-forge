@@ -272,3 +272,29 @@ def test_load_audio_settings_json_does_not_coerce_bool_sample_rate() -> None:
     loaded = load_audio_settings_json(json.dumps({"audio_input_device_sample_rate": False}))
     assert isinstance(loaded, dict)
     assert loaded["audio_input_device_sample_rate"] is False
+
+
+def test_patching_voice_changer_const_config_file_redirects_configuration_manager(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vcclient.voice_changer import voice_changer_const
+    from vcclient.voice_changer.configuration_manager import configuration_manager as cm_mod
+
+    sentinel_file = tmp_path / "workspace_sentinel" / "vc_conf.json"
+    sentinel_file.parent.mkdir(parents=True, exist_ok=True)
+    sentinel_bytes = b'{"model_id": "keep-me-intact"}\n'
+    sentinel_file.write_bytes(sentinel_bytes)
+
+    # Restore cm_mod.ConfigFile to its initial import-time sentinel while patching only voice_changer_const.ConfigFile.
+    monkeypatch.setattr(cm_mod, "ConfigFile", cm_mod._INITIAL_CONFIG_FILE)
+    redirected_file = tmp_path / "nested_test_dir" / "vc_conf.json"
+    monkeypatch.setattr(voice_changer_const, "ConfigFile", redirected_file)
+    monkeypatch.setattr(ConfigurationManager, "_instance", None)
+
+    cm = ConfigurationManager.get_instance()
+    cm.voice_changer_configuration.model_id = "test-model-xyz"
+    cm.save_voice_changer_configuration()
+
+    assert redirected_file.is_file()
+    assert json.loads(redirected_file.read_text(encoding="utf-8"))["model_id"] == "test-model-xyz"
+    assert sentinel_file.read_bytes() == sentinel_bytes
