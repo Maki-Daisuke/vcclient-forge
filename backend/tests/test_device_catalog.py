@@ -143,7 +143,7 @@ def test_device_config_resolve_provider() -> None:
     with patch("onnxruntime.get_available_providers", return_value=["CUDAExecutionProvider", "CPUExecutionProvider"]):
         providers, opts = cuda_dev._resolve_provider()
         assert providers == ["CUDAExecutionProvider"]
-        assert opts == [{"device_id": 0}]
+        assert opts == [{"device_id": 0, "cudnn_conv1d_pad_to_nc1d": 1}]
 
     dml_dev = DeviceConfig(
         id=2,
