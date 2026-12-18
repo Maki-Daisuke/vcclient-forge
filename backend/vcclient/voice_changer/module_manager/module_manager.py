@@ -57,9 +57,7 @@ class Source:
 SourceINFO = {
     "Default": Source(
         Name="Default:Global-HuggingFace",
-        url={
-            "Default":"Default"
-        },
+        url={"Default": "Default"},
     ),
     "CN": Source(
         Name="Mirror:China-Modelscope@HelloWorldCoder",
@@ -221,7 +219,10 @@ def download_module(id: str, callback: ModuleDownloadCallback) -> None:
         target_module.url = SourceINFO[UseSource].url[id]
     elif UseSource != "Default":
         print(f"Warning: No URL found for module {id} in source {UseSource}. Using default URL.", flush=True)
-        print(f"Default URL: {target_module.url} , consider downloading the file yourself and save it as {target_module.save_to} if error is shown.", flush=True)
+        print(
+            f"Default URL: {target_module.url} , consider downloading the file yourself and save it as {target_module.save_to} if error is shown.",
+            flush=True,
+        )
     for exist_thread_id, exist_thread in list(_download_threads.items()):
         if exist_thread is None or exist_thread.is_alive():
             continue
