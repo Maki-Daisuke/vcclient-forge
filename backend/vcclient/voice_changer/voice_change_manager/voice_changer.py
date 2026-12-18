@@ -6,7 +6,6 @@ from typing import Any
 
 import numpy as np
 import samplerate as sr
-from scipy import signal
 from scipy.io import wavfile
 
 from vcclient.logger import logger
@@ -32,6 +31,7 @@ from ..voice_changer_const import (
     PitchEstimatorType,
 )
 from .crossfade_processor import CrossfadeProcessor
+from .input_filter_processor import InputFilterProcessor
 from .input_pitch_shifter import InputPitchShifter
 from .noise_gate import evaluate_chunk_noise_gate
 from .rnnoise_processor import RnnoiseProcessor
@@ -63,15 +63,8 @@ class VoiceChanger(EventEmitter):
     monitor_sample_rate: int
     vc_chunk_sec: float
     chunk_size: int
-    bh: np.ndarray
-    ah: np.ndarray
-    bl: np.ndarray
-    al: np.ndarray
-    bb: np.ndarray
-    ab: np.ndarray
+    input_filter_processor: InputFilterProcessor
     _active_snapshot: Any
-    _filter_coeffs: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None
-    _filter_coeffs_key: tuple[int, float, float] | None
     _passthrough_gate_active: bool
     _passthrough_gate_open: bool
     _passthrough_gate_below_samples: int
@@ -114,11 +107,10 @@ class VoiceChanger(EventEmitter):
         self._rnnoise_active = False
         self.input_pitch_shifter = InputPitchShifter()
         self._input_pitch_active = False
+        self.input_filter_processor = InputFilterProcessor()
         self.bulk_process = None
         self.vc_pipeline = None
         self._active_snapshot = None
-        self._filter_coeffs = None
-        self._filter_coeffs_key = None
         self.output_record = []
         self.resampler_in = sr.Resampler("sinc_best", channels=1)
         self.resampler_out = sr.Resampler("sinc_best", channels=1)
@@ -304,33 +296,21 @@ class VoiceChanger(EventEmitter):
             self._set_io_sample_rate()
             return None
 
-    @staticmethod
-    def _compute_filter_coeffs(
-        input_sample_rate: int,
-        high_cutoff: float,
-        low_cutoff: float,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        (bh, ah) = signal.butter(N=5, Wn=high_cutoff, btype="high", fs=input_sample_rate)
-        clamped_low = min(low_cutoff, (input_sample_rate / 2) * 0.9)
-        (bl, al) = signal.butter(N=5, Wn=clamped_low, btype="low", fs=input_sample_rate)
-        (bb, ab) = signal.butter(N=5, Wn=[high_cutoff, clamped_low], btype="band", fs=input_sample_rate)
-        return (bh, ah, bl, al, bb, ab)
+    def _get_input_filter_processor(self) -> InputFilterProcessor:
+        processor = getattr(self, "input_filter_processor", None)
+        if processor is None:
+            processor = InputFilterProcessor()
+            self.input_filter_processor = processor
+        return processor
 
     def _generate_filter(self) -> None:
         if hasattr(self, "input_sample_rate") is False:
             return None
 
         conf = ConfigurationManager.get_instance().get_voice_changer_configuration()
-        coeffs = self._compute_filter_coeffs(
+        self._get_input_filter_processor().prepare_coefficients(
             self.input_sample_rate, conf.high_pass_filter_cutoff, conf.low_pass_filter_cutoff
         )
-        self._filter_coeffs = coeffs
-        self._filter_coeffs_key = (
-            self.input_sample_rate,
-            float(conf.high_pass_filter_cutoff),
-            float(conf.low_pass_filter_cutoff),
-        )
-        (self.bh, self.ah, self.bl, self.al, self.bb, self.ab) = coeffs
 
     def reset_client_stream_buffers(self) -> None:
         self._bulk_in_buf = None
@@ -340,6 +320,7 @@ class VoiceChanger(EventEmitter):
         self._rnnoise_active = False
         self.input_pitch_shifter.reset()
         self._input_pitch_active = False
+        self._get_input_filter_processor().reset()
         self._passthrough_gate_active = False
         self._passthrough_gate_open = True
         self._passthrough_gate_below_samples = 0
@@ -387,18 +368,11 @@ class VoiceChanger(EventEmitter):
         self.vc_info.low_pass_filter_cutoff = snapshot.low_pass_filter_cutoff
         self.vc_info.enable_noise_suppression = snapshot.enable_noise_suppression
         self._set_io_sample_rate()
-        coeffs = self._compute_filter_coeffs(
+        self._get_input_filter_processor().prepare_coefficients(
             self.input_sample_rate,
             snapshot.high_pass_filter_cutoff,
             snapshot.low_pass_filter_cutoff,
         )
-        self._filter_coeffs = coeffs
-        self._filter_coeffs_key = (
-            self.input_sample_rate,
-            float(snapshot.high_pass_filter_cutoff),
-            float(snapshot.low_pass_filter_cutoff),
-        )
-        (self.bh, self.ah, self.bl, self.al, self.bb, self.ab) = coeffs
         self.crossfade_processor = CrossfadeProcessor()
         self.reset_client_stream_buffers()
         if snapshot.enable_noise_suppression:
@@ -408,24 +382,18 @@ class VoiceChanger(EventEmitter):
 
     def apply_live_snapshot(self, snapshot: Any) -> None:
         prev = getattr(self, "_active_snapshot", None)
+        filter_processor = self._get_input_filter_processor()
         if (
             prev is None
             or prev.high_pass_filter_cutoff != snapshot.high_pass_filter_cutoff
             or prev.low_pass_filter_cutoff != snapshot.low_pass_filter_cutoff
-            or getattr(self, "_filter_coeffs", None) is None
+            or filter_processor._coeffs is None
         ):
-            coeffs = self._compute_filter_coeffs(
+            filter_processor.prepare_coefficients(
                 self.input_sample_rate,
                 snapshot.high_pass_filter_cutoff,
                 snapshot.low_pass_filter_cutoff,
             )
-            self._filter_coeffs = coeffs
-            self._filter_coeffs_key = (
-                self.input_sample_rate,
-                float(snapshot.high_pass_filter_cutoff),
-                float(snapshot.low_pass_filter_cutoff),
-            )
-            (self.bh, self.ah, self.bl, self.al, self.bb, self.ab) = coeffs
         if snapshot.enable_noise_suppression:
             self.rnnoise_processor.ensure_loaded()
         self.vc_info.enable_high_pass_filter = snapshot.enable_high_pass_filter
@@ -457,15 +425,6 @@ class VoiceChanger(EventEmitter):
             self.vc_info.low_pass_filter_cutoff = conf.low_pass_filter_cutoff
             self._generate_filter()
             return None
-
-    def _exec_filter_in_high_pass(self, waveform: np.ndarray) -> np.ndarray:
-        return signal.filtfilt(self.bh, self.ah, waveform)
-
-    def _exec_filter_in_low_pass(self, waveform: np.ndarray) -> np.ndarray:
-        return signal.filtfilt(self.bl, self.al, waveform)
-
-    def _exec_filter_in_band_pass(self, waveform: np.ndarray) -> np.ndarray:
-        return signal.filtfilt(self.bb, self.ab, waveform)
 
     def _exec_resample_in(self, waveform: np.ndarray) -> np.ndarray:
         ratio = self.vc_info.resample_ratio_in
@@ -796,25 +755,14 @@ class VoiceChanger(EventEmitter):
         enable_low_pass: bool,
         low_cutoff: float,
     ) -> np.ndarray:
-        if not enable_high_pass and not enable_low_pass:
-            return waveform
-        try:
-            key = (input_sample_rate, float(high_cutoff), float(low_cutoff))
-            coeffs = getattr(self, "_filter_coeffs", None)
-            if coeffs is None or getattr(self, "_filter_coeffs_key", None) != key:
-                coeffs = self._compute_filter_coeffs(input_sample_rate, high_cutoff, low_cutoff)
-                self._filter_coeffs = coeffs
-                self._filter_coeffs_key = key
-                (self.bh, self.ah, self.bl, self.al, self.bb, self.ab) = coeffs
-            bh, ah, bl, al, bb, ab = coeffs
-            if enable_high_pass and enable_low_pass:
-                return np.asarray(signal.filtfilt(bb, ab, waveform), dtype=np.float32)
-            if enable_high_pass:
-                return np.asarray(signal.filtfilt(bh, ah, waveform), dtype=np.float32)
-            return np.asarray(signal.filtfilt(bl, al, waveform), dtype=np.float32)
-        except Exception as e:
-            logger.warning("Failed to filter_in(ignored): %s", e)
-            return waveform
+        return self._get_input_filter_processor().process(
+            waveform,
+            input_sample_rate=input_sample_rate,
+            enable_high_pass=enable_high_pass,
+            high_cutoff=high_cutoff,
+            enable_low_pass=enable_low_pass,
+            low_cutoff=low_cutoff,
+        )
 
     def _convert_chunk(self, waveform: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
         """Convert waveform.
