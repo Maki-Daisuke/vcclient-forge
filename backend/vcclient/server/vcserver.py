@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import os
+import socket
 import threading
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import portpicker
 import uvicorn
@@ -17,6 +19,64 @@ if TYPE_CHECKING:
     from vcclient.server.vcserver_websocket import WebSocketHub
 
 
+def _bind_exclusive_windows_sockets(host: str, port: int) -> list[socket.socket]:
+    """Pre-bind TCP listening sockets with `SO_EXCLUSIVEADDRUSE` on Windows.
+
+    Without `SO_EXCLUSIVEADDRUSE`, WinSock2 permits `127.0.0.1:<port>` (used by the desktop host)
+    and `0.0.0.0:<port>` (used by standalone/dev backend) to bind and listen simultaneously, silently
+    routing `localhost:<port>` traffic to the older `127.0.0.1` listener instead of failing on startup.
+    """
+    target_host: str | None = None if host == "" else host
+    infos = socket.getaddrinfo(
+        target_host,
+        port,
+        family=socket.AF_UNSPEC,
+        type=socket.SOCK_STREAM,
+        flags=socket.AI_PASSIVE,
+    )
+    unique_infos: list[tuple[Any, Any, int, Any]] = []
+    seen: set[tuple[Any, Any]] = set()
+    for af, socktype, proto, _canonname, sa in infos:
+        key = (af, sa)
+        if key not in seen:
+            seen.add(key)
+            unique_infos.append((af, socktype, proto, sa))
+
+    sockets: list[socket.socket] = []
+    resolved_port = port
+    completed = False
+    try:
+        for af, socktype, proto, sa in unique_infos:
+            try:
+                sock = socket.socket(af, socktype, proto)
+            except OSError:
+                continue
+            try:
+                if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                if af == socket.AF_INET6 and hasattr(socket, "IPPROTO_IPV6"):
+                    sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                bind_addr = (sa[0], resolved_port, *sa[2:]) if (port == 0 and resolved_port != 0) else sa
+                sock.bind(bind_addr)
+                if resolved_port == 0:
+                    resolved_port = int(sock.getsockname()[1])
+                sock.setblocking(False)
+                sockets.append(sock)
+            except OSError as err:
+                sock.close()
+                if err.errno == errno.EADDRNOTAVAIL:
+                    continue
+                raise
+        if not sockets:
+            raise OSError(f"Could not bind on any address for {host!r}:{port}")
+        completed = True
+        return sockets
+    finally:
+        if not completed:
+            for s in sockets:
+                s.close()
+
+
 class VCServer:
     port: int = 0
     server_thread: threading.Thread | None = None
@@ -24,6 +84,7 @@ class VCServer:
     loop: asyncio.AbstractEventLoop
     app: FastAPI
     ws_hub: WebSocketHub
+    startup_error: OSError | None = None
 
     def __init__(
         self,
@@ -35,8 +96,10 @@ class VCServer:
         self.port = port if port is not None else portpicker.pick_unused_port()
         self.app = get_rest_api()
         self.ws_hub = self.app.state.ws_hub
+        self.startup_error = None
 
     def start(self):
+        self.startup_error = None
         config = uvicorn.Config(
             self.app,
             host=self.host,
@@ -61,9 +124,27 @@ class VCServer:
         else:
             self.loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self.loop)
+        bound_sockets: list[socket.socket] | None = None
         try:
-            self.loop.run_until_complete(self.server.serve())
+            if os.name == "nt" and isinstance(self.server, uvicorn.Server) and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                cfg_host = self.server.config.host
+                cfg_port = self.server.config.port
+                try:
+                    bound_sockets = _bind_exclusive_windows_sockets(cfg_host, cfg_port)
+                except OSError as exc:
+                    self.startup_error = exc
+                    logger.error("Failed to bind %s:%s: %s", cfg_host, cfg_port, exc)
+                    return
+                self.loop.run_until_complete(self.server.serve(sockets=bound_sockets))
+            else:
+                self.loop.run_until_complete(self.server.serve())
         finally:
+            if bound_sockets is not None:
+                for sock in bound_sockets:
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
             try:
                 self.loop.run_until_complete(self.stop_all_sockets())
             except Exception:

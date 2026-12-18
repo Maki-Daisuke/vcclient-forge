@@ -158,7 +158,8 @@ def start_server(
         if is_app_stopping():
             return
         if vcserver.server_thread is not None and not vcserver.server_thread.is_alive():
-            raise RuntimeError("Backend failed to listen; check whether the port is already in use")
+            detail = f": {vcserver.startup_error}" if vcserver.startup_error is not None else ""
+            raise RuntimeError(f"Backend failed to listen; check whether the port is already in use{detail}")
         if time.monotonic() >= deadline:
             raise TimeoutError("Backend did not become ready within the startup timeout")
         time.sleep(0.05)
