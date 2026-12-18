@@ -24,11 +24,13 @@ from .openvino_patch import (
     patch_rmvpe_model_for_openvino,
     patch_rvc_model_for_openvino,
 )
+from .ort_runner import OrtSingleOutputRunner
 from .runtime_env import setup_runtime_env
 
 __all__ = [
     "COREML_CONV_MEMORY_LIMIT",
     "DeviceConfig",
+    "OrtSingleOutputRunner",
     "calculate_target_feats_length",
     "find_openvino_ep_device",
     "find_tensorrt_rtx_ep_device",

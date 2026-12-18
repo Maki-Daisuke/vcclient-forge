@@ -184,13 +184,37 @@ def test_rvc_inferencer_static_shape_padding_and_slicing():
     from vcclient.voice_changer.voice_change_manager.inferencer.rvc_inferencer_onnx_f0 import RVCInferencerOnnxF0
     from vcclient.voice_changer.voice_change_manager.inferencer.rvc_inferencer_onnx_nof0 import RVCInferencerOnnxNoF0
 
+    class MockIOBinding:
+        def __init__(self):
+            self.inputs = {}
+            self.output_ov = None
+
+        def clear_binding_inputs(self):
+            self.inputs.clear()
+
+        def bind_cpu_input(self, name, arr):
+            self.inputs[name] = arr
+
+        def bind_ortvalue_output(self, _name, ov):
+            self.output_ov = ov
+
+        def synchronize_outputs(self):
+            pass
+
     class MockSession:
         def __init__(self):
             self.last_inputs = {}
 
+        def io_binding(self):
+            return MockIOBinding()
+
         def run(self, output_names, input_feed, run_options=None):
             self.last_inputs = input_feed
             return [np.zeros(100, dtype=np.float32)]
+
+        def run_with_iobinding(self, io):
+            self.last_inputs = dict(io.inputs)
+            io.output_ov.numpy().fill(0.0)
 
     # Test F0 inferencer
     inf_f0 = RVCInferencerOnnxF0()

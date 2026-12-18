@@ -4,7 +4,7 @@ from pathlib import Path
 
 import numpy as np
 
-from vcclient.device import DeviceConfig, get_device
+from vcclient.device import DeviceConfig, OrtSingleOutputRunner, get_device
 
 from ...data_types.voice_changer_data_types import PitchEstimatorInfo
 from ...voice_changer_const import PitchEstimatorType
@@ -23,6 +23,7 @@ class FCPEOnnxPitchEstimator(PitchEstimator):
     _coarse_bufs: tuple[np.ndarray, np.ndarray] | None = None
     _mel_scratch: np.ndarray | None = None
     _buf_slot: int = 0
+    _ort_runner: OrtSingleOutputRunner | None = None
 
     def __init__(
         self,
@@ -108,11 +109,16 @@ class FCPEOnnxPitchEstimator(PitchEstimator):
                 np.copyto(self._input_buf[0, pad_size:, 0], audio, casting="unsafe")
                 input_audio = self._input_buf
 
-            output = self.onnx_session.run(
-                ["f0_hz"],
+            runner = self._ort_runner
+            if runner is None:
+                runner = OrtSingleOutputRunner()
+                self._ort_runner = runner
+            raw_f0 = runner.run(
+                self.onnx_session,
+                "f0_hz",
                 {"audio": input_audio},
             )
-            f0 = np.asarray(output[0]).reshape(-1)
+            f0 = np.asarray(raw_f0).reshape(-1)
             f0_coarse, pitch, mel_scratch = self._acquire_output_buffers(pitch_length)
             pitch_row = pitch[0]
             if f0.shape[0] < pitch_length:

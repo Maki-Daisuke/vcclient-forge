@@ -4,7 +4,7 @@ from pathlib import Path
 
 import numpy as np
 
-from vcclient.device import DeviceConfig, get_device
+from vcclient.device import DeviceConfig, OrtSingleOutputRunner, get_device
 
 from ...data_types.voice_changer_data_types import PitchEstimatorInfo
 from ...voice_changer_const import PitchEstimatorType
@@ -18,6 +18,7 @@ class RMVPEOnnxPitchEstimator(PitchEstimator):
     _coarse_bufs: tuple[np.ndarray, np.ndarray] | None = None
     _mel_scratch: np.ndarray | None = None
     _buf_slot: int = 0
+    _ort_runner: OrtSingleOutputRunner | None = None
 
     def __init__(
         self,
@@ -121,14 +122,19 @@ class RMVPEOnnxPitchEstimator(PitchEstimator):
                 np.copyto(self._waveform_buf[0, pad_len:], audio, casting="unsafe")
                 waveform_2d = self._waveform_buf
 
-            output = self.onnx_session.run(
-                ["pitchf"],
+            runner = self._ort_runner
+            if runner is None:
+                runner = OrtSingleOutputRunner()
+                self._ort_runner = runner
+            raw_pitch = runner.run(
+                self.onnx_session,
+                "pitchf",
                 {
                     "waveform": waveform_2d,
                     "threshold": self._THRESHOLD,
                 },
             )
-            f0 = np.asarray(output[0]).reshape(-1)
+            f0 = np.asarray(raw_pitch).reshape(-1)
             f0_coarse, pitch, mel_scratch = self._acquire_output_buffers(pitch_length)
             pitch_row = pitch[0]
             if f0.shape[0] < pitch_length:

@@ -319,9 +319,10 @@ flowchart LR
 
 ### Phase 2: Stable Runtime Shapes & GPU IO Binding
 
-- First evaluate existing dynamic ONNX models with fixed runtime input shapes, warmup, and reusable device buffers. Fixed-shape export or named-dimension overrides are follow-up options, not prerequisites for every improvement.
+- **Implemented baseline**: `OrtSingleOutputRunner` (`backend/vcclient/device/ort_runner.py`) reuses shape-keyed, double-buffered host `OrtValue` output arrays via ONNX Runtime `IOBinding` (`clear_binding_inputs()` + `bind_cpu_input()` + `run_with_iobinding()` + `synchronize_outputs()`) across `ContentvecOnnx` (requesting only the active layer output), `RMVPEOnnxPitchEstimator`, `FCPEOnnxPitchEstimator`, `RVCInferencerOnnxF0`, and `RVCInferencerOnnxNoF0`, paired with pre-allocated NumPy buffers in `RVCPipeline`, `CrossfadeProcessor`, `RnnoiseProcessor`, `InputPitchShifter`, and `LocalVoiceChangerInterface`.
+- Next, evaluate fixed runtime input shapes (including static dimension derivation for NPU front-ends) and device-resident `OrtValue` handoffs across stages. Fixed-shape export or named-dimension overrides remain follow-up options, not prerequisites for every improvement.
 - Define shapes per stage: waveform `[1, N]`, ContentVec/RVC features `[1, T, D]`, pitch `[1, T]`, and model-specific outputs. Preserve RMVPE/FCPE padding and feature/F0 alignment requirements.
-- For CUDA, use pre-allocated `OrtValue` inputs/outputs and IO Binding where supported. `SessionOptions.enable_mem_pattern` is already `True` by default; enabling it alone is not a new optimization.
+- For GPU stages where stage-to-stage data stays on device, evaluate pre-allocated device `OrtValue` inputs/outputs alongside the existing host-output `IOBinding`. `SessionOptions.enable_mem_pattern` is already `True` by default; enabling it alone is not a new optimization.
 - For DirectML, set `enable_mem_pattern = False` and `execution_mode = ORT_SEQUENTIAL`, and serialize runs on each session. Keep CPU/DirectML tuning separate from CUDA-specific capture.
 - If static export proves beneficial, extend [`export2onnx.py`](../backend/vcclient/voice_changer/slot_manager/onnx_exporter/export2onnx.py) while retaining existing model compatibility.
 - **Acceptance**: Measured transfer/timing improvements with stable memory use and equivalent audio quality; normal inference remains available.

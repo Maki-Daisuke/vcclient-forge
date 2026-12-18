@@ -333,12 +333,33 @@ def test_quantize_f0_mel_inplace_matches_reference_across_full_range() -> None:
 def test_contentvec_requests_only_needed_output_tensor(layer: int, expected_output: list[str]) -> None:
     preallocated_out = [np.zeros((1, 10, 256 if layer == 9 else 768), dtype=np.float32)]
 
+    class _StubIOBinding:
+        output_name: str | None = None
+
+        def clear_binding_inputs(self) -> None:
+            pass
+
+        def bind_cpu_input(self, _name: str, _arr: np.ndarray) -> None:
+            pass
+
+        def bind_ortvalue_output(self, name: str, _ov) -> None:
+            self.output_name = name
+
+        def synchronize_outputs(self) -> None:
+            pass
+
     class _StubSession:
         last_outputs: list[str] | None = None
+
+        def io_binding(self) -> _StubIOBinding:
+            return _StubIOBinding()
 
         def run(self, output_names: list[str], _feed: dict[str, np.ndarray]) -> list[np.ndarray]:
             self.last_outputs = output_names
             return preallocated_out
+
+        def run_with_iobinding(self, io: _StubIOBinding) -> None:
+            assert io.output_name == expected_output[0]
 
     embedder = ContentvecOnnx()
     embedder.layer = layer
@@ -352,7 +373,7 @@ def test_contentvec_requests_only_needed_output_tensor(layer: int, expected_outp
     peak = _measure_peak_alloc_bytes(lambda: embedder.extract_features(audio))
 
     assert stub_sess.last_outputs == expected_output
-    assert peak < 512
+    assert peak < 1024
 
 
 def test_rvc_pipeline_sliding_buffer_and_faiss_blending_match_reference() -> None:

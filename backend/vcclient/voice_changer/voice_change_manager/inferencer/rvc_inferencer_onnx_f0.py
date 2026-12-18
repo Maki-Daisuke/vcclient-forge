@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from vcclient.device import DeviceConfig, get_device
+from vcclient.device import DeviceConfig, OrtSingleOutputRunner, get_device
 from vcclient.logger import logger
 from vcclient.voice_changer.data_types.voice_changer_data_types import RVCInferencerInfo
 
@@ -12,6 +12,7 @@ from .rvc_inferencer import RVCInferencer, extract_onnx_audio_output
 class RVCInferencerOnnxF0(RVCInferencer):
     _p_len_buf: np.ndarray | None = None
     _feats_buf: np.ndarray | None = None
+    _ort_runner: OrtSingleOutputRunner | None = None
 
     def load_model(
         self,
@@ -47,6 +48,8 @@ class RVCInferencerOnnxF0(RVCInferencer):
 
         logger.info("ONNX model loaded: %s, first_input_type: %s", self.file, first_input_type)
         self.inferencer_type_version = inferencer_type_version
+        if self._ort_runner is not None:
+            self._ort_runner.clear()
         return self
 
     def infer(
@@ -107,8 +110,13 @@ class RVCInferencerOnnxF0(RVCInferencer):
                 np.copyto(self._feats_buf, feats, casting="unsafe")
                 feats_feed = self._feats_buf
 
-            audio1 = self.onnx_session.run(
-                ["audio"],
+            runner = self._ort_runner
+            if runner is None:
+                runner = OrtSingleOutputRunner()
+                self._ort_runner = runner
+            raw_audio = runner.run(
+                self.onnx_session,
+                "audio",
                 {
                     "feats": feats_feed,
                     "p_len": np.ascontiguousarray(pitch_length, dtype=np.int64),
@@ -118,7 +126,7 @@ class RVCInferencerOnnxF0(RVCInferencer):
                 },
             )
 
-            return extract_onnx_audio_output(audio1[0])
+            return extract_onnx_audio_output(raw_audio)
         except Exception as e:
             raise RuntimeError(f"Exeption in {self.__class__.__name__}", e)
 
