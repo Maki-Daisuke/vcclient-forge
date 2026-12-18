@@ -668,3 +668,78 @@ test('closes both audio contexts without starting backend session if monitor set
   expect(closed).toContain(0);
   expect(closed).toContain(1);
 });
+
+test('recycles transferred AudioWorklet capture buffers across frames without dropping samples', async ({ page }) => {
+  const state = await mockSession(page);
+  state.config.input_mode = 'client';
+  state.outputSampleRate = 48000;
+  const frameSamples: number[] = [];
+  let packetSizesValid = true;
+  await page.routeWebSocket(/\/api\/ws\/audio$/, socket => {
+    socket.onMessage(message => {
+      if (!(message instanceof Buffer)) return;
+      if (message.byteLength !== 2048 * Float32Array.BYTES_PER_ELEMENT) {
+        packetSizesValid = false;
+        return;
+      }
+      const floats = new Float32Array(message.buffer, message.byteOffset, 2048);
+      frameSamples.push(floats[0]);
+    });
+  });
+  await page.addInitScript(() => {
+    const stats = { recycledCount: 0, detachedAfterRecycle: true };
+    (window as unknown as { recycleStats: typeof stats }).recycleStats = stats;
+
+    const OriginalWorkletNode = window.AudioWorkletNode;
+    window.AudioWorkletNode = class extends OriginalWorkletNode {
+      constructor(context: BaseAudioContext, name: string, options?: AudioWorkletNodeOptions) {
+        super(context, name, options);
+        const originalPostMessage = this.port.postMessage.bind(this.port);
+        this.port.postMessage = ((message: unknown, transferOrOptions?: Transferable[] | StructuredSerializeOptions) => {
+          const trackedBuffer = message instanceof Float32Array
+            ? message.buffer
+            : message instanceof ArrayBuffer
+              ? message
+              : null;
+          if (Array.isArray(transferOrOptions)) {
+            originalPostMessage(message, transferOrOptions);
+          } else {
+            originalPostMessage(message, transferOrOptions);
+          }
+          stats.recycledCount++;
+          if (!trackedBuffer || trackedBuffer.byteLength !== 0) {
+            stats.detachedAfterRecycle = false;
+          }
+        }) as typeof this.port.postMessage;
+      }
+    };
+
+    const helperAudio = new AudioContext({ sampleRate: 48000 });
+    document.addEventListener('click', () => { void helperAudio.resume(); }, { once: true });
+    const constantSource = helperAudio.createConstantSource();
+    constantSource.offset.value = 0.375;
+    const destination = helperAudio.createMediaStreamDestination();
+    constantSource.connect(destination);
+    constantSource.start();
+    Object.defineProperty(navigator.mediaDevices, 'getUserMedia', { value: async () => destination.stream });
+  });
+
+  await page.goto('/');
+  await page.getByRole('button', { name: '開始', exact: true }).click();
+  await expect(page.getByRole('button', { name: '停止', exact: true })).toBeVisible();
+
+  // Wait past INITIAL_POOL_SIZE (4) and MAX_POOL_SIZE (8) frames to exercise full buffer recycling
+  await expect.poll(() => frameSamples.length, { timeout: 10_000 }).toBeGreaterThanOrEqual(12);
+  expect(packetSizesValid).toBe(true);
+  const nonSilentFrames = frameSamples.filter(v => Math.abs(v - 0.375) < 0.05);
+  expect(nonSilentFrames.length).toBeGreaterThanOrEqual(8);
+
+  const recycleStats = await page.evaluate(
+    () => (window as unknown as { recycleStats: { recycledCount: number; detachedAfterRecycle: boolean } }).recycleStats,
+  );
+  expect(recycleStats.recycledCount).toBeGreaterThanOrEqual(12);
+  expect(recycleStats.detachedAfterRecycle).toBe(true);
+
+  await page.getByRole('button', { name: '停止', exact: true }).click();
+  await expect(page.getByRole('button', { name: '開始', exact: true })).toBeVisible();
+});
