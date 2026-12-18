@@ -114,6 +114,13 @@ def _build_state_locked() -> SessionState:
 
 
 def _validate_live_scalars(snapshot: SessionSnapshot, input_sr: int | None) -> None:
+    if not (-12 <= snapshot.input_pitch_shift <= 12):
+        raise DomainApiError(
+            422,
+            "validation_error",
+            "input_pitch_shift must be between -12 and 12.",
+            {"field": "input_pitch_shift"},
+        )
     if not (-24 <= snapshot.pitch_shift <= 24):
         raise DomainApiError(
             422,
@@ -127,6 +134,13 @@ def _validate_live_scalars(snapshot: SessionSnapshot, input_sr: int | None) -> N
             "validation_error",
             "index_ratio must be between 0.0 and 1.0.",
             {"field": "index_ratio"},
+        )
+    if not math.isfinite(snapshot.formant_shift) or not (-3.0 <= snapshot.formant_shift <= 3.0):
+        raise DomainApiError(
+            422,
+            "validation_error",
+            "formant_shift must be between -3.0 and 3.0.",
+            {"field": "formant_shift"},
         )
     if not math.isfinite(snapshot.input_gain) or snapshot.input_gain < 0.0:
         raise DomainApiError(
@@ -391,8 +405,10 @@ def _run_startup(
         update={
             "chunk_sec": snapshot.chunk_sec,
             "pitch_estimator": snapshot.pitch_estimator,
+            "input_pitch_shift": snapshot.input_pitch_shift,
             "pitch_shift": snapshot.pitch_shift,
             "index_ratio": snapshot.index_ratio,
+            "formant_shift": snapshot.formant_shift,
         }
     )
 

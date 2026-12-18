@@ -46,7 +46,7 @@ PitchEstimatorType: TypeAlias = Literal[
     "fcpe",
 ]
 
-CROSSFADE_SEC: float = 0.05
+CROSSFADE_SEC: float = 0.03
 SOLA_SEARCH_FRAME_SEC: float = 0.012
 REALTIME_PROCESS_STATUS_SEND_INTERVAL_SEC: float = 1.0
 REALTIME_OUTPUT_STATUS_SEND_INTERVAL_SEC: float = 0.2

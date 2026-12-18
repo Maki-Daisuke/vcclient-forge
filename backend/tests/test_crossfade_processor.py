@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 from vcclient.voice_changer.voice_change_manager.crossfade_processor import CrossfadeProcessor
 
@@ -88,3 +89,111 @@ def test_crossfade_processor_oversized_crossfade_clamped():
 
     assert result.shape == (output_audio_size,)
     assert not np.isnan(result).any()
+
+
+@pytest.mark.parametrize(
+    "envelope_kind",
+    ["rising_step", "rising_ramp", "falling_ramp"],
+)
+def test_crossfade_processor_unwindowed_correlation_envelope_transitions(envelope_kind: str):
+    """Verify unwindowed SOLA correlation finds the true offset across amplitude transitions."""
+    output_audio_size = 400
+    crossfade_size = 200
+    sola_search_frame = 48
+    true_offset = 24
+    t = np.arange(2000, dtype=np.float32)
+
+    if envelope_kind == "rising_step":
+        env = np.where(t < output_audio_size + int(crossfade_size * 0.4), 0.3, 1.0)
+    elif envelope_kind == "rising_ramp":
+        env = np.clip((t - (output_audio_size - 50)) / 300.0, 0.1, 1.0)
+    else:
+        env = np.clip(1.0 - (t - (output_audio_size - 50)) / 300.0, 0.1, 1.0)
+
+    sig = (env * np.sin(2 * np.pi * t / 20.0)).astype(np.float32)
+    chunk1 = sig[: output_audio_size + crossfade_size + sola_search_frame].copy()
+    chunk2 = sig[
+        output_audio_size - true_offset : output_audio_size
+        - true_offset
+        + output_audio_size
+        + crossfade_size
+        + sola_search_frame
+    ].copy()
+
+    processor = CrossfadeProcessor()
+    processor.apply(
+        audio_with_overlap_buffer=chunk1,
+        output_audio_size=output_audio_size,
+        crossfade_size=crossfade_size,
+        crossfade_offset=0.0,
+        crossfade_end=1.0,
+        sola_search_frame=sola_search_frame,
+    )
+    out2 = processor.apply(
+        audio_with_overlap_buffer=chunk2,
+        output_audio_size=output_audio_size,
+        crossfade_size=crossfade_size,
+        crossfade_offset=0.0,
+        crossfade_end=1.0,
+        sola_search_frame=sola_search_frame,
+    )
+
+    assert out2.shape == (output_audio_size,)
+    assert out2.dtype == np.float32
+    assert np.allclose(out2, sig[output_audio_size : 2 * output_audio_size], atol=1e-5)
+
+
+def test_crossfade_processor_stores_raw_copy_and_preserves_unity_gain():
+    """Verify prev_rest_buffer stores an unwindowed float32 copy and blending sums to unity gain."""
+    output_audio_size = 200
+    crossfade_size = 80
+    sola_search_frame = 24
+    buf_len = output_audio_size + crossfade_size + sola_search_frame
+
+    processor = CrossfadeProcessor()
+    chunk1 = np.ones(buf_len, dtype=np.float32)
+    processor.apply(
+        audio_with_overlap_buffer=chunk1,
+        output_audio_size=output_audio_size,
+        crossfade_size=crossfade_size,
+        crossfade_offset=0.0,
+        crossfade_end=1.0,
+        sola_search_frame=sola_search_frame,
+    )
+    chunk1.fill(0.0)
+
+    assert processor.prev_rest_buffer.dtype == np.float32
+    assert processor.prev_rest_buffer.shape == (crossfade_size,)
+    assert np.allclose(processor.prev_rest_buffer, 1.0, atol=1e-6)
+
+    prev_buf = processor.prev_rest_buffer
+    prev_data_ptr = prev_buf.ctypes.data
+
+    chunk2 = np.ones(buf_len, dtype=np.float32)
+    out2 = processor.apply(
+        audio_with_overlap_buffer=chunk2,
+        output_audio_size=output_audio_size,
+        crossfade_size=crossfade_size,
+        crossfade_offset=0.0,
+        crossfade_end=1.0,
+        sola_search_frame=sola_search_frame,
+    )
+
+    assert np.allclose(out2, 1.0, atol=1e-6)
+    assert processor.prev_rest_buffer is prev_buf
+    assert processor.prev_rest_buffer.ctypes.data == prev_data_ptr
+
+    chunk3 = np.zeros(buf_len, dtype=np.float64)
+    processor.apply(
+        audio_with_overlap_buffer=chunk3,
+        output_audio_size=output_audio_size,
+        crossfade_size=crossfade_size,
+        crossfade_offset=0.0,
+        crossfade_end=1.0,
+        sola_search_frame=sola_search_frame,
+    )
+
+    assert processor.prev_rest_buffer is prev_buf
+    assert processor.prev_rest_buffer.ctypes.data == prev_data_ptr
+    assert processor.prev_rest_buffer.dtype == np.float32
+    assert np.allclose(processor.prev_rest_buffer, 0.0)

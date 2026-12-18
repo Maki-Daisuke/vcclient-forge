@@ -16,6 +16,8 @@ COREML_CONV_MEMORY_LIMIT = 16384
 def calculate_target_feats_length(
     chunk_sec: float,
     extra_frame_sec: float = 0.34,
+    *,
+    max_formant_shift: float = 0.0,
 ) -> int:
     """Calculate the exact feature frame length (feats.shape[1]) produced by RVCPipeline._generate_inputs."""
     new_frame_size = int(round(chunk_sec * 16000))
@@ -32,7 +34,12 @@ def calculate_target_feats_length(
     c_len = (convert_size - 80) // 320
     upscaled = c_len * 2
     npy_offset = math.floor(extra_frame_sec * 16000) // 360
-    return upscaled - npy_offset * 2
+    base_frames = upscaled - npy_offset * 2
+    if max_formant_shift <= 0.0:
+        return base_frames
+    output_frames = (new_frame_size + crossfade_overlap_size + sola_search_frame_size) / 160.0
+    formant_frames = math.ceil(output_frames * (2.0 ** (max_formant_shift / 12.0))) + 4
+    return max(base_frames, formant_frames)
 
 
 def patch_rvc_model_for_coreml(

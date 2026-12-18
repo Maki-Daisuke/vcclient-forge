@@ -3,6 +3,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from vcclient.device.coreml_patch import calculate_target_feats_length
 from vcclient.voice_changer.configuration_manager.configuration_manager import ConfigurationManager
 from vcclient.voice_changer.data_types.slot_manager_data_types import RVCSlotInfo
 from vcclient.voice_changer.voice_change_manager.vc_pipelines.rvc_pipeline import RVCPipeline
@@ -37,24 +38,25 @@ def shape_update(monkeypatch):
 
 def test_rebuilds_when_inference_frame_count_changes(shape_update):
     vc, slot, conf, _ = shape_update
-    assert vc.vc_pipeline.target_frames == 112
+    assert vc.vc_pipeline.target_frames == 110
 
     vc._check_reload_model_is_required_and_update()
     vc._update_model_by_id.assert_not_called()
 
     slot.chunk_sec = 0.1
     vc._check_reload_model_is_required_and_update()
-    assert vc.vc_pipeline.target_frames == 72
+    assert vc.vc_pipeline.target_frames == 70
     assert vc._update_model_by_id.call_count == 1
 
     slot.chunk_sec = 0.5
     vc._check_reload_model_is_required_and_update()
-    assert vc.vc_pipeline.target_frames == 112
+    assert vc.vc_pipeline.target_frames == 110
     assert vc._update_model_by_id.call_count == 2
 
     conf.extra_frame_sec = 0.34
     vc._check_reload_model_is_required_and_update()
-    assert vc.vc_pipeline.target_frames == 60
+    assert vc.vc_pipeline.target_frames == 69
+    assert calculate_target_feats_length(0.5, 0.34, max_formant_shift=0.0) == 58
     assert vc._update_model_by_id.call_count == 3
 
     vc._check_reload_model_is_required_and_update()
@@ -69,5 +71,5 @@ def test_failed_shape_rebuild_does_not_silently_use_old_pipeline(shape_update):
     with pytest.raises(RuntimeError, match="model load failed"):
         vc._check_reload_model_is_required_and_update()
 
-    assert vc.vc_pipeline.target_frames == 112
+    assert vc.vc_pipeline.target_frames == 110
     manager.set_voice_changer_configuration.assert_not_called()

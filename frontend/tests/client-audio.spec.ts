@@ -417,3 +417,254 @@ test('does not reconnect after stopping while microphone permission is pending',
   expect(connections).toBe(0);
   expect(state.operations).toEqual(['stop']);
 });
+
+test('selects client monitor device, prevents duplicate output/monitor picks, and cleans up missing devices on rescan', async ({ page }) => {
+  await mockSession(page);
+  await page.addInitScript(() => {
+    const audio = new AudioContext();
+    const destination = audio.createMediaStreamDestination();
+    (window as unknown as { mockOutputs: Array<{ deviceId: string; label: string }> }).mockOutputs = [
+      { deviceId: 'default', label: '既定 - スピーカー' },
+      { deviceId: 'cable-1', label: 'CABLE Input' },
+      { deviceId: 'monitor-1', label: 'Headphones' },
+    ];
+    Object.defineProperty(navigator.mediaDevices, 'getUserMedia', { value: async () => destination.stream });
+    Object.defineProperty(navigator.mediaDevices, 'enumerateDevices', {
+      value: async () => [
+        { deviceId: 'mic-1', groupId: 'g1', kind: 'audioinput', label: 'Mic 1', toJSON() { return this; } },
+        ...(window as unknown as { mockOutputs: Array<{ deviceId: string; label: string }> }).mockOutputs.map(output => ({
+          deviceId: output.deviceId, groupId: 'g2', kind: 'audiooutput', label: output.label, toJSON() { return this; },
+        })),
+      ],
+    });
+  });
+  await page.goto('/');
+  await openControlSections(page);
+  await page.getByText('クライアントモード', { exact: true }).click();
+  await page.getByRole('button', { name: 'デバイス再検出' }).click();
+
+  const output = page.getByRole('combobox', { name: '出力デバイス（スピーカー）', exact: true });
+  const monitor = page.getByRole('combobox', { name: 'モニター用出力デバイス（スピーカー）', exact: true });
+  await expect(output).toHaveValue('');
+  await expect(monitor).toHaveValue('');
+  await expect(monitor.locator('option[value=""]')).toHaveText('未選択');
+  await expect(monitor.locator('option[value="default"]')).toBeDisabled();
+  await expect(monitor.locator('option[value="cable-1"]')).toBeEnabled();
+  await expect(monitor.locator('option[value="monitor-1"]')).toBeEnabled();
+
+  await output.selectOption('cable-1');
+  await expect(monitor.locator('option[value="cable-1"]')).toBeDisabled();
+  await expect(monitor.locator('option[value="default"]')).toBeEnabled();
+  await expect(monitor.locator('option[value="monitor-1"]')).toBeEnabled();
+
+  await monitor.selectOption('monitor-1');
+  await expect(output.locator('option[value="monitor-1"]')).toBeDisabled();
+  await expect(output.locator('option[value=""]')).toBeEnabled();
+
+  await monitor.selectOption('default');
+  await expect(output.locator('option[value=""]')).toBeDisabled();
+  await expect(output.locator('option[value="default"]')).toBeDisabled();
+
+  await page.evaluate(() => {
+    (window as unknown as { mockOutputs: Array<{ deviceId: string; label: string }> }).mockOutputs = [
+      { deviceId: 'default', label: '既定 - スピーカー' },
+      { deviceId: 'monitor-1', label: 'Headphones' },
+    ];
+  });
+  await page.getByRole('button', { name: 'デバイス再検出' }).click();
+  await expect(output).toHaveValue('');
+  await expect(monitor).toHaveValue('');
+});
+
+test('disables output and monitor selectors when setSinkId is unsupported', async ({ page }) => {
+  await mockSession(page);
+  await page.addInitScript(() => {
+    delete (AudioContext.prototype as unknown as { setSinkId?: unknown }).setSinkId;
+  });
+  await page.goto('/');
+  await openControlSections(page);
+  await page.getByText('クライアントモード', { exact: true }).click();
+
+  await expect(page.getByRole('combobox', { name: '出力デバイス（スピーカー）', exact: true })).toBeDisabled();
+  await expect(page.getByRole('combobox', { name: 'モニター用出力デバイス（スピーカー）', exact: true })).toBeDisabled();
+  await expect(page.getByText('このブラウザでは既定の出力デバイスを使用します。出力・モニターデバイスの選択は利用できません。')).toBeVisible();
+});
+
+test('plays audio on both output and monitor devices with shared live output gain and closes both on stop', async ({ page }) => {
+  const state = await mockSession(page);
+  state.outputSampleRate = 48000;
+  await page.routeWebSocket(/\/api\/ws\/audio$/, socket => {
+    socket.onMessage(message => {
+      if (message instanceof Buffer) {
+        socket.send(Buffer.from(new Float32Array(2048).fill(0.25).buffer));
+      }
+    });
+  });
+  await page.addInitScript(() => {
+    const helperAudio = new AudioContext();
+    const destination = helperAudio.createMediaStreamDestination();
+    const tracker = {
+      contexts: [] as AudioContext[],
+      sinks: [] as Array<{ contextIndex: number; sinkId: string; sampleRate: number }>,
+      gains: [] as Array<{ contextIndex: number; node: GainNode }>,
+      plays: [] as number[],
+      closed: [] as number[],
+    };
+    (window as unknown as { audioTracker: typeof tracker }).audioTracker = tracker;
+    const ensureContextIndex = (ctx: BaseAudioContext) => {
+      const audioCtx = ctx as AudioContext;
+      let idx = tracker.contexts.indexOf(audioCtx);
+      if (idx === -1) {
+        idx = tracker.contexts.length;
+        tracker.contexts.push(audioCtx);
+      }
+      return idx;
+    };
+
+    const OriginalAudioContext = window.AudioContext;
+    window.AudioContext = class extends OriginalAudioContext {
+      constructor(options?: AudioContextOptions) {
+        super(options);
+        tracker.contexts.push(this);
+      }
+    };
+    Object.defineProperty(AudioContext.prototype, 'setSinkId', {
+      configurable: true,
+      writable: true,
+      value: async function (this: AudioContext, sinkId: string) {
+        tracker.sinks.push({ contextIndex: ensureContextIndex(this), sinkId, sampleRate: this.sampleRate });
+      },
+    });
+    const originalCreateGain = AudioContext.prototype.createGain;
+    AudioContext.prototype.createGain = function () {
+      const node = originalCreateGain.call(this);
+      tracker.gains.push({ contextIndex: ensureContextIndex(this), node });
+      return node;
+    };
+    const originalClose = AudioContext.prototype.close;
+    AudioContext.prototype.close = function () {
+      tracker.closed.push(ensureContextIndex(this));
+      return originalClose.call(this);
+    };
+    const originalStart = AudioBufferSourceNode.prototype.start;
+    AudioBufferSourceNode.prototype.start = function (...args) {
+      tracker.plays.push(ensureContextIndex(this.context));
+      return originalStart.apply(this, args);
+    };
+
+    Object.defineProperty(navigator.mediaDevices, 'getUserMedia', { value: async () => destination.stream });
+    Object.defineProperty(navigator.mediaDevices, 'enumerateDevices', {
+      value: async () => [
+        { deviceId: 'mic-1', groupId: 'g1', kind: 'audioinput', label: 'Mic 1', toJSON() { return this; } },
+        { deviceId: 'cable-1', groupId: 'g2', kind: 'audiooutput', label: 'CABLE Input', toJSON() { return this; } },
+        { deviceId: 'monitor-1', groupId: 'g2', kind: 'audiooutput', label: 'Headphones', toJSON() { return this; } },
+      ],
+    });
+  });
+
+  await page.goto('/');
+  await openControlSections(page);
+  await page.getByText('クライアントモード', { exact: true }).click();
+  await page.getByRole('button', { name: 'デバイス再検出' }).click();
+
+  const output = page.getByRole('combobox', { name: '出力デバイス（スピーカー）', exact: true });
+  const monitor = page.getByRole('combobox', { name: 'モニター用出力デバイス（スピーカー）', exact: true });
+  await output.selectOption('cable-1');
+  await monitor.selectOption('monitor-1');
+
+  const outputVolume = page.getByRole('slider', { name: '出力音量' });
+  await outputVolume.press('ArrowLeft');
+
+  await page.getByRole('button', { name: '開始', exact: true }).click();
+  await expect(page.getByRole('button', { name: '停止', exact: true })).toBeVisible();
+  await expect(output).toBeDisabled();
+  await expect(monitor).toBeDisabled();
+
+  const sinks = await page.evaluate(() => (window as unknown as { audioTracker: { sinks: Array<{ contextIndex: number; sinkId: string; sampleRate: number }> } }).audioTracker.sinks);
+  expect(sinks).toEqual([
+    { contextIndex: 0, sinkId: 'cable-1', sampleRate: 48_000 },
+    expect.objectContaining({ contextIndex: 1, sinkId: 'monitor-1' }),
+  ]);
+
+  const gainValues = () => page.evaluate(() =>
+    (window as unknown as { audioTracker: { gains: Array<{ contextIndex: number; node: GainNode }> } }).audioTracker.gains
+      .map(entry => ({ contextIndex: entry.contextIndex, value: entry.node.gain.value })));
+  const initialGains = await gainValues();
+  expect(initialGains).toHaveLength(3);
+  expect(initialGains[0]).toEqual({ contextIndex: 0, value: 1 });
+  expect(initialGains[1].contextIndex).toBe(0);
+  expect(initialGains[1].value).toBeCloseTo(0.99);
+  expect(initialGains[2].contextIndex).toBe(1);
+  expect(initialGains[2].value).toBeCloseTo(0.99);
+
+  await outputVolume.press('ArrowRight');
+  await outputVolume.press('ArrowRight');
+  await expect.poll(async () => (await gainValues())[1].value).toBeCloseTo(1.01);
+  await expect.poll(async () => (await gainValues())[2].value).toBeCloseTo(1.01);
+
+  await expect.poll(() => page.evaluate(() => {
+    const plays = (window as unknown as { audioTracker: { plays: number[] } }).audioTracker.plays;
+    return plays.includes(0) && plays.includes(1);
+  }), { timeout: 10_000 }).toBe(true);
+
+  await page.getByRole('button', { name: '停止', exact: true }).click();
+  await expect(page.getByRole('button', { name: '開始', exact: true })).toBeVisible();
+  await expect(output).toBeEnabled();
+  await expect(monitor).toBeEnabled();
+  const closed = await page.evaluate(() => (window as unknown as { audioTracker: { closed: number[] } }).audioTracker.closed);
+  expect(closed).toContain(0);
+  expect(closed).toContain(1);
+});
+
+test('closes both audio contexts without starting backend session if monitor setSinkId fails', async ({ page }) => {
+  const state = await mockSession(page);
+  state.outputSampleRate = 48000;
+  await page.addInitScript(() => {
+    const helperAudio = new AudioContext();
+    const destination = helperAudio.createMediaStreamDestination();
+    const tracker = { contexts: [] as AudioContext[], closed: [] as number[] };
+    (window as unknown as { failureTracker: typeof tracker }).failureTracker = tracker;
+
+    const OriginalAudioContext = window.AudioContext;
+    window.AudioContext = class extends OriginalAudioContext {
+      constructor(options?: AudioContextOptions) {
+        super(options);
+        tracker.contexts.push(this);
+      }
+    };
+    Object.defineProperty(AudioContext.prototype, 'setSinkId', {
+      configurable: true,
+      writable: true,
+      value: async function (sinkId: string) {
+        if (sinkId === 'monitor-1') throw new DOMException('Device not found', 'NotFoundError');
+      },
+    });
+    const originalClose = AudioContext.prototype.close;
+    AudioContext.prototype.close = function () {
+      const idx = tracker.contexts.indexOf(this);
+      if (idx !== -1) tracker.closed.push(idx);
+      return originalClose.call(this);
+    };
+    Object.defineProperty(navigator.mediaDevices, 'getUserMedia', { value: async () => destination.stream });
+    Object.defineProperty(navigator.mediaDevices, 'enumerateDevices', {
+      value: async () => [
+        { deviceId: 'mic-1', groupId: 'g1', kind: 'audioinput', label: 'Mic 1', toJSON() { return this; } },
+        { deviceId: 'monitor-1', groupId: 'g2', kind: 'audiooutput', label: 'Missing Headphones', toJSON() { return this; } },
+      ],
+    });
+  });
+
+  await page.goto('/');
+  await openControlSections(page);
+  await page.getByText('クライアントモード', { exact: true }).click();
+  await page.getByRole('button', { name: 'デバイス再検出' }).click();
+  await page.getByRole('combobox', { name: 'モニター用出力デバイス（スピーカー）', exact: true }).selectOption('monitor-1');
+  await page.getByRole('button', { name: '開始', exact: true }).click();
+
+  await expect(page.getByRole('alert')).toBeVisible();
+  await expect(page.getByRole('button', { name: '開始', exact: true })).toBeVisible();
+  expect(state.operations).not.toContain('start');
+  const closed = await page.evaluate(() => (window as unknown as { failureTracker: { closed: number[] } }).failureTracker.closed);
+  expect(closed).toContain(0);
+  expect(closed).toContain(1);
+});

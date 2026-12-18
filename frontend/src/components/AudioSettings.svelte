@@ -82,9 +82,17 @@
   </label>
   <label class="select-field"><span>{ui.t('common.settings_dialog.output_device')}</span>
     <select bind:value={session.clientAudio.outputId} disabled={!session.canConfigure || !session.clientAudio.canSelectOutput}>
-      <option value="">{ui.t('forge.browser_default')}</option>
+      <option value="" disabled={session.clientAudio.monitorId === 'default'}>{ui.t('forge.browser_default')}</option>
       {#each session.clientAudio.outputs as device (device.deviceId)}
-        <option value={device.deviceId}>{device.label || ui.t('forge.browser_device')}</option>
+        <option value={device.deviceId} disabled={device.deviceId === session.clientAudio.monitorId}>{device.label || ui.t('forge.browser_device')}</option>
+      {/each}
+    </select>
+  </label>
+  <label class="select-field"><span>{ui.t('common.settings_dialog.monitor_device')}</span>
+    <select bind:value={session.clientAudio.monitorId} disabled={!session.canConfigure || !session.clientAudio.canSelectOutput}>
+      <option value="">{ui.t('common.settings_dialog.unselected')}</option>
+      {#each session.clientAudio.outputs as device (device.deviceId)}
+        <option value={device.deviceId} disabled={device.deviceId === session.clientAudio.outputId || (session.clientAudio.outputId === '' && device.deviceId === 'default')}>{device.label || ui.t('forge.browser_device')}</option>
       {/each}
     </select>
   </label>
