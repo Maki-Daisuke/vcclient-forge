@@ -31,9 +31,15 @@ class InputPitchShifter:
         self._ones_ref_d = np.empty(0, dtype=np.float32)
         self._max_L = 0
         self._lookahead = 0
+        self._in_storage = np.empty(0, dtype=np.float32)
+        self._in_start = 0
+        self._in_end = 0
         self._in_buf = np.empty(0, dtype=np.float32)
         self._nominal_in = 0
         self._prev_tail = np.empty(0, dtype=np.float32)
+        self._grain_buf = np.empty(0, dtype=np.float32)
+        self._blend_buf = np.empty(0, dtype=np.float32)
+        self._blend_tmp = np.empty(0, dtype=np.float32)
         self._out_fifo = np.empty(0, dtype=np.float32)
         self._resampler: sr.Resampler | None = None
 
@@ -53,9 +59,16 @@ class InputPitchShifter:
 
         self._max_L = self._base_hop + self._ov
         self._lookahead = self._max_L + 2
-        self._in_buf = np.zeros(self._seek + self._lookahead, dtype=np.float32)
+        init_len = self._seek + self._lookahead
+        self._in_storage = np.zeros(max(65536, init_len * 4), dtype=np.float32)
+        self._in_start = 0
+        self._in_end = init_len
+        self._in_buf = self._in_storage[:init_len]
         self._nominal_in = self._seek
         self._prev_tail = np.zeros(self._ov, dtype=np.float32)
+        self._grain_buf = np.empty(self._max_L, dtype=np.float32)
+        self._blend_buf = np.empty(self._ov, dtype=np.float32)
+        self._blend_tmp = np.empty(self._ov, dtype=np.float32)
         self._ones_ref_d = np.ones(len(self._prev_tail[:: self._decim]), dtype=np.float32)
         self._out_fifo = np.empty(0, dtype=np.float32)
         self._resampler = sr.Resampler("sinc_fastest", channels=1)
@@ -63,6 +76,8 @@ class InputPitchShifter:
     def reset(self) -> None:
         """Clear internal streaming buffers and resampler state."""
         self._sample_rate = None
+        self._in_start = 0
+        self._in_end = 0
         self._in_buf = np.empty(0, dtype=np.float32)
         self._nominal_in = 0
         self._prev_tail = np.empty(0, dtype=np.float32)
@@ -95,8 +110,22 @@ class InputPitchShifter:
         resampler = self._resampler
         assert resampler is not None
 
-        x = waveform.astype(np.float32, copy=False)
-        self._in_buf = np.concatenate([self._in_buf, x])
+        active_len = self._in_end - self._in_start
+        if self._in_end + n > self._in_storage.shape[0]:
+            if active_len + n <= self._in_storage.shape[0]:
+                if active_len > 0:
+                    self._in_storage[:active_len] = self._in_storage[self._in_start : self._in_end]
+            else:
+                new_cap = max(self._in_storage.shape[0] * 2, (active_len + n) * 2)
+                new_storage = np.empty(new_cap, dtype=np.float32)
+                if active_len > 0:
+                    new_storage[:active_len] = self._in_storage[self._in_start : self._in_end]
+                self._in_storage = new_storage
+            self._in_start = 0
+            self._in_end = active_len
+        np.copyto(self._in_storage[self._in_end : self._in_end + n], waveform, casting="unsafe")
+        self._in_end += n
+        self._in_buf = self._in_storage[self._in_start : self._in_end]
 
         ratio = float(2.0 ** (semitones / 12.0))
         hop_s = self._grain_hop(ratio)
@@ -140,19 +169,19 @@ class InputPitchShifter:
                 pos = base
 
             grain = self._in_buf[pos : pos + grain_len]
-            out_grain = np.empty(hop_s, dtype=np.float32)
+            out_grain = self._grain_buf[:hop_s]
+            np.multiply(self._prev_tail, self._fade_out, out=self._blend_buf)
+            np.multiply(grain[:ov], self._fade_in, out=self._blend_tmp)
+            self._blend_buf += self._blend_tmp
             if hop_s >= ov:
-                out_grain[:ov] = self._prev_tail * self._fade_out + grain[:ov] * self._fade_in
+                out_grain[:ov] = self._blend_buf
                 out_grain[ov:] = grain[ov:hop_s]
-                self._prev_tail = grain[hop_s:grain_len].copy()
+                np.copyto(self._prev_tail, grain[hop_s:grain_len])
             else:
-                blended = self._prev_tail * self._fade_out + grain[:ov] * self._fade_in
-                out_grain[:] = blended[:hop_s]
+                out_grain[:] = self._blend_buf[:hop_s]
                 rem = ov - hop_s
-                new_tail = np.empty(ov, dtype=np.float32)
-                new_tail[:rem] = blended[hop_s:]
-                new_tail[rem:] = grain[ov:grain_len]
-                self._prev_tail = new_tail
+                self._prev_tail[:rem] = self._blend_buf[hop_s:]
+                self._prev_tail[rem:] = grain[ov:grain_len]
 
             resampled = np.asarray(resampler.process(out_grain, inv_ratio), dtype=np.float32)
             m = resampled.shape[0]
@@ -168,7 +197,8 @@ class InputPitchShifter:
 
         trim = max(0, self._nominal_in - seek)
         if trim > 0:
-            self._in_buf = self._in_buf[trim:]
+            self._in_start += trim
+            self._in_buf = self._in_storage[self._in_start : self._in_end]
             self._nominal_in -= trim
 
         if not chunks:

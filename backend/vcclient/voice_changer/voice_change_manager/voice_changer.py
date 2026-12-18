@@ -333,7 +333,9 @@ class VoiceChanger(EventEmitter):
         (self.bh, self.ah, self.bl, self.al, self.bb, self.ab) = coeffs
 
     def reset_client_stream_buffers(self) -> None:
-        self.waveform_rest = np.array([], dtype=np.float32)
+        self._bulk_in_buf = None
+        self._bulk_in_len = 0
+        self.waveform_rest = np.empty(0, dtype=np.float32)
         self.rnnoise_processor.reset()
         self._rnnoise_active = False
         self.input_pitch_shifter.reset()
@@ -466,21 +468,34 @@ class VoiceChanger(EventEmitter):
         return signal.filtfilt(self.bb, self.ab, waveform)
 
     def _exec_resample_in(self, waveform: np.ndarray) -> np.ndarray:
-        return self.resampler_in.process(waveform, self.vc_info.resample_ratio_in, end_of_input=False)
+        ratio = self.vc_info.resample_ratio_in
+        if abs(ratio - 1.0) < 1e-9:
+            return np.asarray(waveform, dtype=np.float32)
+        return self.resampler_in.process(waveform, ratio, end_of_input=False)
 
     def _exec_resample_out(self, waveform: np.ndarray) -> np.ndarray:
-        return self.resampler_out.process(waveform, self.vc_info.resample_ratio_out, end_of_input=False)
+        ratio = self.vc_info.resample_ratio_out
+        if abs(ratio - 1.0) < 1e-9:
+            return np.asarray(waveform, dtype=np.float32)
+        return self.resampler_out.process(waveform, ratio, end_of_input=False)
 
     def _exec_resample_monitor(self, waveform: np.ndarray) -> np.ndarray:
-        return self.resampler_monitor.process(waveform, self.vc_info.resample_ratio_monitor, end_of_input=False)
+        ratio = self.vc_info.resample_ratio_monitor
+        if abs(ratio - 1.0) < 1e-9:
+            return np.asarray(waveform, dtype=np.float32)
+        return self.resampler_monitor.process(waveform, ratio, end_of_input=False)
 
     def _exec_resample_pass_through_in_out(self, waveform: np.ndarray) -> np.ndarray:
-        return self.resampler_out.process(waveform, self.vc_info.resample_ratio_pass_through_in_out, end_of_input=False)
+        ratio = self.vc_info.resample_ratio_pass_through_in_out
+        if abs(ratio - 1.0) < 1e-9:
+            return np.asarray(waveform, dtype=np.float32)
+        return self.resampler_out.process(waveform, ratio, end_of_input=False)
 
     def _exec_resample_pass_through_in_monitor(self, waveform: np.ndarray) -> np.ndarray:
-        return self.resampler_monitor.process(
-            waveform, self.vc_info.resample_ratio_pass_through_in_monitor, end_of_input=False
-        )
+        ratio = self.vc_info.resample_ratio_pass_through_in_monitor
+        if abs(ratio - 1.0) < 1e-9:
+            return np.asarray(waveform, dtype=np.float32)
+        return self.resampler_monitor.process(waveform, ratio, end_of_input=False)
 
     def get_voice_changer_information(self) -> VoiceChangerInformation:
         if getattr(self, "_active_snapshot", None) is not None:
@@ -540,10 +555,48 @@ class VoiceChanger(EventEmitter):
             logger.warning("Failed to save recording: %s", e, exc_info=True)
             raise VCClientError(ERROR_CODE_RECORDING_FAILED, f"Failed to save recording:{e}")
 
-    waveform_rest: np.ndarray = np.array([])
+    waveform_rest: np.ndarray = np.array([], dtype=np.float32)
+    _bulk_in_buf: np.ndarray | None = None
+    _bulk_in_len: int = 0
+    _bulk_chunk_pool: tuple[np.ndarray, ...] | None = None
+    _bulk_chunk_pool_idx: int = 0
     convert_chunk_bulk_queue_in: Queue[np.ndarray] = Queue()
     convert_chunk_bulk_queue_out: Queue[np.ndarray] = Queue()
     convert_chunk_bulk_queue_monitor: Queue[np.ndarray] = Queue()
+
+    def _acquire_bulk_input_chunk(self, chunk_size: int, dtype: np.dtype[Any]) -> np.ndarray:
+        if self.convert_chunk_bulk_queue_in.qsize() >= 6:
+            return np.empty(chunk_size, dtype=dtype)
+        if (
+            self._bulk_chunk_pool is None
+            or self._bulk_chunk_pool[0].shape[0] != chunk_size
+            or self._bulk_chunk_pool[0].dtype != dtype
+        ):
+            self._bulk_chunk_pool = tuple(np.empty(chunk_size, dtype=dtype) for _ in range(8))
+            self._bulk_chunk_pool_idx = 0
+        idx = self._bulk_chunk_pool_idx
+        self._bulk_chunk_pool_idx = (idx + 1) & 7
+        return self._bulk_chunk_pool[idx]
+
+    @staticmethod
+    def _drain_bulk_output_queue(queue_obj: Queue[np.ndarray]) -> np.ndarray | None:
+        ready_size = queue_obj.qsize()
+        if ready_size <= 0:
+            return None
+        if ready_size == 1:
+            try:
+                return queue_obj.get_nowait()
+            except Empty:
+                return None
+        chunks: list[np.ndarray] = []
+        for _ in range(ready_size):
+            try:
+                chunks.append(queue_obj.get_nowait())
+            except Empty:
+                break
+        if not chunks:
+            return None
+        return chunks[0] if len(chunks) == 1 else np.concatenate(chunks)
 
     def is_convert_chunk_bulk_started(self) -> bool:
         return self.vc_info.bulk_process_start_flag
@@ -572,41 +625,65 @@ class VoiceChanger(EventEmitter):
             if self.vc_info.bulk_process_start_flag is False:
                 logger.debug("bulk conversion process is not started.")
                 return (None, None)
-            if self.waveform_rest.dtype != waveform.dtype:
-                self.waveform_rest = np.array([], dtype=waveform.dtype)
-            self.waveform_rest = np.concatenate([self.waveform_rest, waveform])
             self.vc_chunk_sec = self._require_pipeline().get_chunk_sec()
-            self.chunk_size = int(round(self.input_sample_rate * self.vc_chunk_sec))
-            splitted_waveforms = [
-                self.waveform_rest[i : i + self.chunk_size] for i in range(0, len(self.waveform_rest), self.chunk_size)
-            ]
-            if len(splitted_waveforms[-1]) < self.chunk_size:
-                self.waveform_rest = splitted_waveforms.pop()
-            else:
-                self.waveform_rest = np.array([], dtype=waveform.dtype)
-            for w in splitted_waveforms:
-                self.convert_chunk_bulk_queue_in.put(w)
-            out_ready_size = self.convert_chunk_bulk_queue_out.qsize()
-            if out_ready_size == 0:
-                output = None
-            else:
-                converted_waveforms = [self.convert_chunk_bulk_queue_out.get() for _i in range(out_ready_size)]
-                output = np.concatenate(converted_waveforms)
+            chunk_size = int(round(self.input_sample_rate * self.vc_chunk_sec))
+            self.chunk_size = chunk_size
 
-            if self.vc_info.monitor_enabled is True:
-                monitor_ready_size = self.convert_chunk_bulk_queue_monitor.qsize()
-                if monitor_ready_size == 0:
-                    monitor = None
-                else:
-                    monitor_waveforms = [
-                        self.convert_chunk_bulk_queue_monitor.get() for _i in range(monitor_ready_size)
-                    ]
-                    monitor = np.concatenate(monitor_waveforms)
-            else:
-                monitor = None
+            buf = self._bulk_in_buf
+            if (
+                buf is None
+                or buf.dtype != waveform.dtype
+                or buf.shape[0] < chunk_size
+                or self.waveform_rest.base is not buf
+                or self.waveform_rest.shape[0] != self._bulk_in_len
+            ):
+                old_rest = (
+                    self.waveform_rest
+                    if self.waveform_rest.dtype == waveform.dtype and self.waveform_rest.size > 0
+                    else np.empty(0, dtype=waveform.dtype)
+                )
+                cap = max(chunk_size * 2, old_rest.shape[0] + waveform.shape[0], 4096)
+                buf = np.empty(cap, dtype=waveform.dtype)
+                if old_rest.shape[0] > 0:
+                    np.copyto(buf[: old_rest.shape[0]], old_rest)
+                self._bulk_in_buf = buf
+                self._bulk_in_len = old_rest.shape[0]
 
-            if self.vc_info.monitor_enabled is False:
-                return (output, None)
+            n = waveform.shape[0]
+            if self._bulk_in_len + n < chunk_size:
+                if n > 0:
+                    np.copyto(buf[self._bulk_in_len : self._bulk_in_len + n], waveform)
+                    self._bulk_in_len += n
+                self.waveform_rest = buf[: self._bulk_in_len]
+            else:
+                pos = 0
+                if self._bulk_in_len > 0:
+                    need = chunk_size - self._bulk_in_len
+                    chunk_buf = self._acquire_bulk_input_chunk(chunk_size, waveform.dtype)
+                    np.copyto(chunk_buf[: self._bulk_in_len], buf[: self._bulk_in_len])
+                    np.copyto(chunk_buf[self._bulk_in_len :], waveform[:need])
+                    self.convert_chunk_bulk_queue_in.put(chunk_buf)
+                    pos = need
+                    self._bulk_in_len = 0
+
+                while n - pos >= chunk_size:
+                    chunk_buf = self._acquire_bulk_input_chunk(chunk_size, waveform.dtype)
+                    np.copyto(chunk_buf, waveform[pos : pos + chunk_size])
+                    self.convert_chunk_bulk_queue_in.put(chunk_buf)
+                    pos += chunk_size
+
+                rem = n - pos
+                if rem > 0:
+                    np.copyto(buf[:rem], waveform[pos:])
+                self._bulk_in_len = rem
+                self.waveform_rest = buf[:rem]
+
+            output = self._drain_bulk_output_queue(self.convert_chunk_bulk_queue_out)
+            monitor = (
+                self._drain_bulk_output_queue(self.convert_chunk_bulk_queue_monitor)
+                if self.vc_info.monitor_enabled is True
+                else None
+            )
             return (output, monitor)
         except Exception as e:
             logger.warning("Failed to convert_chunk_bulk: %s", e, exc_info=True)
@@ -778,7 +855,7 @@ class VoiceChanger(EventEmitter):
             if not hasattr(self, "rnnoise_processor"):
                 self.rnnoise_processor = RnnoiseProcessor()
             self._rnnoise_active = True
-            float_waveform = self.rnnoise_processor.process(float_waveform, input_sr)
+            float_waveform = self.rnnoise_processor.process(float_waveform, input_sr, copy_output=pass_through)
         elif getattr(self, "_rnnoise_active", False):
             self._rnnoise_active = False
             if hasattr(self, "rnnoise_processor"):
@@ -829,7 +906,9 @@ class VoiceChanger(EventEmitter):
             )
             waveform_out = self._exec_resample_pass_through_in_out(passthrough_input)
             if self.vc_info.recording_start_flag is True:
-                self.output_record.append(waveform_out / 32768 if input_data_type == np.int16 else waveform_out)
+                self.output_record.append(
+                    (waveform_out / 32768).copy() if input_data_type == np.int16 else waveform_out.copy()
+                )
             if self.vc_info.monitor_enabled is True:
                 waveform_monitor = self._exec_resample_pass_through_in_monitor(passthrough_input)
                 return (waveform_out, waveform_monitor)
@@ -887,7 +966,7 @@ class VoiceChanger(EventEmitter):
                 resampled_waveform_out = (resampled_waveform_out / 32768).astype(np.float32)
 
         if self.vc_info.recording_start_flag is True:
-            self.output_record.append(resampled_waveform_out)
+            self.output_record.append(resampled_waveform_out.copy())
 
         # Read monitor_enabled once: another thread may toggle it during conversion.
         resampled_waveform_monitor: np.ndarray | None = None

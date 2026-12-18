@@ -1,0 +1,443 @@
+from __future__ import annotations
+
+import math
+import tracemalloc
+from queue import Queue
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import numpy as np
+import pytest
+
+from vcclient.voice_changer.data_types.slot_manager_data_types import RVCSlotInfo
+from vcclient.voice_changer.session_manager.data_types import SessionSnapshot
+from vcclient.voice_changer.voice_change_manager.crossfade_processor import CrossfadeProcessor
+from vcclient.voice_changer.voice_change_manager.embedders.contentvec_onnx import ContentvecOnnx
+from vcclient.voice_changer.voice_change_manager.local_voice_changer_interface import LocalVoiceChangerInterface
+from vcclient.voice_changer.voice_change_manager.pitch_estimator.pitch_estimator import quantize_f0_mel_inplace
+from vcclient.voice_changer.voice_change_manager.rnnoise_processor import RnnoiseProcessor
+from vcclient.voice_changer.voice_change_manager.vc_pipelines.rvc_pipeline import RVCPipeline
+from vcclient.voice_changer.voice_change_manager.voice_changer import VoiceChanger
+
+
+def _measure_peak_alloc_bytes(fn) -> int:
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        before, _ = tracemalloc.get_traced_memory()
+        fn()
+        _, peak = tracemalloc.get_traced_memory()
+        return max(0, peak - before)
+    finally:
+        if not was_tracing:
+            tracemalloc.stop()
+
+
+def _reference_quantize_f0(f0: np.ndarray) -> np.ndarray:
+    f0_mel_min = 1127.0 * math.log(1.0 + 50.0 / 700.0)
+    f0_mel_max = 1127.0 * math.log(1.0 + 1100.0 / 700.0)
+    f0_mel = 1127.0 * np.log(1.0 + np.maximum(f0, 0.0) / 700.0)
+    positive = f0_mel > 0.0
+    f0_mel[positive] = (f0_mel[positive] - f0_mel_min) * 254.0 / (f0_mel_max - f0_mel_min) + 1.0
+    f0_mel[f0_mel <= 1.0] = 1.0
+    f0_mel[f0_mel > 255.0] = 255.0
+    return np.rint(f0_mel).astype(np.int64)
+
+
+def _reference_sola_apply(
+    prev_rest: np.ndarray,
+    prev_strength: np.ndarray,
+    cur_strength: np.ndarray,
+    audio_with_overlap: np.ndarray,
+    output_size: int,
+    crossfade_size: int,
+    sola_search_frame: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    cor_nom = np.convolve(
+        audio_with_overlap[: crossfade_size + sola_search_frame],
+        np.flip(prev_rest),
+        "valid",
+    )
+    cor_den = np.sqrt(
+        np.convolve(
+            audio_with_overlap[: crossfade_size + sola_search_frame] ** 2,
+            np.ones(crossfade_size),
+            "valid",
+        )
+        + 0.001
+    )
+    sola_offset = int(np.argmax(cor_nom / cor_den))
+    sola_end = sola_offset + output_size
+    out = audio_with_overlap[sola_offset:sola_end].astype(np.float32)
+    blended_prev = prev_rest * prev_strength
+    out[:crossfade_size] = out[:crossfade_size] * cur_strength + blended_prev
+    if sola_offset < sola_search_frame:
+        offset = -1 * (sola_search_frame + crossfade_size - sola_offset)
+        end = -1 * (sola_search_frame - sola_offset)
+        next_prev = audio_with_overlap[offset:end].astype(np.float32).copy()
+    else:
+        next_prev = audio_with_overlap[-crossfade_size:].astype(np.float32).copy()
+    return out, next_prev
+
+
+@pytest.mark.parametrize(
+    ("callback_name", "queue_attr", "channels", "gain"),
+    [
+        ("audio_output_callback", "out_queue", 1, 1.0),
+        ("audio_output_callback", "out_queue", 2, 0.75),
+        ("audio_monitor_callback", "monitor_queue", 2, 1.25),
+    ],
+)
+def test_playback_callbacks_write_in_place_without_buffer_allocations(
+    callback_name: str,
+    queue_attr: str,
+    channels: int,
+    gain: float,
+) -> None:
+    snapshot = SessionSnapshot(model_id="test", output_gain=gain, realtime_output_status_enabled=True)
+    interface = LocalVoiceChangerInterface()
+    interface.vc = SimpleNamespace(_active_snapshot=snapshot)
+    interface.split_length = 4
+    q: Queue[np.ndarray] = Queue()
+    setattr(interface, queue_attr, q)
+
+    block = np.linspace(-0.5, 0.5, 480, dtype=np.float32)
+    block.flags.writeable = False  # Must never mutate queued blocks (e.g. shared read-only preroll block)
+    outdata = np.zeros((480, channels), dtype=np.float32)
+    cb = getattr(interface, callback_name)
+
+    # Warm up once
+    q.put(block)
+    cb(outdata, 480, None, None)
+
+    q.put(block)
+    peak_bytes = _measure_peak_alloc_bytes(lambda: cb(outdata, 480, None, None))
+
+    expected = block * gain
+    for ch in range(channels):
+        np.testing.assert_allclose(outdata[:, ch], expected, atol=1e-6)
+    # 480-frame stereo float32 copy previously allocated >= 3,840 bytes; 1D fast-loop stays < 1 KB.
+    assert peak_bytes < 1024
+
+
+def test_realtime_meter_energy_accumulator_matches_calc_vol_without_list_copies() -> None:
+    snapshot = SessionSnapshot(
+        model_id="test",
+        input_gain=1.5,
+        output_gain=0.8,
+        realtime_output_status_enabled=True,
+    )
+    interface = LocalVoiceChangerInterface()
+    interface.vc = SimpleNamespace(
+        _active_snapshot=snapshot,
+        convert_chunk_bulk=lambda _mono: (None, None),
+    )
+    interface.output_block_size = 480
+    interface.split_length = 2
+    emitted: list[dict[str, float]] = []
+    interface.on("status", lambda _evt, data: emitted.append(data))
+
+    rng = np.random.default_rng(10)
+    in_blocks = [rng.uniform(-0.4, 0.4, (480, 1)).astype(np.float32) for _ in range(4)]
+    out_blocks = [rng.uniform(-0.4, 0.4, 480).astype(np.float32) for _ in range(4)]
+    outdata = np.zeros((480, 2), dtype=np.float32)
+
+    for in_b, out_b in zip(in_blocks, out_blocks, strict=True):
+        interface.out_queue.put(out_b)
+        interface.audio_input_callback(in_b, 480, None, None)
+        interface.audio_output_callback(outdata, 480, None, None)
+
+    interface.calculate_and_send_realtime_output_status()
+    assert len(emitted) == 1
+    assert interface.input_volume_calculation_buffer == []
+    assert interface.output_volume_calculation_buffer == []
+
+    ref_in = np.concatenate([b[:, 0] * 1.5 for b in in_blocks])
+    ref_out = np.concatenate([b * 0.8 for b in out_blocks])
+    assert emitted[0]["inputRms"] == pytest.approx(interface.calc_vol(ref_in, 0.0), rel=1e-5)
+    assert emitted[0]["outputRms"] == pytest.approx(interface.calc_vol(ref_out, 0.0), rel=1e-5)
+
+
+@pytest.mark.parametrize(
+    ("output_size", "crossfade_size", "sola_search"),
+    [
+        (4000, 1200, 480),
+        (2000, 600, 240),
+        (480, 80, 32),
+    ],
+)
+def test_crossfade_processor_cumsum_sola_matches_reference_and_reuses_pool(
+    output_size: int,
+    crossfade_size: int,
+    sola_search: int,
+) -> None:
+    rng = np.random.default_rng(42)
+    processor = CrossfadeProcessor()
+    total_in = output_size + crossfade_size + sola_search
+    t = np.arange(total_in, dtype=np.float32)
+
+    outputs: list[np.ndarray] = []
+    ref_prev: np.ndarray | None = None
+    for step in range(8):
+        chunk = (
+            0.5 * np.sin(2.0 * np.pi * (t + step * 17) / 67.0) + 0.15 * rng.standard_normal(total_in, dtype=np.float32)
+        ).astype(np.float32)
+
+        if step == 0:
+            actual = processor.apply(chunk, output_size, crossfade_size, 0.0, 1.0, sola_search)
+            ref_prev = np.zeros(crossfade_size, dtype=np.float32)
+            expected, ref_prev = _reference_sola_apply(
+                ref_prev,
+                processor.np_prev_strength,
+                processor.np_cur_strength,
+                chunk,
+                output_size,
+                crossfade_size,
+                sola_search,
+            )
+        else:
+            assert ref_prev is not None
+            expected, ref_prev = _reference_sola_apply(
+                ref_prev,
+                processor.np_prev_strength,
+                processor.np_cur_strength,
+                chunk,
+                output_size,
+                crossfade_size,
+                sola_search,
+            )
+            if step == 7:
+                holder: list[np.ndarray] = []
+                peak = _measure_peak_alloc_bytes(
+                    lambda: holder.append(processor.apply(chunk, output_size, crossfade_size, 0.0, 1.0, sola_search))
+                )
+                actual = holder[0]
+                # Only cor_nom ((sola_search + 1) * 4 bytes) is allocated; output/ones/square buffers are 0.
+                assert peak < (sola_search + 1) * 8 + 2048
+            else:
+                actual = processor.apply(chunk, output_size, crossfade_size, 0.0, 1.0, sola_search)
+
+        np.testing.assert_allclose(actual, expected, atol=1e-5)
+        outputs.append(actual)
+
+    # All 8 pooled slots must hold distinct memory addresses so queued chunks do not alias.
+    assert len({arr.ctypes.data for arr in outputs}) == 8
+
+
+@pytest.mark.parametrize("chunk_size", [960, 4800, 1000])
+def test_rnnoise_copy_output_false_matches_copied_and_preserves_readonly_input(chunk_size: int) -> None:
+    rng = np.random.default_rng(2026)
+    proc_ref = RnnoiseProcessor()
+    proc_fast = RnnoiseProcessor()
+    try:
+        for step in range(4):
+            raw = rng.normal(0.0, 0.08, chunk_size).astype(np.float32)
+            raw_expected = raw.copy()
+            raw.flags.writeable = False
+
+            ref = proc_ref.process(raw, 48000, copy_output=True)
+            if step == 3 and chunk_size % 480 == 0:
+                holder: list[np.ndarray] = []
+                peak = _measure_peak_alloc_bytes(
+                    lambda: holder.append(proc_fast.process(raw, 48000, copy_output=False))
+                )
+                fast = holder[0]
+                assert peak < 512
+            else:
+                fast = proc_fast.process(raw, 48000, copy_output=False)
+
+            np.testing.assert_array_equal(raw, raw_expected)
+            np.testing.assert_allclose(fast, ref, atol=1e-7)
+    finally:
+        proc_ref.close()
+        proc_fast.close()
+
+
+def test_convert_chunk_bulk_accumulates_readonly_views_without_quadratic_concat() -> None:
+    vc = VoiceChanger()
+    try:
+        vc.vc_info.bulk_process_start_flag = True
+        vc.vc_info.monitor_enabled = False
+        vc.input_sample_rate = 48000
+        vc.reset_client_stream_buffers()
+
+        vc.vc_pipeline = SimpleNamespace(get_chunk_sec=lambda: 0.5)  # type: ignore[assignment]
+
+        full_signal = np.arange(24000, dtype=np.float32)
+        raw_packets = [full_signal[i : i + 480].tobytes() for i in range(0, 24000, 480)]
+
+        # Prime internal staging buffer on block 0
+        first_view = np.frombuffer(raw_packets[0], dtype=np.float32)
+        vc.convert_chunk_bulk(first_view)
+
+        # Blocks 1..48 accumulate into pre-allocated staging buffer without reallocating
+        peaks = [
+            _measure_peak_alloc_bytes(lambda pkt=pkt: vc.convert_chunk_bulk(np.frombuffer(pkt, dtype=np.float32)))
+            for pkt in raw_packets[1:49]
+        ]
+        assert max(peaks) < 512
+        assert len(vc.waveform_rest) == 49 * 480
+        assert vc.convert_chunk_bulk_queue_in.empty()
+
+        # Block 49 completes the 24,000-sample chunk
+        vc.convert_chunk_bulk(np.frombuffer(raw_packets[49], dtype=np.float32))
+        assert len(vc.waveform_rest) == 0
+        assembled = vc.convert_chunk_bulk_queue_in.get_nowait()
+        np.testing.assert_array_equal(assembled, full_signal)
+    finally:
+        vc.vc_info.bulk_process_start_flag = False
+        vc.rnnoise_processor.close()
+
+
+def test_unity_ratio_resamplers_bypass_libsamplerate() -> None:
+    vc = VoiceChanger()
+    try:
+        vc.vc_info.resample_ratio_in = 1.0
+        vc.vc_info.resample_ratio_out = 1.0
+        vc.vc_info.resample_ratio_monitor = 1.0
+        vc.vc_info.resample_ratio_pass_through_in_out = 1.0
+        vc.vc_info.resample_ratio_pass_through_in_monitor = 1.0
+
+        fail = MagicMock(side_effect=AssertionError("libsamplerate should be bypassed when ratio == 1.0"))
+        vc.resampler_in = SimpleNamespace(process=fail)  # type: ignore[assignment]
+        vc.resampler_out = SimpleNamespace(process=fail)  # type: ignore[assignment]
+        vc.resampler_monitor = SimpleNamespace(process=fail)  # type: ignore[assignment]
+
+        samples = np.array([0.1, -0.2, 0.3], dtype=np.float32)
+        assert vc._exec_resample_in(samples) is samples
+        assert vc._exec_resample_out(samples) is samples
+        assert vc._exec_resample_monitor(samples) is samples
+        assert vc._exec_resample_pass_through_in_out(samples) is samples
+        assert vc._exec_resample_pass_through_in_monitor(samples) is samples
+    finally:
+        vc.rnnoise_processor.close()
+
+
+def test_quantize_f0_mel_inplace_matches_reference_across_full_range() -> None:
+    f0 = np.array(
+        [[-25.0, 0.0, 12.5, 49.999, 50.0, 50.001, 110.0, 220.0, 440.0, 880.0, 1100.0, 2500.0]], dtype=np.float32
+    )
+    mel_scratch = np.empty_like(f0, dtype=np.float64)
+    coarse_out = np.empty_like(f0, dtype=np.int64)
+
+    quantize_f0_mel_inplace(f0, mel_scratch, coarse_out)
+    peak = _measure_peak_alloc_bytes(lambda: quantize_f0_mel_inplace(f0, mel_scratch, coarse_out))
+
+    np.testing.assert_array_equal(coarse_out, _reference_quantize_f0(f0.astype(np.float64)))
+    assert peak < 512
+
+
+@pytest.mark.parametrize(("layer", "expected_output"), [(9, ["units9"]), (12, ["unit12"])])
+def test_contentvec_requests_only_needed_output_tensor(layer: int, expected_output: list[str]) -> None:
+    preallocated_out = [np.zeros((1, 10, 256 if layer == 9 else 768), dtype=np.float32)]
+
+    class _StubSession:
+        last_outputs: list[str] | None = None
+
+        def run(self, output_names: list[str], _feed: dict[str, np.ndarray]) -> list[np.ndarray]:
+            self.last_outputs = output_names
+            return preallocated_out
+
+    embedder = ContentvecOnnx()
+    embedder.layer = layer
+    embedder.isHalf = False
+    embedder._output_names = ["units9"] if layer == 9 else ["unit12"]
+    stub_sess = _StubSession()
+    embedder.onnx_session = stub_sess  # type: ignore[assignment]
+
+    audio = np.ones(3280, dtype=np.float32)
+    embedder.extract_features(audio)
+    peak = _measure_peak_alloc_bytes(lambda: embedder.extract_features(audio))
+
+    assert stub_sess.last_outputs == expected_output
+    assert peak < 512
+
+
+def test_rvc_pipeline_sliding_buffer_and_faiss_blending_match_reference() -> None:
+    import faiss
+
+    rng = np.random.default_rng(1234)
+    slot_info = RVCSlotInfo(
+        slot_index=0,
+        voice_changer_type="RVC",
+        model_file="dummy.onnx",
+        is_f0=False,
+        sample_rate=40000,
+        emb_channels=256,
+        index_ratio=0.6,
+        chunk_sec=0.2,
+    )
+    pipeline = RVCPipeline.__new__(RVCPipeline)
+    pipeline._slot_info = slot_info
+    pipeline.slot_index = 0
+    pipeline.model_id = "test_m"
+    pipeline.gpu_device_id = 0
+    pipeline.emb_channels = 256
+    pipeline.pitch_estimator_type = "rmvpe"
+    pipeline._fixed_extra_frame_sec = 0.2
+    pipeline.target_frames = 22
+
+    vectors = rng.standard_normal((64, 256), dtype=np.float32)
+    index = faiss.IndexFlatL2(256)
+    index.add(vectors)
+    pipeline.index_data = (index, vectors)
+
+    raw_feats_seq = [rng.standard_normal((1, 22, 256), dtype=np.float32) for _ in range(3)]
+    call_idx = 0
+
+    def extract_features(_audio: np.ndarray) -> np.ndarray:
+        nonlocal call_idx
+        out = raw_feats_seq[call_idx]
+        call_idx += 1
+        return out
+
+    captured_feats: list[np.ndarray] = []
+
+    def infer(feats, feats_len, pitch_coarse, pitchf, sid, convert_length=None):
+        del feats_len, pitch_coarse, pitchf, sid
+        captured_feats.append(feats.copy())
+        return np.full(convert_length or 9280, 0.25, dtype=np.float32)
+
+    pipeline.embedder = SimpleNamespace(extract_features=extract_features)  # type: ignore[assignment]
+    pipeline.pitch_estimator = SimpleNamespace(estimate=lambda *_a, **_k: (None, None))  # type: ignore[assignment]
+    pipeline.rvc = SimpleNamespace(infer=infer)  # type: ignore[assignment]
+    pipeline._snapshot_getter = lambda: SimpleNamespace(
+        extra_frame_sec=0.2,
+        noise_gate=-100.0,
+        pitch_shift=0,
+        index_ratio=0.6,
+        formant_shift=0.0,
+        chunk_sec=0.2,
+        pitch_estimator="rmvpe",
+    )
+    pipeline.reset_buffers()
+
+    chunks = [rng.uniform(0.05, 0.2, 3200).astype(np.float32) for _ in range(3)]
+    pipeline.run(chunks[0], real_crossfade_sec=0.03)
+    ptr_after_first = pipeline.audio_buffer.ctypes.data
+    pipeline.run(chunks[1], real_crossfade_sec=0.03)
+    assert pipeline.audio_buffer.ctypes.data == ptr_after_first
+
+    # Reference calculation for chunk 2 using chunk 1's feature_buffer
+    prev_feat_ref = pipeline.feature_buffer.copy()
+    pipeline.run(chunks[2], real_crossfade_sec=0.03)
+    assert pipeline.audio_buffer.ctypes.data == ptr_after_first
+
+    raw_f = raw_feats_seq[2]
+    latest_len = round(3200 / 320)
+    _, ix_ref = index.search(raw_f[0, -latest_len:, :], 1)
+    retrieved_ref = np.concatenate(
+        [
+            np.zeros((22, 256), dtype=np.float32),
+            prev_feat_ref.squeeze(axis=0)[::2].astype(np.float32),
+            vectors[ix_ref.squeeze()],
+        ]
+    )[-22:]
+    blended_ref = retrieved_ref[np.newaxis, :] * 0.6 + 0.4 * raw_f
+    upsampled_ref = np.repeat(blended_ref, 2, axis=1)
+    npy_offset = math.floor(0.2 * 16000) // 360
+    expected_feats_in = upsampled_ref[:, npy_offset * 2 :, :][:, -pipeline.target_frames :, :]
+
+    np.testing.assert_allclose(captured_feats[2], expected_feats_in, atol=1e-6)
