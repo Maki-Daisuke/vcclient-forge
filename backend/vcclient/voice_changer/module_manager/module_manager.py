@@ -1,3 +1,4 @@
+import copy
 import hashlib
 import locale
 import math
@@ -57,10 +58,7 @@ SourceINFO = {
     "Default": Source(
         Name="Default:Global-HuggingFace",
         url={
-            "contentvec-f.onnx": "https://huggingface.co/wok000/vcclient_modules/resolve/main/contentvec/contentvec-f.onnx",
-            "rinna_hubert_base-f.onnx": "https://huggingface.co/wok000/vcclient_modules/resolve/main/rinna_hubert/rinna_hubert_base-f.onnx",
-            "rmvpe_20231006.onnx": "https://huggingface.co/wok000/vcclient_modules/resolve/main/rmvpe/rmvpe_20231006.onnx",
-            "fcpe.onnx": "https://huggingface.co/gzivdo/fcpe-onnx/resolve/main/fcpe.onnx",
+            "Default":"Default"
         },
     ),
     "CN": Source(
@@ -122,7 +120,7 @@ _status_initialized: bool = False
 def _get_target_module(id: str) -> ModuleInfo:
     for module in REGISTERED_MODULES:
         if module.id == id:
-            return module
+            return copy.copy(module)
     raise VCClientError(ERROR_CODE_MODULE_NOT_FOUND, f"Module {id} is not registered")
 
 
@@ -219,8 +217,11 @@ def _download(target_module: ModuleInfo, callback: ModuleDownloadCallback) -> No
 def download_module(id: str, callback: ModuleDownloadCallback) -> None:
     logger.info("Downloading module: %s", id)
     target_module = _get_target_module(id)
-    target_module.url = SourceINFO[UseSource].url[id]
-
+    if (UseSource != "Default") and (UseSource in SourceINFO) and (id in SourceINFO[UseSource].url):
+        target_module.url = SourceINFO[UseSource].url[id]
+    elif UseSource != "Default":
+        print(f"Warning: No URL found for module {id} in source {UseSource}. Using default URL.", flush=True)
+        print(f"Default URL: {target_module.url} , consider downloading the file yourself and save it as {target_module.save_to} if error is shown.", flush=True)
     for exist_thread_id, exist_thread in list(_download_threads.items()):
         if exist_thread is None or exist_thread.is_alive():
             continue
@@ -259,7 +260,7 @@ def download_rvc_modules(callback: ModuleDownloadListCallback) -> None:
             else:
                 global UseSource
                 UseSource = system_locale
-                print("Using source: " + UseSource, flush=True)
+                print("Using source: " + SourceINFO[UseSource].Name, flush=True)
 
     def download_callback(status: ModuleDownloadStatus) -> None:
         with lock:
