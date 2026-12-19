@@ -5,7 +5,7 @@ import numpy as np
 from vcclient.device import DeviceConfig, OrtSingleOutputRunner, get_device
 from vcclient.voice_changer.data_types.voice_changer_data_types import RVCInferencerInfo
 
-from .rvc_inferencer import RVCInferencer, extract_onnx_audio_output
+from .rvc_inferencer import INT64_DTYPE, RVCInferencer, ensure_c_contiguous, extract_onnx_audio_output
 
 
 class RVCInferencerOnnxNoF0(RVCInferencer):
@@ -105,8 +105,8 @@ class RVCInferencerOnnxNoF0(RVCInferencer):
                 "audio",
                 {
                     "feats": feats_feed,
-                    "p_len": np.ascontiguousarray(pitch_length, dtype=np.int64),
-                    "sid": np.ascontiguousarray(sid, dtype=np.int64),
+                    "p_len": ensure_c_contiguous(pitch_length, INT64_DTYPE),
+                    "sid": ensure_c_contiguous(sid, INT64_DTYPE),
                 },
             )
 

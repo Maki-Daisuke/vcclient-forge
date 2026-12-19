@@ -316,3 +316,43 @@ def test_rvc_inferencers_f0_and_nof0_iobinding_across_devices(
     np.testing.assert_allclose(outputs[1], expected_outputs[1], rtol=1e-4, atol=1e-4)
     np.testing.assert_allclose(outputs[2], expected_outputs[2], rtol=1e-4, atol=1e-4)
     assert not np.allclose(outputs[1], outputs[2])
+
+
+@pytest.mark.parametrize("device", DETECTED_DEVICES, ids=lambda d: d.canonical_id)
+def test_ort_runner_mru_handles_non_contiguous_views_reordered_keys_and_clear(device: DeviceConfig) -> None:
+    rng = np.random.default_rng(123)
+    raw_model = _build_two_input_onnx_bytes(seq_dim=64)
+    session, _, _ = device.create_session(raw_model)
+    runner = OrtSingleOutputRunner(max_cached_shapes=2)
+
+    wide_feats = rng.standard_normal((1, 128, 64), dtype=np.float32)
+    sliced_feats = wide_feats[:, ::2, :]
+    assert not sliced_feats.flags.c_contiguous
+    contiguous_feats = np.ascontiguousarray(sliced_feats)
+    scale = np.array([2.25], dtype=np.float32)
+
+    # Cold run + warm MRU hit with C-contiguous inputs
+    _ = runner.run(session, "out", {"feats": contiguous_feats, "scale": scale}).copy()
+    warm_mru = runner.run(session, "out", {"feats": contiguous_feats, "scale": scale}).copy()
+    expected = session.run(["out"], {"feats": contiguous_feats, "scale": scale})[0]
+    np.testing.assert_allclose(warm_mru, expected, rtol=1e-3, atol=1e-3)
+
+    # (a) Non-contiguous sliced input view after warm MRU hit
+    out_sliced = runner.run(session, "out", {"feats": sliced_feats, "scale": scale}).copy()
+    np.testing.assert_allclose(out_sliced, expected, rtol=1e-3, atol=1e-3)
+
+    # (b) Reordered dict keys {"scale": ..., "feats": ...}
+    scale_alt = np.array([-0.75], dtype=np.float32)
+    reordered_feed = {"scale": scale_alt, "feats": contiguous_feats}
+    expected_reordered = session.run(["out"], {"feats": contiguous_feats, "scale": scale_alt})[0]
+    out_reordered = runner.run(session, "out", reordered_feed).copy()
+    np.testing.assert_allclose(out_reordered, expected_reordered, rtol=1e-3, atol=1e-3)
+
+    # (c) runner.clear() resets cached shapes and MRU state cleanly
+    runner.clear()
+    assert runner.cached_shape_count == 0
+    out_after_clear_cold = runner.run(session, "out", {"feats": contiguous_feats, "scale": scale_alt}).copy()
+    out_after_clear_warm = runner.run(session, "out", {"feats": contiguous_feats, "scale": scale_alt}).copy()
+    assert runner.cached_shape_count == 1
+    np.testing.assert_allclose(out_after_clear_cold, expected_reordered, rtol=1e-3, atol=1e-3)
+    np.testing.assert_allclose(out_after_clear_warm, expected_reordered, rtol=1e-3, atol=1e-3)
