@@ -5,7 +5,7 @@
   import PreviewDialog from './PreviewDialog.svelte';
   import { useCatalog } from '../lib/catalog.svelte';
   import { openExternal } from '../lib/external-link';
-  import { downloadSampleIcon, downloadVerifiedSampleFile, SampleIntegrityError, sampleModels, type SampleModel } from '../lib/sample-models';
+  import { downloadSampleFiles, sampleDownloadSize, SampleIntegrityError, sampleModels, type SampleModel } from '../lib/sample-models';
   import { useSession } from '../lib/session.svelte';
   import { useUi } from '../lib/ui.svelte';
 
@@ -27,11 +27,6 @@
 
   onDestroy(() => download?.abort());
 
-  function downloadSize(sample: SampleModel) {
-    if (sample.sizeBytes == null || (sample.index && sample.index.sizeBytes == null)) return undefined;
-    return sample.sizeBytes + (sample.index?.sizeBytes ?? 0);
-  }
-
   async function review() {
     await session.reload();
     if (catalog.state.status === 'ready') session.resetUpload();
@@ -43,16 +38,11 @@
     const { signal } = controller;
     download = controller;
     received = 0;
-    expected = downloadSize(sample);
+    expected = sampleDownloadSize(sample);
     downloadError = null;
     session.resetUpload();
     try {
-      const model = await downloadVerifiedSampleFile(sample, signal, bytes => { received = bytes; });
-      const index = sample.index
-        ? await downloadVerifiedSampleFile(sample.index, signal, bytes => { received = model.size + bytes; })
-        : null;
-      const icon = sample.icon ? await downloadSampleIcon(sample.icon, signal) : null;
-      signal.throwIfAborted();
+      const { model, index, icon } = await downloadSampleFiles(sample, signal, bytes => { received = bytes; });
       download = null;
       if (!session.canManageModels) {
         downloadError = { key: 'upload_not_ready' };
@@ -108,7 +98,7 @@
     {/if}
     <ul class="samples">
       {#each sampleModels as sample (sample.id)}
-        {@const size = downloadSize(sample)}
+        {@const size = sampleDownloadSize(sample)}
         <li class="sample">
           <div class="sample-thumbnail"><ModelImage src={open ? sample.icon?.downloadUrl ?? null : null} /></div>
           <div class="sample-details">

@@ -71,3 +71,22 @@ export async function downloadSampleIcon(icon: SampleFile, signal: AbortSignal):
     return null;
   }
 }
+
+export function sampleDownloadSize(sample: SampleModel): number | undefined {
+  if (sample.sizeBytes == null || (sample.index && sample.index.sizeBytes == null)) return undefined;
+  return sample.sizeBytes + (sample.index?.sizeBytes ?? 0);
+}
+
+export async function downloadSampleFiles(
+  sample: SampleModel,
+  signal: AbortSignal,
+  onProgress: (bytes: number) => void,
+): Promise<{ model: File; index: File | null; icon: File | null }> {
+  const model = await downloadVerifiedSampleFile(sample, signal, onProgress);
+  const index = sample.index
+    ? await downloadVerifiedSampleFile(sample.index, signal, bytes => onProgress(model.size + bytes))
+    : null;
+  const icon = sample.icon ? await downloadSampleIcon(sample.icon, signal) : null;
+  signal.throwIfAborted();
+  return { model, index, icon };
+}

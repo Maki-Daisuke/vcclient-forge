@@ -1,7 +1,168 @@
 import { createHash } from 'node:crypto';
-import { downloadVerifiedSampleFile, sampleModels } from '../src/lib/sample-models';
+import {
+  downloadSampleFiles,
+  downloadVerifiedSampleFile,
+  sampleDownloadSize,
+  SampleIntegrityError,
+  sampleModels,
+  type SampleModel,
+} from '../src/lib/sample-models';
 import { mockSession } from './session-fixtures';
 import { expect, test } from './test-fixtures';
+
+const onePixelPng = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+  'base64',
+);
+
+function dataUrl(mime: string, payload: Buffer): string {
+  return `data:${mime};base64,${payload.toString('base64')}`;
+}
+
+function sha256Hex(payload: Buffer): string {
+  return createHash('sha256').update(payload).digest('hex');
+}
+
+function buildTestSample(overrides: Partial<SampleModel> = {}): SampleModel {
+  const modelBytes = Buffer.from('onnx-model-payload');
+  return {
+    id: 'test_sample',
+    name: 'Test Voice',
+    filename: 'voice.onnx',
+    downloadUrl: dataUrl('application/octet-stream', modelBytes),
+    sizeBytes: modelBytes.byteLength,
+    sha256: sha256Hex(modelBytes),
+    icon: {
+      filename: 'voice.png',
+      downloadUrl: dataUrl('image/png', onePixelPng),
+    },
+    sourceUrl: 'https://example.invalid/source',
+    termsUrl: 'https://example.invalid/terms',
+    license: 'Test terms',
+    credit: 'Test Author',
+    ...overrides,
+  };
+}
+
+test('built-in sample catalog includes only .onnx downloads within the 500 MiB WebView2 Blob limit', () => {
+  expect(sampleModels).toHaveLength(5);
+  for (const sample of sampleModels) {
+    expect(sample.filename).toMatch(/\.onnx$/);
+    expect(sample.sha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(sample.index).toBeUndefined();
+    const totalBytes = sampleDownloadSize(sample);
+    expect(totalBytes).toBe(sample.sizeBytes);
+    expect(totalBytes).toBeDefined();
+    expect(totalBytes!).toBeLessThan(500 * 1024 * 1024);
+  }
+});
+
+test('computes download sizes and downloads .onnx-only or simultaneous .onnx + .index sample bundles', async () => {
+  const modelBytes = Buffer.from('onnx-model-payload');
+  const indexBytes = Buffer.from('faiss-index-payload-bytes');
+
+  const downloadCases: Array<{
+    name: string;
+    sample: SampleModel;
+    expectedSize: number;
+    expectedModelText: string;
+    expectedIndexText: string | null;
+    expectedIconName: string | null;
+  }> = [
+    {
+      name: 'onnx-only sample without index',
+      sample: buildTestSample(),
+      expectedSize: modelBytes.byteLength,
+      expectedModelText: modelBytes.toString(),
+      expectedIndexText: null,
+      expectedIconName: 'voice.png',
+    },
+    {
+      name: 'simultaneous onnx + index sample',
+      sample: buildTestSample({
+        index: {
+          filename: 'voice.index',
+          downloadUrl: dataUrl('application/octet-stream', indexBytes),
+          sizeBytes: indexBytes.byteLength,
+          sha256: sha256Hex(indexBytes),
+        },
+      }),
+      expectedSize: modelBytes.byteLength + indexBytes.byteLength,
+      expectedModelText: modelBytes.toString(),
+      expectedIndexText: indexBytes.toString(),
+      expectedIconName: 'voice.png',
+    },
+  ];
+
+  for (const tc of downloadCases) {
+    await test.step(tc.name, async () => {
+      expect(sampleDownloadSize(tc.sample)).toBe(tc.expectedSize);
+      const progress: number[] = [];
+      const { model, index, icon } = await downloadSampleFiles(
+        tc.sample,
+        new AbortController().signal,
+        bytes => progress.push(bytes),
+      );
+      expect(model.name).toBe('voice.onnx');
+      expect(await model.text()).toBe(tc.expectedModelText);
+      expect(progress.at(-1)).toBe(tc.expectedSize);
+      for (let i = 1; i < progress.length; i++) {
+        expect(progress[i]).toBeGreaterThanOrEqual(progress[i - 1]!);
+      }
+      if (tc.expectedIndexText === null) {
+        expect(index).toBeNull();
+      } else {
+        expect(index).not.toBeNull();
+        expect(index!.name).toBe('voice.index');
+        expect(await index!.text()).toBe(tc.expectedIndexText);
+      }
+      if (tc.expectedIconName === null) {
+        expect(icon).toBeNull();
+      } else {
+        expect(icon).not.toBeNull();
+        expect(icon!.name).toBe(tc.expectedIconName);
+        expect(Buffer.from(await icon!.arrayBuffer())).toEqual(onePixelPng);
+      }
+    });
+  }
+
+  await test.step('rejects corrupt index digest with SampleIntegrityError', async () => {
+    const corruptIndexSample = buildTestSample({
+      index: {
+        filename: 'voice.index',
+        downloadUrl: dataUrl('application/octet-stream', indexBytes),
+        sizeBytes: indexBytes.byteLength,
+        sha256: '0'.repeat(64),
+      },
+    });
+    const promise = downloadSampleFiles(corruptIndexSample, new AbortController().signal, () => {});
+    await expect(promise).rejects.toBeInstanceOf(SampleIntegrityError);
+    await expect(promise).rejects.toMatchObject({ filename: 'voice.index' });
+  });
+
+  const missingSizeCases: Array<{ name: string; sample: SampleModel }> = [
+    {
+      name: 'missing model sizeBytes',
+      sample: buildTestSample({ sizeBytes: undefined }),
+    },
+    {
+      name: 'missing index sizeBytes',
+      sample: buildTestSample({
+        index: {
+          filename: 'voice.index',
+          downloadUrl: dataUrl('application/octet-stream', indexBytes),
+          sha256: sha256Hex(indexBytes),
+        },
+      }),
+    },
+  ];
+
+  for (const tc of missingSizeCases) {
+    await test.step(tc.name, () => {
+      expect(sampleDownloadSize(tc.sample)).toBeUndefined();
+    });
+  }
+});
 
 test('checks the digest of the complete sample file, independently of its URL', async () => {
   const payload = Buffer.from('sample model or index bytes');
@@ -59,7 +220,7 @@ test('opens the sample picker once for an empty catalog and waits for a download
   const card = dialog.getByRole('listitem').filter({ hasText: sample.name });
   await card.getByRole('link', { name: sample.license, exact: true }).click();
   expect(await page.evaluate(() => (window as unknown as { openedUrls: string[] }).openedUrls)).toEqual([sample.termsUrl]);
-  const add = card.getByRole('button', { name: 'ダウンロードして追加', exact: false });
+  const add = card.getByRole('button', { name: 'ダウンロードして追加（110 MB）', exact: true });
   await expect(add).toBeEnabled();
   expect(downloads).toBe(0);
   await add.click();
