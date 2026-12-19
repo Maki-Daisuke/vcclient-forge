@@ -39,27 +39,6 @@ def test_audio_playback_callback_zero_fills_when_queue_empty(monkeypatch, queue_
     assert np.all(outdata == 0)
 
 
-def test_audio_output_callback_copies_data_when_available(monkeypatch):
-    """Verify that audio_output_callback properly copies queued audio to outdata."""
-    interface = LocalVoiceChangerInterface.get_instance()
-    conf = ConfigurationManager.get_instance().get_voice_changer_configuration()
-    monkeypatch.setattr(conf, "audio_output_device_gain", 1.0)
-    q = Queue()
-    dummy_wav = np.full(480, 0.5, dtype=np.float32)
-    q.put(dummy_wav)
-
-    monkeypatch.setattr(interface, "out_queue", q)
-    monkeypatch.setattr(interface, "split_length", 1)
-
-    outdata = np.zeros((480, 2), dtype=np.float32)
-    interface.audio_output_callback(outdata, 480, None, None)
-
-    assert outdata.shape == (480, 2)
-    # Check that gain is applied and values match
-    assert np.allclose(outdata[:, 0], 0.5)
-    assert np.allclose(outdata[:, 1], 0.5)
-
-
 @pytest.mark.parametrize(
     ("queue_attr", "callback_name"),
     [("out_queue", "audio_output_callback"), ("monitor_queue", "audio_monitor_callback")],

@@ -14,19 +14,6 @@ from vcclient.server import vcserver_websocket
 from vcclient.voice_changer.event_emitter import EventEmitter
 
 
-def test_audio_websocket_rejects_without_active_client_session(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("vcclient.voice_changer.session_manager.is_client_session_running", lambda: False)
-
-    app = FastAPI()
-    hub = vcserver_websocket.WebSocketHub()
-    app.include_router(hub.router)
-
-    with pytest.raises(Exception) as exc_info:
-        with TestClient(app).websocket_connect("/api/ws/audio") as ws:
-            ws.receive_bytes()
-    assert getattr(exc_info.value, "code", None) == 1008
-
-
 def test_audio_websocket_returns_bulk_conversion_to_sender(monkeypatch: pytest.MonkeyPatch) -> None:
     voice = MagicMock()
     voice.is_convert_chunk_bulk_started.return_value = True

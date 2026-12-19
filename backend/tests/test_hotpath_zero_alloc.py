@@ -329,111 +329,56 @@ def test_quantize_f0_mel_inplace_matches_reference_across_full_range() -> None:
     assert peak < 512
 
 
-@pytest.mark.parametrize(("layer", "expected_output"), [(9, ["units9"]), (12, ["unit12"])])
-def test_contentvec_requests_only_needed_output_tensor(layer: int, expected_output: list[str]) -> None:
-    preallocated_out = [np.zeros((1, 10, 256 if layer == 9 else 768), dtype=np.float32)]
+@pytest.mark.parametrize(("layer", "expected_channels"), [(9, 256), (12, 768)])
+def test_contentvec_requests_only_needed_output_tensor(
+    minimal_rvc_onnx_models,
+    layer: int,
+    expected_channels: int,
+) -> None:
+    embedder = ContentvecOnnx().load_model(minimal_rvc_onnx_models.embedder, device=0, layer=layer)
+    assert isinstance(embedder, ContentvecOnnx)
 
-    class _StubIOBinding:
-        output_name: str | None = None
-
-        def clear_binding_inputs(self) -> None:
-            pass
-
-        def bind_cpu_input(self, _name: str, _arr: np.ndarray) -> None:
-            pass
-
-        def bind_ortvalue_output(self, name: str, _ov) -> None:
-            self.output_name = name
-
-        def synchronize_outputs(self) -> None:
-            pass
-
-    class _StubSession:
-        last_outputs: list[str] | None = None
-
-        def io_binding(self) -> _StubIOBinding:
-            return _StubIOBinding()
-
-        def run(self, output_names: list[str], _feed: dict[str, np.ndarray]) -> list[np.ndarray]:
-            self.last_outputs = output_names
-            return preallocated_out
-
-        def run_with_iobinding(self, io: _StubIOBinding) -> None:
-            assert io.output_name == expected_output[0]
-
-    embedder = ContentvecOnnx()
-    embedder.layer = layer
-    embedder.isHalf = False
-    embedder._output_names = ["units9"] if layer == 9 else ["unit12"]
-    stub_sess = _StubSession()
-    embedder.onnx_session = stub_sess  # type: ignore[assignment]
-
-    audio = np.ones(3280, dtype=np.float32)
-    embedder.extract_features(audio)
+    audio = np.full(3280, 0.25, dtype=np.float32)
+    cold = embedder.extract_features(audio)
+    assert cold.shape == (1, 10, expected_channels)
     peak = _measure_peak_alloc_bytes(lambda: embedder.extract_features(audio))
 
-    assert stub_sess.last_outputs == expected_output
     assert peak < 1024
 
 
-def test_rvc_pipeline_sliding_buffer_and_faiss_blending_match_reference() -> None:
+def test_rvc_pipeline_sliding_buffer_and_faiss_blending_match_reference(
+    synthetic_rvc_modules,
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import faiss
 
+    from vcclient.voice_changer.session_manager.data_types import SessionSnapshot
+
     rng = np.random.default_rng(1234)
+    vectors = rng.standard_normal((160, 256), dtype=np.float32)
+    quantizer = faiss.IndexFlatL2(256)
+    index = faiss.IndexIVFFlat(quantizer, 256, 4)
+    index.train(vectors)
+    index.add(vectors)
+    index_path = tmp_path / "ivf_256.index"
+    index_path.write_bytes(bytes(faiss.serialize_index(index)))
+
     slot_info = RVCSlotInfo(
         slot_index=0,
+        model_id="test_m",
         voice_changer_type="RVC",
-        model_file="dummy.onnx",
+        inferencer_type="onnxRVCNono",
+        model_file=synthetic_rvc_modules.rvc_nof0_256,
+        index_file=index_path,
         is_f0=False,
         sample_rate=40000,
         emb_channels=256,
         index_ratio=0.6,
         chunk_sec=0.2,
     )
-    pipeline = RVCPipeline.__new__(RVCPipeline)
-    pipeline._slot_info = slot_info
-    pipeline.slot_index = 0
-    pipeline.model_id = "test_m"
-    pipeline.gpu_device_id = 0
-    pipeline.emb_channels = 256
-    pipeline.pitch_estimator_type = "rmvpe"
-    pipeline._fixed_extra_frame_sec = 0.2
-    pipeline.target_frames = 22
-
-    vectors = rng.standard_normal((160, 256), dtype=np.float32)
-    quantizer = faiss.IndexFlatL2(256)
-    index = faiss.IndexIVFFlat(quantizer, 256, 4)
-    index.train(vectors)
-    index.add(vectors)
-    index.make_direct_map()
-    pipeline.index_data = index
-
-    raw_feats_seq = [rng.standard_normal((1, 22, 256), dtype=np.float32) for _ in range(5)]
-    call_idx = 0
-
-    def extract_features(_audio: np.ndarray) -> np.ndarray:
-        nonlocal call_idx
-        out = raw_feats_seq[call_idx % len(raw_feats_seq)]
-        call_idx += 1
-        return out
-
-    captured_feats: list[np.ndarray] = []
-    capture_enabled = True
-    stub_audio_out = np.empty(9280, dtype=np.float32)
-
-    def infer(feats, feats_len, pitch_coarse, pitchf, sid, convert_length=None):
-        del feats_len, pitch_coarse, pitchf, sid
-        if capture_enabled:
-            captured_feats.append(feats.copy())
-        n = convert_length or 9280
-        out = stub_audio_out[:n]
-        out.fill(0.25)
-        return out
-
-    pipeline.embedder = SimpleNamespace(extract_features=extract_features)  # type: ignore[assignment]
-    pipeline.pitch_estimator = SimpleNamespace(estimate=lambda *_a, **_k: (None, None))  # type: ignore[assignment]
-    pipeline.rvc = SimpleNamespace(infer=infer)  # type: ignore[assignment]
-    snapshot = SimpleNamespace(
+    snapshot = SessionSnapshot(
+        model_id="test_m",
         extra_frame_sec=0.2,
         noise_gate=-100.0,
         pitch_shift=0,
@@ -442,38 +387,57 @@ def test_rvc_pipeline_sliding_buffer_and_faiss_blending_match_reference() -> Non
         chunk_sec=0.2,
         pitch_estimator="rmvpe",
     )
-    pipeline._snapshot_getter = lambda: snapshot
-    pipeline.reset_buffers()
+    pipeline = RVCPipeline(slot_info, device=0, extra_frame_sec=0.2, snapshot_getter=lambda: snapshot)
+    assert pipeline.index_data is not None
 
-    chunks = [rng.uniform(0.05, 0.2, 3200).astype(np.float32) for _ in range(4)]
+    captured_raw_feats: list[np.ndarray] = []
+    captured_feats_in: list[np.ndarray] = []
+    capture_enabled = True
+    orig_extract = pipeline.embedder.extract_features
+    orig_infer = pipeline.rvc.infer
+
+    def spy_extract(audio: np.ndarray) -> np.ndarray:
+        out = orig_extract(audio)
+        if capture_enabled:
+            captured_raw_feats.append(out.copy())
+        return out
+
+    def spy_infer(feats, feats_len, pitch_coarse, pitchf, sid, convert_length=None):
+        if capture_enabled:
+            captured_feats_in.append(feats.copy())
+        return orig_infer(feats, feats_len, pitch_coarse, pitchf, sid, convert_length=convert_length)
+
+    monkeypatch.setattr(pipeline.embedder, "extract_features", spy_extract)
+    monkeypatch.setattr(pipeline.rvc, "infer", spy_infer)
+
+    chunks = [rng.uniform(0.05, 0.35, 3200).astype(np.float32) for _ in range(4)]
     pipeline.run(chunks[0], real_crossfade_sec=0.03)
     ptr_after_first = pipeline.audio_buffer.ctypes.data
     pipeline.run(chunks[1], real_crossfade_sec=0.03)
     assert pipeline.audio_buffer.ctypes.data == ptr_after_first
 
-    # Reference calculation for chunk 2 using chunk 1's feature_buffer
     prev_feat_ref = pipeline.feature_buffer.copy()
     pipeline.run(chunks[2], real_crossfade_sec=0.03)
     assert pipeline.audio_buffer.ctypes.data == ptr_after_first
 
-    raw_f = raw_feats_seq[2]
+    raw_f = captured_raw_feats[2]
     latest_len = round(3200 / 320)
-    _, ix_ref = index.search(raw_f[0, -latest_len:, :], 1)
+    _, ix_ref = pipeline.index_data.search(raw_f[0, -latest_len:, :], 1)
     retrieved_ref = np.concatenate(
         [
-            np.zeros((22, 256), dtype=np.float32),
+            np.zeros((raw_f.shape[1], 256), dtype=np.float32),
             prev_feat_ref.squeeze(axis=0)[::2].astype(np.float32),
             vectors[ix_ref.squeeze()],
         ]
-    )[-22:]
+    )[-raw_f.shape[1] :]
     blended_ref = retrieved_ref[np.newaxis, :] * 0.6 + 0.4 * raw_f
     upsampled_ref = np.repeat(blended_ref, 2, axis=1)
     npy_offset = math.floor(0.2 * 16000) // 360
     expected_feats_in = upsampled_ref[:, npy_offset * 2 :, :][:, -pipeline.target_frames :, :]
 
-    np.testing.assert_allclose(captured_feats[2], expected_feats_in, atol=1e-6)
+    np.testing.assert_allclose(captured_feats_in[2], expected_feats_in, atol=1e-6)
 
-    # Steady-state FAISS direct-map reconstruct_batch must not allocate a per-chunk feature matrix
+    # Steady-state real ORT + FAISS direct-map reconstruct_batch must not allocate a per-chunk feature matrix
     capture_enabled = False
     peak = _measure_peak_alloc_bytes(lambda: pipeline.run(chunks[3], real_crossfade_sec=0.03))
     assert peak < 6144

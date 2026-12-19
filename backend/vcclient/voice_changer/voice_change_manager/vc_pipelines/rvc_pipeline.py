@@ -46,74 +46,6 @@ MIN_FORMANT_SHIFT = -3.0
 MAX_FORMANT_SHIFT = 3.0
 
 
-def _quantize_f0_coarse(f0: np.ndarray) -> np.ndarray:
-    """Quantize continuous Hz pitch into RVC coarse mel bins 1..255."""
-    mel_scratch = np.empty(f0.shape, dtype=np.float64)
-    coarse_out = np.empty(f0.shape, dtype=np.int64)
-    quantize_f0_mel_inplace(f0, mel_scratch, coarse_out)
-    return coarse_out
-
-
-def _align_right_frames(
-    feats: np.ndarray,
-    pitch: np.ndarray | None,
-    pitch_coarse: np.ndarray | None,
-    target_frames: int,
-) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
-    """Pad on the left or trim from the left so the newest frame stays right-aligned at target_frames."""
-    current_frames = feats.shape[1]
-    if current_frames == target_frames:
-        return feats, pitch, pitch_coarse
-    if current_frames < target_frames:
-        pad = target_frames - current_frames
-        feats = np.pad(feats, ((0, 0), (pad, 0), (0, 0)), mode="edge")
-        if pitch is not None:
-            pitch = np.pad(pitch, ((0, 0), (pad, 0)), mode="edge")
-        if pitch_coarse is not None:
-            pitch_coarse = np.pad(pitch_coarse, ((0, 0), (pad, 0)), mode="edge")
-        return feats, pitch, pitch_coarse
-    feats = feats[:, -target_frames:, :]
-    if pitch is not None:
-        pitch = pitch[:, -target_frames:]
-    if pitch_coarse is not None:
-        pitch_coarse = pitch_coarse[:, -target_frames:]
-    return feats, pitch, pitch_coarse
-
-
-def _prepare_formant_shifted_inputs(
-    feats: np.ndarray,
-    pitch: np.ndarray,
-    formant_shift: float,
-    target_frames: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Time-warp features and inversely shift continuous/coarse F0 into fixed target_frames."""
-    alpha = 2.0 ** (formant_shift / 12.0)
-    src_frames = feats.shape[1]
-    if src_frames <= 1:
-        src_positions = np.zeros(target_frames, dtype=np.float64)
-    else:
-        src_positions = (src_frames - 1) - (target_frames - 1 - np.arange(target_frames, dtype=np.float64)) / alpha
-        src_positions = np.clip(src_positions, 0.0, float(src_frames - 1))
-
-    idx_low = np.floor(src_positions).astype(np.intp)
-    idx_high = np.minimum(idx_low + 1, src_frames - 1)
-    frac = src_positions - idx_low
-
-    feat_weight = frac.astype(feats.dtype, copy=False)[np.newaxis, :, np.newaxis]
-    feats_warped = (1.0 - feat_weight) * feats[:, idx_low, :] + feat_weight * feats[:, idx_high, :]
-
-    f0_src = pitch[0] / alpha
-    p_low = f0_src[idx_low]
-    p_high = f0_src[idx_high]
-    both_voiced = (p_low > 0.0) & (p_high > 0.0)
-    # Keep voiced/unvoiced edges discrete rather than interpolating toward 0 Hz.
-    nearest = np.where(frac < 0.5, p_low, p_high)
-    f0_warped = np.where(both_voiced, (1.0 - frac) * p_low + frac * p_high, nearest)
-    pitch_warped = f0_warped.astype(pitch.dtype, copy=False)[np.newaxis, :]
-    pitch_coarse_warped = _quantize_f0_coarse(f0_warped)[np.newaxis, :]
-    return feats_warped, pitch_coarse_warped, pitch_warped
-
-
 def _resample_formant_output(converted: np.ndarray, real_output_size: int, alpha: float) -> np.ndarray:
     """Resample vocoder audio by 1/alpha so formant shifts cleanly while preserving duration and pitch."""
     resampled = sr.resample(converted, 1.0 / alpha, converter_type="sinc_fastest")
@@ -292,9 +224,6 @@ class RVCPipeline(VCPipeline):
 
     def warmup(self) -> None:
         """Warm up ONNX sessions with a realistic audio chunk to trigger AOT/JIT compilation."""
-        if not (hasattr(self, "embedder") and hasattr(self, "rvc") and hasattr(self, "pitch_estimator")):
-            return
-
         try:
             chunk_sec = self.get_chunk_sec()
             input_sample_rate = self.get_input_sample_rate()

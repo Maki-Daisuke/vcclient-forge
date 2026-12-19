@@ -172,7 +172,7 @@ def test_ort_runner_dynamic_shapes_and_lru_eviction(device: DeviceConfig) -> Non
 
 
 @pytest.mark.parametrize("device", DETECTED_PIPELINE_DEVICES, ids=lambda d: d.canonical_id)
-@pytest.mark.parametrize("stage", ["contentvec_l9", "contentvec_l12", "rinna_hubert_l12", "rmvpe", "fcpe"])
+@pytest.mark.parametrize("stage", ["contentvec", "rinna_hubert_l12", "rmvpe", "fcpe"])
 def test_real_embedder_and_pitch_estimators_iobinding_across_devices(
     device: DeviceConfig,
     stage: str,
@@ -183,7 +183,7 @@ def test_real_embedder_and_pitch_estimators_iobinding_across_devices(
     wave_440 = (0.3 * np.sin(2.0 * np.pi * 440.0 * t)).astype(np.float32)
     wave_zero = np.zeros(11200, dtype=np.float32)
 
-    if stage in ("contentvec_l9", "contentvec_l12", "rinna_hubert_l12"):
+    if stage in ("contentvec", "rinna_hubert_l12"):
         is_rinna = stage == "rinna_hubert_l12"
         model_path = (
             modules_root / "rinna_hubert" / "rinna_hubert_base-f.onnx"
@@ -192,32 +192,39 @@ def test_real_embedder_and_pitch_estimators_iobinding_across_devices(
         )
         if not model_path.is_file():
             pytest.skip(f"{model_path} is not present")
-        layer = 9 if stage == "contentvec_l9" else 12
-        out_name = "units9" if layer == 9 else "unit12"
+        layers = (12,) if is_rinna else (9, 12)
         embedder = ContentvecOnnx().load_model(
             model_path,
             device,
-            layer=layer,
+            layer=layers[0],
             embedder_type="japanese-hubert-base" if is_rinna else "contentvec",
         )
         assert isinstance(embedder, ContentvecOnnx)
 
-        # Run 1 (cold) -> Run 2 (warm 440 Hz) -> Run 3 (warm silence)
-        feat_220 = embedder.extract_features(wave_220).copy()
-        feat_440 = embedder.extract_features(wave_440).copy()
-        feat_zero = embedder.extract_features(wave_zero).copy()
+        # Share the compiled `contentvec-f.onnx` session across both `units9` (layer 9) and `unit12` (layer 12).
+        for layer in layers:
+            out_name = "units9" if layer == 9 else "unit12"
+            embedder.layer = layer
+            embedder._output_names = [out_name]
+            if embedder._ort_runner is not None:
+                embedder._ort_runner.clear()
 
-        ref_440 = embedder.onnx_session.run([out_name], {"audio": wave_440.reshape(1, -1)})[0]
-        ref_zero = embedder.onnx_session.run([out_name], {"audio": wave_zero.reshape(1, -1)})[0]
+            # Run 1 (cold) -> Run 2 (warm 440 Hz) -> Run 3 (warm silence)
+            feat_220 = embedder.extract_features(wave_220).copy()
+            feat_440 = embedder.extract_features(wave_440).copy()
+            feat_zero = embedder.extract_features(wave_zero).copy()
 
-        # GPU EPs (e.g. CUDA cuDNN EXHAUSTIVE search with TF32 atomic reductions) can exhibit up to
-        # ~3.9e-3 single-element run-to-run jitter across 26k elements while keeping mean diff < 5e-4.
-        np.testing.assert_allclose(feat_440, ref_440, rtol=1e-2, atol=1e-2)
-        np.testing.assert_allclose(feat_zero, ref_zero, rtol=1e-2, atol=1e-2)
-        assert float(np.mean(np.abs(feat_440 - ref_440))) < 1e-3
-        assert float(np.mean(np.abs(feat_zero - ref_zero))) < 1e-3
-        assert float(np.max(np.abs(feat_440 - feat_220))) > 1e-2
-        assert float(np.max(np.abs(feat_440 - feat_zero))) > 1e-2
+            ref_440 = embedder.onnx_session.run([out_name], {"audio": wave_440.reshape(1, -1)})[0]
+            ref_zero = embedder.onnx_session.run([out_name], {"audio": wave_zero.reshape(1, -1)})[0]
+
+            # GPU EPs (e.g. CUDA cuDNN EXHAUSTIVE search with TF32 atomic reductions) can exhibit up to
+            # ~3.9e-3 single-element run-to-run jitter across 26k elements while keeping mean diff < 5e-4.
+            np.testing.assert_allclose(feat_440, ref_440, rtol=1e-2, atol=1e-2)
+            np.testing.assert_allclose(feat_zero, ref_zero, rtol=1e-2, atol=1e-2)
+            assert float(np.mean(np.abs(feat_440 - ref_440))) < 1e-3
+            assert float(np.mean(np.abs(feat_zero - ref_zero))) < 1e-3
+            assert float(np.max(np.abs(feat_440 - feat_220))) > 1e-2
+            assert float(np.max(np.abs(feat_440 - feat_zero))) > 1e-2
         return
 
     if stage == "rmvpe":

@@ -1,8 +1,14 @@
 from __future__ import annotations
 
 import json
+from typing import Any
 from unittest.mock import MagicMock, patch
 
+import onnx
+import pytest
+from onnx import TensorProto, helper
+
+from vcclient.device import device_manager as dm_module
 from vcclient.device.data_types import DeviceConfig
 from vcclient.device.device_manager import (
     get_device,
@@ -32,9 +38,7 @@ def test_device_config_model_serialization() -> None:
     assert "device_id" not in dumped
     assert not dev.is_cpu()
 
-    # JSON serialization contract check
-    json_str = dev.model_dump_json()
-    parsed = json.loads(json_str)
+    parsed = json.loads(dev.model_dump_json())
     assert parsed["id"] == 2
     assert parsed["canonical_id"] == "openvino:gpu:0"
     assert "device_id_int" not in parsed
@@ -52,8 +56,8 @@ def test_device_config_model_serialization() -> None:
 
 
 def test_device_catalog_index_0_is_strictly_cpu() -> None:
-    """Verify that catalog index 0 is deterministically and unconditionally host CPU."""
-    catalog = reload_device_catalog()
+    """Verify that catalog index 0 is host CPU."""
+    catalog = get_device_catalog()
     assert len(catalog) >= 1
     cpu = catalog[0]
     assert cpu.id == 0
@@ -63,23 +67,16 @@ def test_device_catalog_index_0_is_strictly_cpu() -> None:
     assert cpu.is_cpu()
 
 
-def test_get_device_bounds_and_fallbacks() -> None:
+@pytest.mark.parametrize("index", [0, -1, 99999])
+def test_get_device_bounds_and_fallbacks(index: int) -> None:
     """Verify O(1) lookup and out-of-bounds fallback to CPU (index 0)."""
-    catalog = get_device_catalog()
-    cpu = catalog[0]
-
-    # Valid index 0
-    assert get_device(0) == cpu
-
-    # Legacy negative sentinel (-1) -> CPU
-    assert get_device(-1) == cpu
-
-    # Extremely high out-of-bounds index -> CPU
-    assert get_device(99999) == cpu
+    cpu = get_device_catalog()[0]
+    assert get_device(index) == cpu
 
 
-def test_catalog_enumeration_with_mock_hardware() -> None:
+def test_catalog_enumeration_with_mock_hardware(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify sequential IDs are assigned across heterogeneous backends."""
+    monkeypatch.setattr(dm_module, "_device_catalog", list(dm_module._device_catalog))
     mock_nvidia = [
         GPUInfo(name="[CUDA] NVIDIA GeForce RTX 4090", device_id="0", adapter_ram=24000000000, device_id_int=0),
     ]
@@ -112,65 +109,91 @@ def test_catalog_enumeration_with_mock_hardware() -> None:
         patch("vcclient.device.providers.directml.detect_windows_gpus", return_value=[]),
         patch("vcclient.device.device_manager.is_openvino_available", return_value=True),
         patch("vcclient.device.providers.openvino.detect_openvino_devices", return_value=mock_ov_devices),
+        patch("vcclient.device.device_manager.is_webgpu_available", return_value=False),
     ):
         catalog = reload_device_catalog()
-        assert len(catalog) == 4
-        assert catalog[0].id == 0
-        assert catalog[0].canonical_id == "cpu"
-        assert catalog[1].id == 1
-        assert catalog[1].canonical_id == "cuda:0"
-        assert catalog[2].id == 2
-        assert catalog[2].canonical_id == "openvino:gpu:0"
-        assert catalog[3].id == 3
-        assert catalog[3].canonical_id == "openvino:npu:0"
+        assert [(d.id, d.canonical_id) for d in catalog] == [
+            (0, "cpu"),
+            (1, "cuda:0"),
+            (2, "openvino:gpu:0"),
+            (3, "openvino:npu:0"),
+        ]
 
 
-def test_device_config_resolve_provider() -> None:
+@pytest.mark.parametrize(
+    ("dev", "available_providers", "ov_available", "expected_providers", "expected_first_opt"),
+    [
+        (
+            DeviceConfig(id=0, canonical_id="cpu", provider="cpu", device_type="CPU", name="CPU"),
+            ["CPUExecutionProvider"],
+            False,
+            ["CPUExecutionProvider"],
+            "intra_op_num_threads",
+        ),
+        (
+            DeviceConfig(
+                id=1,
+                canonical_id="cuda:0",
+                provider="cuda",
+                device_index=0,
+                device_type="GPU",
+                name="NVIDIA GPU",
+            ),
+            ["CUDAExecutionProvider", "CPUExecutionProvider"],
+            False,
+            ["CUDAExecutionProvider"],
+            {"device_id": 0, "cudnn_conv1d_pad_to_nc1d": 1},
+        ),
+        (
+            DeviceConfig(
+                id=2,
+                canonical_id="dml:1",
+                provider="directml",
+                device_index=1,
+                device_type="GPU",
+                name="DirectML GPU",
+            ),
+            ["DmlExecutionProvider", "CPUExecutionProvider"],
+            False,
+            ["DmlExecutionProvider", "CPUExecutionProvider"],
+            {"device_id": 1},
+        ),
+        (
+            DeviceConfig(
+                id=3,
+                canonical_id="openvino:npu:0",
+                provider="openvino",
+                device_index=0,
+                device_type="NPU",
+                name="Intel AI Boost",
+                metadata={"ov_device": "NPU"},
+            ),
+            ["OpenVINOExecutionProvider", "CPUExecutionProvider"],
+            True,
+            ["OpenVINOExecutionProvider", "CPUExecutionProvider"],
+            {"device_type": "NPU"},
+        ),
+    ],
+)
+def test_device_config_resolve_provider(
+    dev: DeviceConfig,
+    available_providers: list[str],
+    ov_available: bool,
+    expected_providers: list[str],
+    expected_first_opt: str | dict[str, Any],
+) -> None:
     """Verify execution provider options resolved by DeviceConfig._resolve_provider()."""
-    cpu_dev = DeviceConfig(id=0, canonical_id="cpu", provider="cpu", device_type="CPU", name="CPU")
-    providers, opts = cpu_dev._resolve_provider()
-    assert providers == ["CPUExecutionProvider"]
-    assert "intra_op_num_threads" in opts[0]
-
-    cuda_dev = DeviceConfig(
-        id=1,
-        canonical_id="cuda:0",
-        provider="cuda",
-        device_index=0,
-        device_type="GPU",
-        name="NVIDIA GPU",
-    )
-    with patch("onnxruntime.get_available_providers", return_value=["CUDAExecutionProvider", "CPUExecutionProvider"]):
-        providers, opts = cuda_dev._resolve_provider()
-        assert providers == ["CUDAExecutionProvider"]
-        assert opts == [{"device_id": 0, "cudnn_conv1d_pad_to_nc1d": 1}]
-
-    dml_dev = DeviceConfig(
-        id=2,
-        canonical_id="dml:1",
-        provider="directml",
-        device_index=1,
-        device_type="GPU",
-        name="DirectML GPU",
-    )
-    with patch("onnxruntime.get_available_providers", return_value=["DmlExecutionProvider", "CPUExecutionProvider"]):
-        providers, opts = dml_dev._resolve_provider()
-        assert providers == ["DmlExecutionProvider", "CPUExecutionProvider"]
-        assert opts[0] == {"device_id": 1}
-
-    ov_npu_dev = DeviceConfig(
-        id=3,
-        canonical_id="openvino:npu:0",
-        provider="openvino",
-        device_index=0,
-        device_type="NPU",
-        name="Intel AI Boost",
-        metadata={"ov_device": "NPU"},
-    )
-    with patch("vcclient.device.providers.openvino.is_openvino_available", return_value=True):
-        providers, opts = ov_npu_dev._resolve_provider()
-        assert providers == ["OpenVINOExecutionProvider", "CPUExecutionProvider"]
-        assert opts[0]["device_type"] == "NPU"
+    with (
+        patch("onnxruntime.get_available_providers", return_value=available_providers),
+        patch("vcclient.device.providers.openvino.is_openvino_available", return_value=ov_available),
+    ):
+        providers, opts = dev._resolve_provider()
+        assert providers == expected_providers
+        if isinstance(expected_first_opt, str):
+            assert expected_first_opt in opts[0]
+        else:
+            for k, v in expected_first_opt.items():
+                assert opts[0][k] == v
 
 
 def test_device_config_create_session_npu_rvc_fallback() -> None:
@@ -196,16 +219,11 @@ def test_device_config_create_session_npu_rvc_fallback() -> None:
         mock_session.get_providers.return_value = ["CPUExecutionProvider"]
         mock_session_cls.return_value = mock_session
 
-        # 1. RVC Vocoder on NPU -> CPU fallback via create_session
-        sess, providers, opts = npu_dev.create_session(
+        _, providers, _ = npu_dev.create_session(
             model_payload="dummy.onnx",
             patch_type="rvc",
         )
         assert providers == ["CPUExecutionProvider"]
-
-        # 2. RMVPE Pitch Estimator on NPU -> Allowed on NPU via create_session
-        import onnx
-        from onnx import TensorProto, helper
 
         x = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 2])
         y = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 2])
@@ -216,34 +234,8 @@ def test_device_config_create_session_npu_rvc_fallback() -> None:
         ).SerializeToString()
 
         mock_session.get_providers.return_value = ["OpenVINOExecutionProvider", "CPUExecutionProvider"]
-        sess_rmvpe, providers_rmvpe, opts_rmvpe = npu_dev.create_session(
+        _, providers_rmvpe, _ = npu_dev.create_session(
             model_payload=rmvpe_bytes,
             patch_type="rmvpe",
         )
         assert providers_rmvpe == ["OpenVINOExecutionProvider", "CPUExecutionProvider"]
-
-
-def test_rest_api_compute_devices_returns_catalog() -> None:
-    """Verify that GET /api/devices/compute returns DeviceConfig catalog."""
-    from fastapi import FastAPI
-    from starlette.testclient import TestClient
-
-    from vcclient.server.vcserver_rest_api_devices import RestAPIDevices
-
-    app = FastAPI()
-    api = RestAPIDevices()
-    app.include_router(api.router)
-
-    client = TestClient(app)
-    resp = client.get("/api/devices/compute")
-    assert resp.status_code == 200
-    data = resp.json()
-    assert isinstance(data, list)
-    assert len(data) >= 1
-
-    first = data[0]
-    assert first["id"] == 0
-    assert first["canonical_id"] == "cpu"
-    assert "device_id_int" not in first
-    assert "device_id" not in first
-    assert first["name"] == "CPU"

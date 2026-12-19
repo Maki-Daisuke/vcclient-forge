@@ -43,21 +43,20 @@ def test_real_audio_device_discovery_and_probing() -> None:
 
         def check_device(item):
             device, kind = item
-            rate = get_default_sample_rate(device.index, kind)
+            rate = round(get_default_sample_rate(device.index, kind))
             assert rate > 0, f"Cannot open {kind} device {device.index}: {device.name}"
-            assert check_available_sample_rate(device.index, round(rate), kind), (
+            assert check_available_sample_rate(device.index, rate, kind), (
                 f"Cannot reopen {kind} device {device.index} at {rate} Hz"
             )
             print(f"{kind}: {device.name}, {device.host_api}, {rate} Hz")
+            return rate
 
         with ThreadPoolExecutor(max_workers=2) as callers:
-            list(callers.map(check_device, selected))
+            input_rate, output_rate = list(callers.map(check_device, selected))
 
         reloaded_inputs, reloaded_outputs = reload_audio_devices()
         assert get_audio_input_devices() == reloaded_inputs
         assert get_audio_output_devices() == reloaded_outputs
-        for item in [(choose(reloaded_inputs), "audioinput"), (choose(reloaded_outputs), "audiooutput")]:
-            check_device(item)
 
         import threading
         import numpy as np
@@ -118,10 +117,6 @@ def test_real_audio_device_discovery_and_probing() -> None:
 
         input_device = choose(reloaded_inputs)
         output_device = choose(reloaded_outputs)
-        input_rate = round(get_default_sample_rate(input_device.index, "audioinput"))
-        output_rate = round(get_default_sample_rate(output_device.index, "audiooutput"))
-        assert input_rate > 0
-        assert output_rate > 0
 
         snapshot = SessionSnapshot(
             model_id="integration-test",

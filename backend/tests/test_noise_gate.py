@@ -1,185 +1,145 @@
-from unittest.mock import MagicMock
+from __future__ import annotations
 
 import numpy as np
 import pytest
 
-from vcclient.voice_changer.configuration_manager.configuration_manager import ConfigurationManager
+from tests.conftest import MinimalRvcOnnxModels
 from vcclient.voice_changer.data_types.slot_manager_data_types import RVCSlotInfo
+from vcclient.voice_changer.session_manager.data_types import SessionSnapshot
+from vcclient.voice_changer.voice_change_manager.noise_gate import (
+    evaluate_chunk_noise_gate,
+    has_noise_gate_onset,
+    update_noise_gate_state,
+)
 from vcclient.voice_changer.voice_change_manager.vc_pipelines.rvc_pipeline import RVCPipeline
 
 
-def _create_mock_pipeline() -> RVCPipeline:
-    slot_info = RVCSlotInfo(
-        slot_index=999,
-        voice_changer_type="RVC",
-        model_file="dummy.onnx",
-        pitch_estimator="rmvpe",
-        index_ratio=0.0,
-        sample_rate=16000,
-        is_f0=False,
+@pytest.mark.parametrize(
+    ("steps", "threshold_db", "expected_states"),
+    [
+        # Threshold <= -100 dB disables the gate and resets accumulated below-threshold count.
+        (
+            [(-120.0, 1600)],
+            -100.0,
+            [(True, 0)],
+        ),
+        # OBS-style 5 dB hysteresis + 200 ms (3200 samples @ 16 kHz) hold before closing.
+        (
+            [
+                (-50.0, 4000),  # closed -> stays closed
+                (-42.0, 4000),  # closed in hysteresis band [-45, -40) -> stays closed
+                (-35.0, 4000),  # >= -40 dB -> opens
+                (-42.0, 4000),  # open in hysteresis band -> stays open, 0 below samples
+                (-48.0, 4000),  # < -45 dB -> held open (below=4000 >= 3200 on next check)
+                (-48.0, 4000),  # hold exceeded -> closes
+            ],
+            -40.0,
+            [
+                (False, 0),
+                (False, 0),
+                (True, 0),
+                (True, 0),
+                (True, 4000),
+                (False, 0),
+            ],
+        ),
+        # Recovery into hysteresis band resets hold timer; requires full 200 ms below close threshold afterward.
+        (
+            [
+                (-40.0, 1600),  # open
+                (-50.0, 1600),  # below=1600
+                (-42.0, 1600),  # recovers -> below=0
+                (-50.0, 1600),  # below=1600 (held)
+                (-50.0, 1600),  # below=3200 (held)
+                (-50.0, 1600),  # closes
+                (-42.0, 1600),  # still closed in hysteresis band
+                (-40.0, 1600),  # reopens at threshold
+            ],
+            -40.0,
+            [
+                (True, 0),
+                (True, 1600),
+                (True, 0),
+                (True, 1600),
+                (True, 3200),
+                (False, 0),
+                (False, 0),
+                (True, 0),
+            ],
+        ),
+    ],
+)
+def test_update_noise_gate_state_transitions(
+    steps: list[tuple[float, int]],
+    threshold_db: float,
+    expected_states: list[tuple[bool, int]],
+) -> None:
+    is_open = False
+    below_samples = 0
+    observed: list[tuple[bool, int]] = []
+    for vol_db, sample_count in steps:
+        is_open, below_samples = update_noise_gate_state(
+            vol_db,
+            threshold_db,
+            sample_count,
+            16000,
+            is_gate_open=is_open,
+            below_threshold_samples=below_samples,
+        )
+        observed.append((is_open, below_samples))
+    assert observed == expected_states
+
+
+def test_disabling_noise_gate_resets_accumulated_hold_samples() -> None:
+    is_open, below = update_noise_gate_state(-50.0, -40.0, 1600, 16000, is_gate_open=True, below_threshold_samples=0)
+    assert (is_open, below) == (True, 1600)
+    is_open, below = update_noise_gate_state(
+        -100.0, -100.0, 1600, 16000, is_gate_open=is_open, below_threshold_samples=below
     )
-    pipeline = RVCPipeline.__new__(RVCPipeline)
-    pipeline._slot_info = slot_info
-    pipeline.slot_index = 999
-    pipeline.gpu_device_id = -1
-    pipeline.pitch_estimator_type = "rmvpe"
-    pipeline.processing_window = 160
-    pipeline.audio_buffer = np.zeros(0, dtype=np.float32)
-    pipeline.pitchf_buffer = None
-    pipeline.feature_buffer = None
-    pipeline.index_data = None
-    pipeline.is_gate_open = True
-    pipeline.noise_gate_below_threshold_samples = 0
-
-    pipeline.pitch_estimator = MagicMock()
-    pipeline.pitch_estimator.estimate.return_value = (None, None)
-    pipeline.embedder = MagicMock()
-    pipeline.embedder.extract_features.return_value = np.zeros((1, 10, 768), dtype=np.float32)
-    pipeline.rvc = MagicMock()
-    pipeline.rvc.infer.return_value = np.ones(4000, dtype=np.float32)
-
-    return pipeline
-
-
-def test_noise_gate_disabled_when_below_minus_100_db():
-    """Verify that noise_gate <= -100.0 disables the gate and keeps it open."""
-    conf = ConfigurationManager.get_instance().get_voice_changer_configuration()
-    original_gate = conf.noise_gate
-    conf.noise_gate = -100.0
-
-    try:
-        pipeline = _create_mock_pipeline()
-        pipeline.is_gate_open = False  # Start closed
-
-        # Extremely low volume (practically silent)
-        audio = np.zeros(4000, dtype=np.float32)
-        pipeline.run(audio, real_crossfade_sec=0.0)
-
-        # Gate should be forced open because threshold is <= -100.0
-        assert pipeline.is_gate_open is True
-    finally:
-        conf.noise_gate = original_gate
-
-
-def test_noise_gate_hysteresis_open_and_close_behavior():
-    """Verify OBS-style noise gate hysteresis:
-
-    - Open Threshold: conf.noise_gate (e.g. -40 dB)
-    - Close Threshold: conf.noise_gate - 5.0 dB (e.g. -45 dB)
-    - If closed, requires >= Open Threshold to open.
-    - If open, stays open until level falls below Close Threshold.
-    """
-    conf = ConfigurationManager.get_instance().get_voice_changer_configuration()
-    original_gate = conf.noise_gate
-    conf.noise_gate = -40.0  # Open = -40 dB, Close = -45 dB
-
-    try:
-        pipeline = _create_mock_pipeline()
-        pipeline.is_gate_open = False  # Initially closed
-
-        # 1. Input at -50 dB (< -45 dB): Should stay closed
-        # vol = 10^(-50/20) ~= 0.003162
-        audio_minus_50db = np.ones(4000, dtype=np.float32) * (10 ** (-50.0 / 20.0))
-        out = pipeline.run(audio_minus_50db, real_crossfade_sec=0.0)
-        assert pipeline.is_gate_open is False
-        assert np.all(out == 0.0)
-        pipeline.rvc.infer.assert_not_called()
-
-        # 2. Input at -42 dB (in hysteresis zone: -45 dB <= vol < -40 dB):
-        # Was closed, so should STAY closed
-        audio_minus_42db = np.ones(4000, dtype=np.float32) * (10 ** (-42.0 / 20.0))
-        out = pipeline.run(audio_minus_42db, real_crossfade_sec=0.0)
-        assert pipeline.is_gate_open is False
-        assert np.all(out == 0.0)
-        pipeline.rvc.infer.assert_not_called()
-
-        # 3. Input at -35 dB (>= -40 dB): Should OPEN
-        audio_minus_35db = np.ones(4000, dtype=np.float32) * (10 ** (-35.0 / 20.0))
-        out = pipeline.run(audio_minus_35db, real_crossfade_sec=0.0)
-        assert pipeline.is_gate_open is True
-        assert pipeline.rvc.infer.called
-
-        # 4. Input at -42 dB (in hysteresis zone again):
-        # Was open, so should STAY open (prevents chattering)
-        pipeline.rvc.infer.reset_mock()
-        out = pipeline.run(audio_minus_42db, real_crossfade_sec=0.0)
-        assert pipeline.is_gate_open is True
-        assert pipeline.rvc.infer.called
-
-        # 5. Input below the close threshold is held open for at least 200 ms.
-        pipeline.rvc.infer.reset_mock()
-        audio_minus_48db = np.ones(4000, dtype=np.float32) * (10 ** (-48.0 / 20.0))
-        pipeline.run(audio_minus_48db, real_crossfade_sec=0.0)
-        assert pipeline.is_gate_open is True
-        pipeline.rvc.infer.reset_mock()
-        out = pipeline.run(audio_minus_48db, real_crossfade_sec=0.0)
-        assert pipeline.is_gate_open is False
-        assert np.all(out == 0.0)
-        pipeline.rvc.infer.assert_not_called()
-    finally:
-        conf.noise_gate = original_gate
-
-
-def test_noise_gate_zero_volume_closes_gate():
-    """Verify that pure zero input closes the gate after the hold."""
-    conf = ConfigurationManager.get_instance().get_voice_changer_configuration()
-    original_gate = conf.noise_gate
-    conf.noise_gate = -40.0
-
-    try:
-        pipeline = _create_mock_pipeline()
-        pipeline.is_gate_open = True  # Initially open
-
-        zero_audio = np.zeros(4000, dtype=np.float32)
-        pipeline.run(zero_audio, real_crossfade_sec=0.0)
-        assert pipeline.is_gate_open is True
-        out = pipeline.run(zero_audio, real_crossfade_sec=0.0)
-
-        assert pipeline.is_gate_open is False
-        assert np.all(out == 0.0)
-    finally:
-        conf.noise_gate = original_gate
+    assert (is_open, below) == (True, 0)
 
 
 @pytest.mark.parametrize(("size", "burst_start"), [(1600, 160), (1600, 1440), (1664, 1504)])
-def test_gate_reopens_for_a_short_onset_in_current_chunk(monkeypatch, size, burst_start):
-    conf = ConfigurationManager.get_instance().get_voice_changer_configuration()
-    monkeypatch.setattr(conf, "noise_gate", -35.0)
-    pipeline = _create_mock_pipeline()
-    pipeline.is_gate_open = False
+def test_short_onset_window_reopens_closed_gate(size: int, burst_start: int) -> None:
     background = np.full(size, 0.001, dtype=np.float32)
-    pipeline.run(background, real_crossfade_sec=0.05)
-    pipeline.embedder.extract_features.assert_not_called()
+    assert has_noise_gate_onset(background, -35.0, 16000) is False
+    is_open, _ = evaluate_chunk_noise_gate(background, -35.0, 16000, is_gate_open=False, below_threshold_samples=0)
+    assert is_open is False
 
-    audio = background.copy()
-    audio[burst_start : burst_start + 160] = 0.02
-    pipeline.run(audio, real_crossfade_sec=0.05)
-    assert pipeline.is_gate_open
-    pipeline.rvc.infer.assert_called_once()
-
-
-def test_noise_gate_hold_resets_when_level_recovers():
-    pipeline = _create_mock_pipeline()
-    threshold = -40.0
-    # 100 ms below the close threshold, then recovery in the hysteresis band.
-    pipeline._update_noise_gate(-50.0, threshold, 1600)
-    pipeline._update_noise_gate(-42.0, threshold, 1600)
-    assert pipeline.noise_gate_below_threshold_samples == 0
-    for _ in range(2):
-        pipeline._update_noise_gate(-50.0, threshold, 1600)
-        assert pipeline.is_gate_open
-    pipeline._update_noise_gate(-50.0, threshold, 1600)
-    assert not pipeline.is_gate_open
-    # Opening still uses the original open threshold.
-    pipeline._update_noise_gate(-42.0, threshold, 1600)
-    assert not pipeline.is_gate_open
-    pipeline._update_noise_gate(-40.0, threshold, 1600)
-    assert pipeline.is_gate_open
+    burst = background.copy()
+    burst[burst_start : burst_start + 160] = 0.02
+    assert has_noise_gate_onset(burst, -35.0, 16000) is True
+    is_open, below = evaluate_chunk_noise_gate(burst, -35.0, 16000, is_gate_open=False, below_threshold_samples=800)
+    assert (is_open, below) == (True, 0)
 
 
-def test_disabling_noise_gate_resets_hold():
-    pipeline = _create_mock_pipeline()
-    pipeline._update_noise_gate(-50.0, -40.0, 1600)
-    pipeline._update_noise_gate(-100.0, -100.0, 1600)
-    assert pipeline.is_gate_open
-    assert pipeline.noise_gate_below_threshold_samples == 0
+def test_real_rvc_pipeline_applies_noise_gate_hold_and_onset_reopen(
+    synthetic_rvc_modules: MinimalRvcOnnxModels,
+) -> None:
+    slot_info = RVCSlotInfo(
+        slot_index=0,
+        model_id="gate-test",
+        voice_changer_type="RVC",
+        inferencer_type="onnxRVCNono",
+        model_file=synthetic_rvc_modules.rvc_nof0_768,
+        is_f0=False,
+        sample_rate=16000,
+        emb_channels=768,
+        chunk_sec=0.25,
+    )
+    snapshot = SessionSnapshot(model_id="gate-test", chunk_sec=0.25, extra_frame_sec=0.1, noise_gate=-35.0)
+    pipeline = RVCPipeline(slot_info, device=0, extra_frame_sec=0.1, snapshot_getter=lambda: snapshot)
+
+    silent = np.zeros(4000, dtype=np.float32)
+    pipeline.run(silent, real_crossfade_sec=0.0)
+    assert pipeline.is_gate_open is True  # held open for 200 ms
+
+    closed_out = pipeline.run(silent, real_crossfade_sec=0.0)
+    assert pipeline.is_gate_open is False
+    assert not np.any(closed_out)
+
+    onset = np.full(1664, 0.001, dtype=np.float32)
+    onset[1504:1664] = 0.05
+    reopened_out = pipeline.run(onset, real_crossfade_sec=0.03)
+    assert pipeline.is_gate_open is True
+    assert float(np.max(np.abs(reopened_out))) > 0.0

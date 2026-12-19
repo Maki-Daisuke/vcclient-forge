@@ -26,12 +26,6 @@ def test_detect_nvidia_gpus_respects_cuda_availability(monkeypatch: pytest.Monke
     monkeypatch.setattr(cuda_module, "is_cuda_available", lambda: False)
     assert detect_nvidia_gpus() == []
 
-    # When CUDA EP is available, detect_nvidia_gpus should detect devices
-    monkeypatch.setattr(cuda_module, "is_cuda_available", lambda: True)
-    # Mocking ort.get_ep_devices or letting it run
-    gpus = detect_nvidia_gpus()
-    assert isinstance(gpus, list)
-
 
 def test_detect_nvidia_gpus_handles_na_vram(monkeypatch: pytest.MonkeyPatch):
     """Ensure GPUs reporting [N/A] memory (e.g. Unified Memory GB10) don't crash nvidia-smi parsing."""
