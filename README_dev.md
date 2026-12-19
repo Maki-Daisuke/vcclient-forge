@@ -82,7 +82,7 @@ Once launched, the Web UI is served at:
 http://localhost:18888/
 ```
 
-On startup Forge downloads missing RVC modules into `modules/` and fetches sample models when the model catalog is empty.
+On startup Forge downloads missing RVC modules into `modules/`. The UI offers optional samples when the model catalog starts empty and from the Model Upload dialog. [Sample import design](okf/optional-sample-model-import.md)
 
 ### Svelte Frontend Development
 

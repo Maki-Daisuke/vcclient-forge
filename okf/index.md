@@ -28,6 +28,7 @@ entries:
   - tensorrt-rtx-and-cuda-graph-evaluation.md
   - per-device-onnx-optimization-and-cache-architecture.md
   - rvc-embedder-compatibility-and-selection.md
+  - optional-sample-model-import.md
 ---
 
 # VCClient Forge Knowledge Base
@@ -106,3 +107,6 @@ For recommended implementation order, dependencies, and conditional experiments,
 
 22. **[RVC Embedder Compatibility, Metadata Resolution & Per-Model Selection](./rvc-embedder-compatibility-and-selection.md)**
     Documents the implemented runtime embedder support (`ContentVec` and `Japanese HuBERT (rinna)`), shared Applio (`embedder_model`) / ddpn (`embedder_name`) metadata resolution with verbatim fallback preservation, channel-independent per-model embedder selection (`auto`, `contentvec`, `japanese-hubert-base`) via `POST /api/models`, `PUT /api/models/{model_id}`, and the Model Advanced Settings UI, and planned Applio `.onnx` / embedder follow-up work.
+
+23. **[Optional Sample Model Import](./optional-sample-model-import.md)**
+    Explains why sample downloads are optional, how users add samples from the UI, and which download restrictions apply.

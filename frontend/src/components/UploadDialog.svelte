@@ -1,6 +1,7 @@
 <script lang="ts">
   import { Upload } from '@lucide/svelte';
   import PreviewDialog from './PreviewDialog.svelte';
+  import SampleModelsDialog from './SampleModelsDialog.svelte';
   import { useUi } from '../lib/ui.svelte';
   import { useSession } from '../lib/session.svelte';
   import type { ModelArchive } from '../lib/model-archive';
@@ -23,6 +24,7 @@
     && (!index || (index.size > 0 && /\.index$/i.test(index.name))));
   const percentage = $derived(session.uploadTotal ? Math.floor(100 * session.uploadBytes / session.uploadTotal) : 0);
   function reset() { ++archiveVersion; model = null; index = null; archive = null; archiveModel = ''; archiveIndex = ''; archiveError = ''; inspecting = false; session.resetUpload(); }
+  function finish() { open = false; reset(); }
   async function review() { await session.reload(); reset(); }
   async function chooseArchive(file: File | undefined) {
     const version = ++archiveVersion;
@@ -61,15 +63,15 @@
     }
     if (!modelFile) return;
     await session.uploadModel(modelFile, indexFile);
-    if (session.uploadStatus === 'success') {
-      open = false;
-      reset();
-    }
+    if (session.uploadStatus === 'success') finish();
   }
 </script>
 
 <PreviewDialog title={ui.t('common.model_upload.title')} disabled={!session.canManageModels && !session.importing} showCloseButton={false} bind:open>
   {#snippet trigger()}<Upload size={16} />{ui.t('common.model.upload.button')}{/snippet}
+  {#snippet headerAction()}
+    <SampleModelsDialog disabled={inspecting || extracting || session.uploadStatus === 'refresh_failed' || session.uploadStatus === 'uncertain'} onAdded={finish} />
+  {/snippet}
   {#if session.uploadStatus === 'refresh_failed' || session.uploadStatus === 'uncertain'}
     <p role="alert">{ui.t(session.uploadStatus === 'uncertain' ? 'forge.upload_uncertain' : 'forge.upload_refresh_failed')}</p>
     <button class="button" onclick={review}>{ui.t('forge.reload_models')}</button>

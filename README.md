@@ -82,7 +82,7 @@ See the [architectural and design rationales](okf/rationales.md) for Forge's tec
 
 ## Terms of Use for Sample Voice Models
 
-The voice models downloaded during initial setup are provided courtesy of their respective original creators. The **official Japanese terms of service take precedence**; please review the official links before using converted voices:
+The **Sample models** picker downloads the model you choose and displays its credits and terms. The official Japanese terms take precedence. Check the links in the picker and the creator guidelines below before using converted voices.
 
 ### 1. Tsukuyomi-chan (つくよみちゃん)
 
@@ -105,6 +105,10 @@ The voice models downloaded during initial setup are provided courtesy of their 
 - **Official Website & License:** [Replica Doll (れぷりかどーる)](https://kikyohiroto1227.wixsite.com/kikoto-utau/terms-of-service)
 - **Key Guidelines:**
   - Please adhere to the character guidelines published on the Replica Doll official site.
+
+### 4. Tokina Shigure (刻鳴時雨)
+
+- [Character guidelines](https://bindumechan.wixsite.com/shigure222/term-of-use) and [model source](https://huggingface.co/yasyune/Shigure_Tokina_RVC). Credit 刻鳴時雨 (CV: 丸ころ) and corpus maintainer 瓶詰め.
 
 ---
 

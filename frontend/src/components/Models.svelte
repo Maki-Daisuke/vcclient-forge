@@ -5,6 +5,7 @@
   import PreviewDialog from './PreviewDialog.svelte';
   import RangeField from './RangeField.svelte';
   import UploadDialog from './UploadDialog.svelte';
+  import SampleModelsDialog from './SampleModelsDialog.svelte';
   import CatalogStatus from './CatalogStatus.svelte';
   import ModelImage from './ModelImage.svelte';
   import PendingIndicator from './PendingIndicator.svelte';
@@ -19,6 +20,8 @@
   const catalog = useCatalog();
   const session = useSession();
   const currentModel = $derived(session.currentModel);
+  let initialCatalogChecked = false;
+  let initialSamplesOpen = $state(false);
   let editOpen = $state(false);
   let editModelId = $state<string | null>(null);
   let editName = $state('');
@@ -49,6 +52,12 @@
   const editChanged = $derived(
     editName !== (currentModel?.name ?? '') || editIcon !== null || embedderChanged || inputPitchChanged,
   );
+
+  $effect(() => {
+    if (initialCatalogChecked || catalog.state.status !== 'ready') return;
+    initialCatalogChecked = true;
+    initialSamplesOpen = catalog.models.length === 0;
+  });
 
   $effect(() => {
     if (editOpen && !wasEditOpen) {
@@ -154,6 +163,9 @@
     </div>
   </div>
   <CatalogStatus />
+  {#if initialSamplesOpen}
+    <SampleModelsDialog bind:open={initialSamplesOpen} showTrigger={false} />
+  {/if}
   {#if session.modelOperationError}
     <p role="alert">{isUnsupportedOperation(session.modelOperationError) ? ui.t('forge.model_operation_restart') : `${ui.t('forge.model_operation_failed')} ${session.modelOperationError.detail ?? ''}`}</p>
   {/if}

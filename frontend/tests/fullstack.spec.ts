@@ -97,7 +97,7 @@ function prepareIsolatedWorkdir(workdir: string): void {
     return;
   }
 
-  // Empty repo model_dir (e.g. cold CI cache): let real main.py download initial sample models into repoModelDir.
+  // Keep the real sample imported through the UI for subsequent full-stack runs.
   linkDir(repoModelDir, path.join(workdir, 'model_dir'));
 }
 
@@ -180,6 +180,12 @@ async function startBackend(coldAssets: boolean): Promise<StartedBackend> {
 
 async function ensureModelSelected(page: Page): Promise<void> {
   const cards = page.locator('.model-card');
+  const dialog = page.getByRole('dialog', { name: 'サンプルモデル', exact: true });
+  await expect(cards.first().or(dialog)).toBeVisible({ timeout: 15_000 });
+  if (await dialog.isVisible()) {
+    await dialog.getByRole('button', { name: 'ダウンロードして追加', exact: false }).first().click();
+    await expect(dialog).toBeHidden({ timeout: 240_000 });
+  }
   await expect(cards.first()).toBeVisible({ timeout: 15_000 });
   if ((await page.locator('.model-card.selected').count()) === 0) {
     await cards.first().click();
@@ -219,7 +225,7 @@ test.describe('full-stack UI + real backend/main.py', () => {
   });
 
   test.beforeEach(async ({}, testInfo) => {
-    testInfo.setTimeout(120_000);
+    testInfo.setTimeout(isColdAssetState() ? 960_000 : 120_000);
   });
 
   test.afterEach(async ({ request }, testInfo) => {
