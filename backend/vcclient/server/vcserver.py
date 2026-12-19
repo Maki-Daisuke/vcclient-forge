@@ -4,6 +4,7 @@ import asyncio
 import errno
 import os
 import socket
+import sys
 import threading
 from typing import TYPE_CHECKING, Any
 
@@ -19,12 +20,19 @@ if TYPE_CHECKING:
     from vcclient.server.vcserver_websocket import WebSocketHub
 
 
-def _bind_exclusive_windows_sockets(host: str, port: int) -> list[socket.socket]:
-    """Pre-bind TCP listening sockets with `SO_EXCLUSIVEADDRUSE` on Windows.
+def _bind_server_sockets(host: str, port: int) -> list[socket.socket]:
+    """Pre-bind TCP listening sockets with platform-appropriate conflict detection.
 
-    Without `SO_EXCLUSIVEADDRUSE`, WinSock2 permits `127.0.0.1:<port>` (used by the desktop host)
-    and `0.0.0.0:<port>` (used by standalone/dev backend) to bind and listen simultaneously, silently
-    routing `localhost:<port>` traffic to the older `127.0.0.1` listener instead of failing on startup.
+    Pre-binding before `uvicorn.Server.serve(sockets=...)` ensures overlapping `127.0.0.1:<port>`
+    (desktop host) and `0.0.0.0:<port>` (standalone/dev backend) listeners fail consistently on
+    startup, recording `OSError` on `VCServer.startup_error` instead of coexisting silently or
+    exiting the server thread via `sys.exit`:
+    - Windows (`os.name == "nt"`): sets `SO_EXCLUSIVEADDRUSE` so WinSock2 rejects wildcard/loopback
+      overlap on the same port.
+    - Linux (`sys.platform.startswith("linux")`): sets `SO_REUSEADDR` to allow immediate rebinding
+      over `TIME_WAIT` sockets while the Linux kernel still rejects active `LISTEN` overlap.
+    - macOS and other POSIX systems: leaves `SO_REUSEADDR` unset (`0`) so BSD/XNU wildcard conflict
+      checks reject simultaneous `127.0.0.1:<port>` and `0.0.0.0:<port>` listeners.
     """
     target_host: str | None = None if host == "" else host
     infos = socket.getaddrinfo(
@@ -52,8 +60,11 @@ def _bind_exclusive_windows_sockets(host: str, port: int) -> list[socket.socket]
             except OSError:
                 continue
             try:
-                if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
-                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                if os.name == "nt":
+                    if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                        sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                elif sys.platform.startswith("linux"):
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 if af == socket.AF_INET6 and hasattr(socket, "IPPROTO_IPV6"):
                     sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
                 bind_addr = (sa[0], resolved_port, *sa[2:]) if (port == 0 and resolved_port != 0) else sa
@@ -126,11 +137,11 @@ class VCServer:
         asyncio.set_event_loop(self.loop)
         bound_sockets: list[socket.socket] | None = None
         try:
-            if os.name == "nt" and isinstance(self.server, uvicorn.Server) and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            if isinstance(self.server, uvicorn.Server):
                 cfg_host = self.server.config.host
                 cfg_port = self.server.config.port
                 try:
-                    bound_sockets = _bind_exclusive_windows_sockets(cfg_host, cfg_port)
+                    bound_sockets = _bind_server_sockets(cfg_host, cfg_port)
                 except OSError as exc:
                     self.startup_error = exc
                     logger.error("Failed to bind %s:%s: %s", cfg_host, cfg_port, exc)

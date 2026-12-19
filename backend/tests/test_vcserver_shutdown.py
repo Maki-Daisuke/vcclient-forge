@@ -1,7 +1,6 @@
 import asyncio
 import logging
 import math
-import os
 import socket
 import threading
 import time
@@ -231,8 +230,7 @@ def test_vcserver_rejects_duplicate_port_binding_across_loopback_and_wildcard(
             duplicate.server_thread.join(timeout=5.0)
             assert not duplicate.server_thread.is_alive()
             assert not duplicate.server.started
-            if os.name == "nt":
-                assert isinstance(duplicate.startup_error, OSError)
+            assert isinstance(duplicate.startup_error, OSError)
         finally:
             if duplicate.server_thread is not None and duplicate.server_thread.is_alive():
                 duplicate.stop()
@@ -240,10 +238,14 @@ def test_vcserver_rejects_duplicate_port_binding_across_loopback_and_wildcard(
         primary.stop()
 
 
-@pytest.mark.skipif(os.name != "nt", reason="Windows SO_EXCLUSIVEADDRUSE behavior")
-def test_vcserver_detects_unguarded_foreign_loopback_listener_and_releases_port_on_stop() -> None:
+@pytest.mark.parametrize("foreign_reuseaddr", [False, True])
+def test_vcserver_detects_unguarded_foreign_loopback_listener_and_releases_port_on_stop(
+    foreign_reuseaddr: bool,
+) -> None:
     foreign = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
+        if foreign_reuseaddr:
+            foreign.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         foreign.bind(("127.0.0.1", 0))
         foreign.listen(1)
         occupied_port = int(foreign.getsockname()[1])
