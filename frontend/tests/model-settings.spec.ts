@@ -258,13 +258,18 @@ test('adjusts formant shift by 0.1 steps and updates active session without floa
   const field = page.locator('.range-field').filter({ hasText: 'フォルマント調整' });
   await expect(field.locator('output')).toHaveText('0.0');
   await expect(field.locator('.range-limits span')).toHaveText(['-3', '3']);
-  await formant(page).press('ArrowRight');
-  await formant(page).press('ArrowRight');
-  await saved(page);
-  await expect(field.locator('output')).toHaveText('0.2');
-  expect(state.modelWrites.map(write => write.data)).toEqual([{ formant_shift: 0.1 }, { formant_shift: 0.2 }]);
-  expect(state.sessionWrites.map(write => write.formant_shift)).toEqual([0.1, 0.2]);
-  expect(state.models.find(model => model.id === 'model_b')!.formant_shift).toBe(0.2);
+  for (const expectedText of ['0.1', '0.2', '0.3']) {
+    await formant(page).press('ArrowRight');
+    await saved(page);
+    await expect(field.locator('output')).toHaveText(expectedText);
+  }
+  expect(state.modelWrites.map(write => write.data)).toEqual([
+    { formant_shift: 0.1 },
+    { formant_shift: 0.2 },
+    { formant_shift: 0.3 },
+  ]);
+  expect(state.sessionWrites.map(write => write.formant_shift)).toEqual([0.1, 0.2, 0.3]);
+  expect(state.models.find(model => model.id === 'model_b')!.formant_shift).toBe(0.3);
 });
 
 test('stop waits for the active model write', async ({ page }) => {
