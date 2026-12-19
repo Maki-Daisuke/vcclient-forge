@@ -2,7 +2,7 @@ import catalog from './sample-models.json' with { type: 'json' };
 
 interface SampleFile {
   filename: string;
-  downloadUrl: string;
+  downloadUrl: readonly string[];
 }
 
 interface VerifiedSampleFile extends SampleFile {
@@ -37,39 +37,62 @@ export async function downloadVerifiedSampleFile(
   onProgress: (bytes: number) => void,
 ): Promise<File> {
   if (!/^[a-f0-9]{64}$/.test(file.sha256)) throw new SampleIntegrityError(file.filename);
-  const response = await fetch(file.downloadUrl, { credentials: 'omit', signal });
-  if (!response.ok || !response.body) throw new Error('Sample download failed');
-  let received = 0;
-  const progress = new TransformStream<Uint8Array, Uint8Array>({
-    transform(chunk, controller) {
-      received += chunk.byteLength;
-      if (file.sizeBytes != null && received > file.sizeBytes) throw new SampleIntegrityError(file.filename);
-      onProgress(received);
-      controller.enqueue(chunk);
-    },
-  });
-  const bytes = await new Response(response.body.pipeThrough(progress)).arrayBuffer();
-  if (bytes.byteLength === 0 || (file.sizeBytes != null && bytes.byteLength !== file.sizeBytes)) {
-    throw new SampleIntegrityError(file.filename);
+  const urls = file.downloadUrl.filter(Boolean);
+  if (urls.length === 0) throw new Error('Sample download failed');
+  let lastError: unknown;
+  for (let i = 0; i < urls.length; i++) {
+    signal.throwIfAborted();
+    if (i > 0) onProgress(0);
+    try {
+      const response = await fetch(urls[i]!, { credentials: 'omit', signal });
+      if (!response.ok || !response.body) {
+        void response.body?.cancel().catch(() => {});
+        throw new Error('Sample download failed');
+      }
+      let received = 0;
+      const progress = new TransformStream<Uint8Array, Uint8Array>({
+        transform(chunk, controller) {
+          received += chunk.byteLength;
+          if (file.sizeBytes != null && received > file.sizeBytes) throw new SampleIntegrityError(file.filename);
+          onProgress(received);
+          controller.enqueue(chunk);
+        },
+      });
+      const bytes = await new Response(response.body.pipeThrough(progress)).arrayBuffer();
+      if (bytes.byteLength === 0 || (file.sizeBytes != null && bytes.byteLength !== file.sizeBytes)) {
+        throw new SampleIntegrityError(file.filename);
+      }
+      const digest = await crypto.subtle.digest('SHA-256', bytes);
+      signal.throwIfAborted();
+      const sha256 = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+      if (sha256 !== file.sha256) throw new SampleIntegrityError(file.filename);
+      return new File([bytes], file.filename, { type: 'application/octet-stream' });
+    } catch (error) {
+      signal.throwIfAborted();
+      lastError = error;
+    }
   }
-  const digest = await crypto.subtle.digest('SHA-256', bytes);
-  signal.throwIfAborted();
-  const sha256 = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
-  if (sha256 !== file.sha256) throw new SampleIntegrityError(file.filename);
-  return new File([bytes], file.filename, { type: 'application/octet-stream' });
+  throw lastError;
 }
 
 export async function downloadSampleIcon(icon: SampleFile, signal: AbortSignal): Promise<File | null> {
-  try {
-    const response = await fetch(icon.downloadUrl, { credentials: 'omit', signal });
-    if (!response.ok) return null;
-    const blob = await response.blob();
-    if (!blob.size || !/^image\//i.test(blob.type)) return null;
-    return new File([blob], icon.filename, { type: blob.type });
-  } catch {
+  for (const url of icon.downloadUrl) {
     signal.throwIfAborted();
-    return null;
+    if (!url) continue;
+    try {
+      const response = await fetch(url, { credentials: 'omit', signal });
+      if (!response.ok) {
+        void response.body?.cancel().catch(() => {});
+        continue;
+      }
+      const blob = await response.blob();
+      if (!blob.size || !/^image\//i.test(blob.type)) continue;
+      return new File([blob], icon.filename, { type: blob.type });
+    } catch {
+      signal.throwIfAborted();
+    }
   }
+  return null;
 }
 
 export function sampleDownloadSize(sample: SampleModel): number | undefined {

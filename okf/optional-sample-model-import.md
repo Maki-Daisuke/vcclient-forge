@@ -18,7 +18,7 @@ timestamp: 2026-12-15T00:00:00Z
 
 Forge opens **Sample models** when it starts with an empty model list. Users can dismiss the picker and reopen it later from **Model Upload**.
 
-When the user selects **Download and add**, the browser fetches the model and its matching index, when available, directly from the distribution source. Forge adds them through the same upload flow used for a model the user supplies. The entire operation stays in the UI, so users can choose a sample, follow its progress, and start using it without handling the files themselves.
+When the user selects **Download and add**, the browser fetches the model and its matching index, when available, directly from the distribution source. Each asset's `downloadUrl` accepts an ordered list of URLs so Forge tries mirror URLs sequentially when an earlier URL fails, verifying the downloaded bytes against the expected size and SHA-256 digest regardless of which URL served them. Forge adds them through the same upload flow used for a model the user supplies. The entire operation stays in the UI, so users can choose a sample, follow its progress, and start using it without handling the files themselves.
 
 ## Limitations
 

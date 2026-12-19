@@ -3,12 +3,16 @@
     "id": "KikotoKurage_o",
     "name": "黄琴海月",
     "filename": "kikoto_kurage_v2_40k_e100_float.onnx",
-    "downloadUrl": "https://huggingface.co/wok000/vcclient_model/resolve/c46962577db8cf3fba2b3fc3526af98eb6611840/rvc_v2_alpha/kikoto_kurage/kikoto_kurage_v2_40k_e100_float.onnx",
+    "downloadUrl": [
+      "https://huggingface.co/wok000/vcclient_model/resolve/c46962577db8cf3fba2b3fc3526af98eb6611840/rvc_v2_alpha/kikoto_kurage/kikoto_kurage_v2_40k_e100_float.onnx"
+    ],
     "sizeBytes": 110411680,
     "sha256": "91b8541b79e7f15e483eb8447247843ddec013bc711fe13bb0a1e11d924ba465",
     "icon": {
       "filename": "kikoto_kurage.png",
-      "downloadUrl": "https://huggingface.co/wok000/vcclient_model/resolve/c46962577db8cf3fba2b3fc3526af98eb6611840/rvc_v2_alpha/kikoto_kurage/kikoto_kurage.png"
+      "downloadUrl": [
+        "https://huggingface.co/wok000/vcclient_model/resolve/c46962577db8cf3fba2b3fc3526af98eb6611840/rvc_v2_alpha/kikoto_kurage/kikoto_kurage.png"
+      ]
     },
     "sourceUrl": "https://huggingface.co/wok000/vcclient_model/tree/c46962577db8cf3fba2b3fc3526af98eb6611840/rvc_v2_alpha/kikoto_kurage",
     "license": "VCClient terms",
@@ -19,12 +23,16 @@
     "id": "KikotoMahiro_o",
     "name": "黄琴まひろ",
     "filename": "kikoto_mahiro_v2_40k_float.onnx",
-    "downloadUrl": "https://huggingface.co/wok000/vcclient_model/resolve/c46962577db8cf3fba2b3fc3526af98eb6611840/rvc_v2_alpha/kikoto_mahiro/kikoto_mahiro_v2_40k_float.onnx",
+    "downloadUrl": [
+      "https://huggingface.co/wok000/vcclient_model/resolve/c46962577db8cf3fba2b3fc3526af98eb6611840/rvc_v2_alpha/kikoto_mahiro/kikoto_mahiro_v2_40k_float.onnx"
+    ],
     "sizeBytes": 110411680,
     "sha256": "29d7b1a16be196cb3dca2b27267c488134638d6c6651ea3ea9d7d1cc80ac0d5c",
     "icon": {
       "filename": "kikoto_mahiro.png",
-      "downloadUrl": "https://huggingface.co/wok000/vcclient_model/resolve/c46962577db8cf3fba2b3fc3526af98eb6611840/rvc_v2_alpha/kikoto_mahiro/kikoto_mahiro.png"
+      "downloadUrl": [
+        "https://huggingface.co/wok000/vcclient_model/resolve/c46962577db8cf3fba2b3fc3526af98eb6611840/rvc_v2_alpha/kikoto_mahiro/kikoto_mahiro.png"
+      ]
     },
     "sourceUrl": "https://huggingface.co/wok000/vcclient_model/tree/c46962577db8cf3fba2b3fc3526af98eb6611840/rvc_v2_alpha/kikoto_mahiro",
     "license": "VCClient terms",
@@ -35,12 +43,16 @@
     "id": "TokinaShigure_o",
     "name": "刻鳴時雨",
     "filename": "tokina_shigure_v2_40k_e100_float.onnx",
-    "downloadUrl": "https://huggingface.co/wok000/vcclient_model/resolve/c46962577db8cf3fba2b3fc3526af98eb6611840/rvc_v2_alpha/tokina_shigure/tokina_shigure_v2_40k_e100_float.onnx",
+    "downloadUrl": [
+      "https://huggingface.co/wok000/vcclient_model/resolve/c46962577db8cf3fba2b3fc3526af98eb6611840/rvc_v2_alpha/tokina_shigure/tokina_shigure_v2_40k_e100_float.onnx"
+    ],
     "sizeBytes": 110411680,
     "sha256": "7d0e915f623b1ec32da110a870c2f7f3bdb70f62ad3b6b91489a94421d21fb58",
     "icon": {
       "filename": "tokina_shigure.png",
-      "downloadUrl": "https://huggingface.co/wok000/vcclient_model/resolve/c46962577db8cf3fba2b3fc3526af98eb6611840/rvc_v2_alpha/tokina_shigure/tokina_shigure.png"
+      "downloadUrl": [
+        "https://huggingface.co/wok000/vcclient_model/resolve/c46962577db8cf3fba2b3fc3526af98eb6611840/rvc_v2_alpha/tokina_shigure/tokina_shigure.png"
+      ]
     },
     "sourceUrl": "https://huggingface.co/wok000/vcclient_model/tree/c46962577db8cf3fba2b3fc3526af98eb6611840/rvc_v2_alpha/tokina_shigure",
     "license": "VCClient terms",
@@ -51,12 +63,16 @@
     "id": "Amitaro_o",
     "name": "あみたろ",
     "filename": "amitaro_v2_40k_e100_float.onnx",
-    "downloadUrl": "https://huggingface.co/wok000/vcclient_model/resolve/c46962577db8cf3fba2b3fc3526af98eb6611840/rvc_v2_alpha/amitaro/amitaro_v2_40k_e100_float.onnx",
+    "downloadUrl": [
+      "https://huggingface.co/wok000/vcclient_model/resolve/c46962577db8cf3fba2b3fc3526af98eb6611840/rvc_v2_alpha/amitaro/amitaro_v2_40k_e100_float.onnx"
+    ],
     "sizeBytes": 110411680,
     "sha256": "473ac222cbdcd2258edc4fb4ab8663398dd398912f9e01ab970b992c17937cb4",
     "icon": {
       "filename": "amitaro.png",
-      "downloadUrl": "https://huggingface.co/wok000/vcclient_model/resolve/c46962577db8cf3fba2b3fc3526af98eb6611840/rvc_v2_alpha/amitaro/amitaro.png"
+      "downloadUrl": [
+        "https://huggingface.co/wok000/vcclient_model/resolve/c46962577db8cf3fba2b3fc3526af98eb6611840/rvc_v2_alpha/amitaro/amitaro.png"
+      ]
     },
     "sourceUrl": "https://huggingface.co/wok000/vcclient_model/tree/c46962577db8cf3fba2b3fc3526af98eb6611840/rvc_v2_alpha/amitaro",
     "license": "VCClient terms",
@@ -67,12 +83,16 @@
     "id": "Tsukuyomi-chan_o",
     "name": "つくよみちゃん",
     "filename": "tsukuyomi_v2_40k_e100_float.onnx",
-    "downloadUrl": "https://huggingface.co/wok000/vcclient_model/resolve/c46962577db8cf3fba2b3fc3526af98eb6611840/rvc_v2_alpha/tsukuyomi-chan/tsukuyomi_v2_40k_e100_float.onnx",
+    "downloadUrl": [
+      "https://huggingface.co/wok000/vcclient_model/resolve/c46962577db8cf3fba2b3fc3526af98eb6611840/rvc_v2_alpha/tsukuyomi-chan/tsukuyomi_v2_40k_e100_float.onnx"
+    ],
     "sizeBytes": 110411680,
     "sha256": "aa8be3d080508b4766152ddf5946692618e6f521da0935d0c85c9a49f0ccb4e9",
     "icon": {
       "filename": "tsukuyomi-chan.png",
-      "downloadUrl": "https://huggingface.co/wok000/vcclient_model/resolve/c46962577db8cf3fba2b3fc3526af98eb6611840/rvc_v2_alpha/tsukuyomi-chan/tsukuyomi-chan.png"
+      "downloadUrl": [
+        "https://huggingface.co/wok000/vcclient_model/resolve/c46962577db8cf3fba2b3fc3526af98eb6611840/rvc_v2_alpha/tsukuyomi-chan/tsukuyomi-chan.png"
+      ]
     },
     "sourceUrl": "https://huggingface.co/wok000/vcclient_model/tree/c46962577db8cf3fba2b3fc3526af98eb6611840/rvc_v2_alpha/tsukuyomi-chan",
     "license": "VCClient terms",

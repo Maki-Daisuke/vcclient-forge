@@ -1,6 +1,9 @@
 import { createHash } from 'node:crypto';
+import { createServer } from 'node:http';
+import type { AddressInfo, Socket } from 'node:net';
 import {
   downloadSampleFiles,
+  downloadSampleIcon,
   downloadVerifiedSampleFile,
   sampleDownloadSize,
   SampleIntegrityError,
@@ -29,12 +32,12 @@ function buildTestSample(overrides: Partial<SampleModel> = {}): SampleModel {
     id: 'test_sample',
     name: 'Test Voice',
     filename: 'voice.onnx',
-    downloadUrl: dataUrl('application/octet-stream', modelBytes),
+    downloadUrl: [dataUrl('application/octet-stream', modelBytes)],
     sizeBytes: modelBytes.byteLength,
     sha256: sha256Hex(modelBytes),
     icon: {
       filename: 'voice.png',
-      downloadUrl: dataUrl('image/png', onePixelPng),
+      downloadUrl: [dataUrl('image/png', onePixelPng)],
     },
     sourceUrl: 'https://example.invalid/source',
     termsUrl: 'https://example.invalid/terms',
@@ -48,6 +51,15 @@ test('built-in sample catalog includes only .onnx downloads within the 500 MiB W
   expect(sampleModels).toHaveLength(5);
   for (const sample of sampleModels) {
     expect(sample.filename).toMatch(/\.onnx$/);
+    expect(sample.downloadUrl.length).toBeGreaterThanOrEqual(1);
+    for (const url of sample.downloadUrl) {
+      expect(url).toMatch(/^https:\/\/\S+$/);
+    }
+    expect(sample.icon).toBeDefined();
+    expect(sample.icon!.downloadUrl.length).toBeGreaterThanOrEqual(1);
+    for (const iconUrl of sample.icon!.downloadUrl) {
+      expect(iconUrl).toMatch(/^https:\/\/\S+$/);
+    }
     expect(sample.sha256).toMatch(/^[a-f0-9]{64}$/);
     expect(sample.index).toBeUndefined();
     const totalBytes = sampleDownloadSize(sample);
@@ -82,7 +94,7 @@ test('computes download sizes and downloads .onnx-only or simultaneous .onnx + .
       sample: buildTestSample({
         index: {
           filename: 'voice.index',
-          downloadUrl: dataUrl('application/octet-stream', indexBytes),
+          downloadUrl: [dataUrl('application/octet-stream', indexBytes)],
           sizeBytes: indexBytes.byteLength,
           sha256: sha256Hex(indexBytes),
         },
@@ -130,7 +142,7 @@ test('computes download sizes and downloads .onnx-only or simultaneous .onnx + .
     const corruptIndexSample = buildTestSample({
       index: {
         filename: 'voice.index',
-        downloadUrl: dataUrl('application/octet-stream', indexBytes),
+        downloadUrl: [dataUrl('application/octet-stream', indexBytes)],
         sizeBytes: indexBytes.byteLength,
         sha256: '0'.repeat(64),
       },
@@ -150,7 +162,7 @@ test('computes download sizes and downloads .onnx-only or simultaneous .onnx + .
       sample: buildTestSample({
         index: {
           filename: 'voice.index',
-          downloadUrl: dataUrl('application/octet-stream', indexBytes),
+          downloadUrl: [dataUrl('application/octet-stream', indexBytes)],
           sha256: sha256Hex(indexBytes),
         },
       }),
@@ -168,7 +180,7 @@ test('checks the digest of the complete sample file, independently of its URL', 
   const payload = Buffer.from('sample model or index bytes');
   const file = {
     filename: 'voice.index',
-    downloadUrl: 'data:application/octet-stream;base64,' + payload.toString('base64'),
+    downloadUrl: ['data:application/octet-stream;base64,' + payload.toString('base64')],
     sha256: createHash('sha256').update(payload).digest('hex'),
     sizeBytes: payload.byteLength,
   };
@@ -181,6 +193,198 @@ test('checks the digest of the complete sample file, independently of its URL', 
 
   await expect(downloadVerifiedSampleFile({ ...file, sha256: '0'.repeat(64) }, signal, () => {}))
     .rejects.toMatchObject({ filename: file.filename });
+});
+
+test('falls back sequentially across mirror URLs on HTTP, mid-stream, and integrity failures without retrying after abort', async () => {
+  const modelBytes = Buffer.from('verified-mirror-model-payload-bytes-for-sequential-fallback');
+  const modelSha256 = sha256Hex(modelBytes);
+  const partialBytes = modelBytes.subarray(0, 20);
+  const requestedPaths: string[] = [];
+  const sockets = new Set<Socket>();
+  let onHoldReached: (() => void) | null = null;
+
+  const server = createServer((req, res) => {
+    const path = req.url ?? '/';
+    requestedPaths.push(path);
+    if (path === '/fail-503') {
+      res.writeHead(503, { 'Content-Type': 'text/plain' });
+      res.end('mirror unavailable');
+      return;
+    }
+    if (path === '/partial-drop') {
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': String(modelBytes.byteLength),
+      });
+      res.write(partialBytes, () => {
+        setTimeout(() => {
+          res.socket?.destroy();
+        }, 20);
+      });
+      return;
+    }
+    if (path === '/corrupt-200') {
+      const corrupt = Buffer.from('corrupt-mirror-bytes');
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': String(corrupt.byteLength),
+      });
+      res.end(corrupt);
+      return;
+    }
+    if (path === '/ok-model') {
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': String(modelBytes.byteLength),
+      });
+      res.end(modelBytes);
+      return;
+    }
+    if (path === '/ok-icon') {
+      res.writeHead(200, {
+        'Content-Type': 'image/png',
+        'Content-Length': String(onePixelPng.byteLength),
+      });
+      res.end(onePixelPng);
+      return;
+    }
+    if (path === '/hold') {
+      res.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Length': String(modelBytes.byteLength),
+      });
+      res.write(partialBytes, () => {
+        onHoldReached?.();
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  server.on('connection', socket => {
+    sockets.add(socket);
+    socket.on('close', () => sockets.delete(socket));
+  });
+
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  try {
+    await test.step('recovers from 503 and mid-stream drop, resetting progress before succeeding on 3rd mirror', async () => {
+      requestedPaths.length = 0;
+      const progress: number[] = [];
+      const file = await downloadVerifiedSampleFile(
+        {
+          filename: 'voice.onnx',
+          downloadUrl: [`${baseUrl}/fail-503`, `${baseUrl}/partial-drop`, `${baseUrl}/ok-model`],
+          sizeBytes: modelBytes.byteLength,
+          sha256: modelSha256,
+        },
+        new AbortController().signal,
+        bytes => progress.push(bytes),
+      );
+      expect(requestedPaths).toEqual(['/fail-503', '/partial-drop', '/ok-model']);
+      const partialIndex = progress.indexOf(partialBytes.byteLength);
+      const resetIndex = progress.lastIndexOf(0);
+      expect(partialIndex).toBeGreaterThanOrEqual(0);
+      expect(resetIndex).toBeGreaterThan(partialIndex);
+      expect(progress.at(-1)).toBe(modelBytes.byteLength);
+      expect(Buffer.from(await file.arrayBuffer())).toEqual(modelBytes);
+    });
+
+    await test.step('recovers when 1st mirror returns 200 OK with corrupt bytes and 2nd mirror is valid', async () => {
+      requestedPaths.length = 0;
+      const file = await downloadVerifiedSampleFile(
+        {
+          filename: 'voice.onnx',
+          downloadUrl: [`${baseUrl}/corrupt-200`, `${baseUrl}/ok-model`],
+          sizeBytes: modelBytes.byteLength,
+          sha256: modelSha256,
+        },
+        new AbortController().signal,
+        () => {},
+      );
+      expect(requestedPaths).toEqual(['/corrupt-200', '/ok-model']);
+      expect(Buffer.from(await file.arrayBuffer())).toEqual(modelBytes);
+    });
+
+    const exhaustedCases: Array<{
+      name: string;
+      paths: string[];
+      expectIntegrityError: boolean;
+    }> = [
+      {
+        name: 'exhausts all mirrors ending in HTTP failure',
+        paths: ['/fail-503', '/corrupt-200', '/fail-503'],
+        expectIntegrityError: false,
+      },
+      {
+        name: 'exhausts all mirrors ending in integrity failure',
+        paths: ['/fail-503', '/corrupt-200'],
+        expectIntegrityError: true,
+      },
+    ];
+
+    for (const tc of exhaustedCases) {
+      await test.step(tc.name, async () => {
+        requestedPaths.length = 0;
+        const promise = downloadVerifiedSampleFile(
+          {
+            filename: 'voice.onnx',
+            downloadUrl: tc.paths.map(p => `${baseUrl}${p}`),
+            sizeBytes: modelBytes.byteLength,
+            sha256: modelSha256,
+          },
+          new AbortController().signal,
+          () => {},
+        );
+        if (tc.expectIntegrityError) {
+          await expect(promise).rejects.toBeInstanceOf(SampleIntegrityError);
+        } else {
+          await expect(promise).rejects.toThrow('Sample download failed');
+        }
+        expect(requestedPaths).toEqual(tc.paths);
+      });
+    }
+
+    await test.step('aborting during 1st mirror rejects immediately without requesting subsequent mirrors', async () => {
+      requestedPaths.length = 0;
+      const controller = new AbortController();
+      onHoldReached = () => controller.abort();
+      const promise = downloadVerifiedSampleFile(
+        {
+          filename: 'voice.onnx',
+          downloadUrl: [`${baseUrl}/hold`, `${baseUrl}/ok-model`, `${baseUrl}/fail-503`],
+          sizeBytes: modelBytes.byteLength,
+          sha256: modelSha256,
+        },
+        controller.signal,
+        () => {},
+      );
+      await expect(promise).rejects.toThrow();
+      onHoldReached = null;
+      expect(requestedPaths).toEqual(['/hold']);
+    });
+
+    await test.step('downloadSampleIcon skips 503 and non-image 200 mirrors and returns valid PNG from 3rd mirror', async () => {
+      requestedPaths.length = 0;
+      const icon = await downloadSampleIcon(
+        {
+          filename: 'voice.png',
+          downloadUrl: [`${baseUrl}/fail-503`, `${baseUrl}/corrupt-200`, `${baseUrl}/ok-icon`],
+        },
+        new AbortController().signal,
+      );
+      expect(requestedPaths).toEqual(['/fail-503', '/corrupt-200', '/ok-icon']);
+      expect(icon).not.toBeNull();
+      expect(icon!.name).toBe('voice.png');
+      expect(icon!.type).toBe('image/png');
+      expect(Buffer.from(await icon!.arrayBuffer())).toEqual(onePixelPng);
+    });
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
 });
 
 test('opens the sample picker once for an empty catalog and waits for a download choice', async ({ page }) => {
@@ -198,7 +402,7 @@ test('opens the sample picker once for an empty catalog and waits for a download
   let uploads = 0;
   let modelsRequested = 0;
   await page.route('https://huggingface.co/**', route => route.abort());
-  await page.route(sample.downloadUrl, async route => {
+  await page.route(sample.downloadUrl[0]!, async route => {
     downloads++;
     await route.fulfill({
       headers: { 'Access-Control-Allow-Origin': '*' },
@@ -271,7 +475,7 @@ test('shows progress inline on the clicked sample card and restores the button o
   const downloadRequested = new Promise<void>(resolve => { markRequested = resolve; });
 
   await page.route('https://huggingface.co/**', route => route.abort());
-  await page.route(tsukuyomi.downloadUrl, async route => {
+  await page.route(tsukuyomi.downloadUrl[0]!, async route => {
     markRequested();
     await downloadGate;
     await route.abort().catch(() => {});
