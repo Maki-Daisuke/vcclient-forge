@@ -51,20 +51,26 @@ class Source:
         self.Name = Name
         self.url = url
         self.localAsk = localAsk
+        self.RemoteIndex = {"None": "None"}  # This will be filled with the remote index json if available.
+        self.AllowedUpdate = False
 
     Name: str
     url: dict[str, str]
     localAsk: str | None = None
+    RemoteIndex: dict[str, str]
+    AllowedUpdate: bool
 
 
 SourceINFO = {
     "Default": Source(
         Name="Default:Global-HuggingFace",
-        url={"Default": "Default"},  #This is a placeholder and will not function.
+        url={"Default": "Default"},  # This is a placeholder and will not function.
     ),
     "CN": Source(
         Name="Mirror:China-Modelscope@HelloWorldCoder",
         url={
+            "Config.RemoteIndexURL": "https://www.modelscope.cn/models/HelloWorldCoder/VCC-Forged-RVC-Models/resolve/master/Runtime/index.json?view=false",
+            "Config.BaseURL": "https://www.modelscope.cn/models/HelloWorldCoder/VCC-Forged-RVC-Models/resolve/master/Runtime/",
             "contentvec-f.onnx": "https://www.modelscope.cn/models/HelloWorldCoder/VCC-Forged-RVC-Models/resolve/master/Runtime/contentvec/contentvec-f.onnx?view=false",
             "rinna_hubert_base-f.onnx": "https://www.modelscope.cn/models/HelloWorldCoder/VCC-Forged-RVC-Models/resolve/master/Runtime/rinna_hubert/rinna_hubert_base-f.onnx?view=false",
             "rmvpe_20231006.onnx": "https://www.modelscope.cn/models/HelloWorldCoder/VCC-Forged-RVC-Models/resolve/master/Runtime/rmvpe/rmvpe_20231006.onnx?view=false",
@@ -73,6 +79,26 @@ SourceINFO = {
         localAsk="即将使用HelloWorldCoder维护的托管于Modelscope的镜像下载模块,此镜像不承诺其即时性,且不由官方维护,是否使用?(Y/n) ",
     ),
 }
+
+
+def _get_source_updated_url(id: str) -> str | None:
+    if SourceINFO[UseSource].url.get("Config.RemoteIndexURL") and SourceINFO[UseSource].url.get("Config.BaseURL"):
+        if SourceINFO[UseSource].RemoteIndex == {"None": "None"}:
+            try:
+                index_url = SourceINFO[UseSource].url["Config.RemoteIndexURL"]
+                base_url = SourceINFO[UseSource].url["Config.BaseURL"]
+                response = requests.get(index_url, timeout=(10.0, 60.0))
+                response.raise_for_status()
+                SourceINFO[UseSource].RemoteIndex = response.json()
+            except Exception as e:
+                logger.error("Failed to fetch updated URL for module %s from source %s: %s", id, UseSource, e)
+        if id in SourceINFO[UseSource].RemoteIndex:
+            updated_url = SourceINFO[UseSource].RemoteIndex[id].replace("/../", "/")
+            base_url = SourceINFO[UseSource].url["Config.BaseURL"]
+            return base_url + updated_url
+    return None
+
+
 UseSource = "Default"
 
 REGISTERED_MODULES: list[ModuleInfo] = [
@@ -218,15 +244,43 @@ def _download(target_module: ModuleInfo, callback: ModuleDownloadCallback) -> No
 def download_module(id: str, callback: ModuleDownloadCallback) -> None:
     logger.info("Downloading module: %s", id)
     target_module = _get_target_module(id)
+    has_link = False
     # This will make sure updates will not have to wait for mirrors.
-    if (UseSource != "Default") and (UseSource in SourceINFO) and (id in SourceINFO[UseSource].url):
-        target_module.url = SourceINFO[UseSource].url[id]
-    elif UseSource != "Default":
-        print(f"Warning: No URL found for module {id} in source {UseSource}. Using default URL.", flush=True)
-        print(
-            f"Default URL: {target_module.url} , consider downloading the file yourself and save it as {target_module.save_to} if error is shown.",
-            flush=True,
+    if (
+        (UseSource != "Default")
+        and (UseSource in SourceINFO)
+        and (id in SourceINFO[UseSource].url)
+        and (
+            requests.head(SourceINFO[UseSource].url[id], timeout=(10.0, 60.0), allow_redirects=True).status_code == 200
         )
+    ):
+        target_module.url = SourceINFO[UseSource].url[id]
+        has_link = True
+    elif UseSource != "Default":
+        if SourceINFO[UseSource].AllowedUpdate:
+            updated_url = _get_source_updated_url(id)
+            if updated_url is not None:
+                target_module.url = updated_url
+                has_link = True
+        else:
+            Ask_Perm = input(
+                f"We have not found valid a URL for module {id} in the preinstalled index for source {UseSource}. Should we try to fetch a index update from the source? (Y/n) "
+            )
+            if Ask_Perm.strip().lower() == "n":
+                has_link = False
+            else:
+                SourceINFO[UseSource].AllowedUpdate = True
+                updated_url = _get_source_updated_url(id)
+                if updated_url is not None:
+                    target_module.url = updated_url
+                    has_link = True
+        if not has_link:
+            print(f"Warning: No URL found for module {id} in source {UseSource}. Using default URL.", flush=True)
+            print(
+                f"Default URL: {target_module.url} , consider downloading the file yourself and save it as {target_module.save_to} if error is shown.",
+                flush=True,
+            )
+
     for exist_thread_id, exist_thread in list(_download_threads.items()):
         if exist_thread is None or exist_thread.is_alive():
             continue
