@@ -224,7 +224,7 @@ test('opens the sample picker once for an empty catalog and waits for a download
   await expect(add).toBeEnabled();
   expect(downloads).toBe(0);
   await add.click();
-  await expect(dialog.getByRole('alert')).toContainText('ファイルを検証できませんでした');
+  await expect(card.getByRole('alert')).toContainText('ファイルを検証できませんでした');
   await expect(add).toBeEnabled();
   expect(downloads).toBe(1);
   expect(uploads).toBe(0);
@@ -256,4 +256,53 @@ test('opens the sample picker from the model upload header and restores focus on
   await expect(samples).toBeHidden();
   await expect(upload).toBeVisible();
   await expect(trigger).toBeFocused();
+});
+
+test('shows progress inline on the clicked sample card and restores the button on cancel', async ({ page }) => {
+  const state = await mockSession(page);
+  state.models = [];
+  state.config.model_id = null;
+  const firstSample = sampleModels[0]!;
+  const tsukuyomi = sampleModels.at(-1)!;
+
+  let releaseDownload!: () => void;
+  const downloadGate = new Promise<void>(resolve => { releaseDownload = resolve; });
+  let markRequested!: () => void;
+  const downloadRequested = new Promise<void>(resolve => { markRequested = resolve; });
+
+  await page.route('https://huggingface.co/**', route => route.abort());
+  await page.route(tsukuyomi.downloadUrl, async route => {
+    markRequested();
+    await downloadGate;
+    await route.abort().catch(() => {});
+  });
+
+  try {
+    await page.goto('/');
+    const dialog = page.getByRole('dialog', { name: 'サンプルモデル', exact: true });
+    await expect(dialog).toBeVisible();
+
+    const firstCard = dialog.getByRole('listitem').filter({ hasText: firstSample.name });
+    const tsukuyomiCard = dialog.getByRole('listitem').filter({ hasText: tsukuyomi.name });
+
+    await tsukuyomiCard.getByRole('button', { name: 'ダウンロードして追加（110 MB）', exact: true }).click();
+    await downloadRequested;
+
+    await expect(tsukuyomiCard.getByRole('progressbar', { name: 'サンプルモデルをダウンロードしています…' })).toBeVisible();
+    await expect(tsukuyomiCard.getByRole('status')).toContainText('サンプルモデルをダウンロードしています… 0%');
+    await expect(tsukuyomiCard.getByRole('button', { name: 'ダウンロードして追加（110 MB）' })).toHaveCount(0);
+
+    await expect(firstCard.getByRole('progressbar')).toHaveCount(0);
+    await expect(firstCard.getByRole('button', { name: 'ダウンロードして追加（110 MB）', exact: true })).toBeDisabled();
+
+    await dialog.getByRole('button', { name: 'キャンセル', exact: true }).click();
+
+    await expect(tsukuyomiCard.getByRole('progressbar')).toHaveCount(0);
+    await expect(tsukuyomiCard.getByRole('alert')).toHaveCount(0);
+    const restoredAdd = tsukuyomiCard.getByRole('button', { name: 'ダウンロードして追加（110 MB）', exact: true });
+    await expect(restoredAdd).toBeVisible();
+    await expect(restoredAdd).toBeEnabled();
+  } finally {
+    releaseDownload();
+  }
 });
