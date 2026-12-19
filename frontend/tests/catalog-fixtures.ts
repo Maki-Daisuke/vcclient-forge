@@ -154,7 +154,25 @@ export async function fulfillCatalog(route: Route, data: unknown = slots, curren
   }
 }
 
-export async function mockCatalog(page: Page) {
+export async function seedExpandedControlSections(page: Page) {
+  await page.addInitScript(() => {
+    try {
+      if (localStorage.getItem('vcclient-forge.control-sections.v1') === null) {
+        localStorage.setItem(
+          'vcclient-forge.control-sections.v1',
+          '{"input":true,"noise":true,"volume":true,"inference":true}',
+        );
+      }
+    } catch {
+      // Storage-unavailable tests deliberately throw from localStorage getter.
+    }
+  });
+}
+
+export async function mockCatalog(page: Page, options: { expandSections?: boolean } = {}) {
+  if (options.expandSections !== false) {
+    await seedExpandedControlSections(page);
+  }
   await page.route('**/api/**', route => fulfillCatalog(route));
   await mockModelImages(page);
 }
@@ -167,6 +185,12 @@ export async function mockModelImages(page: Page) {
 }
 
 export async function openControlSections(page: Page) {
+  const allOpen = await page.evaluate(() => {
+    const groups = Array.from(document.querySelectorAll<HTMLDetailsElement>('.controls-column > details.control-group'));
+    return groups.length === 4 && groups.every(group => group.open);
+  });
+  if (allOpen) return;
+
   const names = ['inference', 'input', 'volume', 'noise'] as const;
   const summaries = await page.locator('.controls-column > details.control-group > summary').all();
   for (const [index, summary] of summaries.entries()) {

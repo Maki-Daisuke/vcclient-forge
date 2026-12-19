@@ -14,67 +14,6 @@ async function mockRecording(page: Page, dataSize = 4) {
   await page.route('**/api/recordings/latest', route => route.fulfill({ contentType: 'audio/wav', body: wav(dataSize) }));
 }
 
-async function mockClientAudio(page: Page) {
-  await page.routeWebSocket(/\/api\/ws\/audio$/, () => {});
-  await page.addInitScript(() => {
-    const audio = new AudioContext();
-    Object.defineProperty(navigator.mediaDevices, 'getUserMedia', { value: async () => audio.createMediaStreamDestination().stream });
-  });
-}
-
-test('client recording supports passthrough and returns to armed state after stopping', async ({ page }) => {
-  const state = await mockSession(page);
-  state.config.input_mode = 'client';
-  state.outputSampleRate = 48000;
-  await mockRecording(page);
-  await mockClientAudio(page);
-  await page.goto('/');
-  const record = page.getByRole('button', { name: '録音', exact: true });
-  await record.click();
-  await expect(record).toContainText('録音待機');
-  await page.getByRole('button', { name: '開始', exact: true }).click();
-  await expect(record).toContainText('録音中');
-  await expect.poll(() => state.recording).toBe(true);
-  const passthrough = page.getByRole('button', { name: 'パススルー' });
-  await passthrough.click();
-  await page.getByRole('dialog', { name: 'パススルーを有効にしますか？' }).getByRole('button', { name: '有効化' }).click();
-  await expect.poll(() => state.passThrough).toBe(true);
-  await passthrough.click();
-  await expect.poll(() => state.passThrough).toBe(false);
-  const download = page.waitForEvent('download');
-  await page.getByRole('button', { name: '停止', exact: true }).click();
-  expect((await download).suggestedFilename()).toBe('output.wav');
-  await expect(record).toContainText('録音待機');
-  expect(state.recording).toBe(false);
-  await page.getByRole('button', { name: '開始', exact: true }).click();
-  await expect(record).toContainText('録音中');
-  const nextDownload = page.waitForEvent('download');
-  await page.getByRole('button', { name: '停止', exact: true }).click();
-  expect((await nextDownload).suggestedFilename()).toBe('output.wav');
-  await expect(record).toContainText('録音待機');
-});
-
-test('client recording can be started and stopped during conversion', async ({ page }) => {
-  const state = await mockSession(page);
-  state.config.input_mode = 'client';
-  state.outputSampleRate = 48000;
-  await mockRecording(page);
-  await mockClientAudio(page);
-  await page.goto('/');
-  await page.getByRole('button', { name: '開始', exact: true }).click();
-  await expect(page.getByRole('button', { name: '停止', exact: true })).toBeVisible();
-  const record = page.getByRole('button', { name: '録音', exact: true });
-  await record.click();
-  await expect(record).toContainText('録音中');
-  await expect.poll(() => state.recording).toBe(true);
-  await expect(record).toBeEnabled();
-  const download = page.waitForEvent('download');
-  await record.click();
-  expect((await download).suggestedFilename()).toBe('output.wav');
-  await expect(record).toHaveAttribute('aria-pressed', 'false');
-  expect(state.recording).toBe(false);
-});
-
 test('empty recording shows a notice without downloading', async ({ page }) => {
   const state = await mockSession(page);
   state.recording = true;

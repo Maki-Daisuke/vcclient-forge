@@ -31,6 +31,7 @@ test('reports a log fetch error and can retry', async ({ page }) => {
 });
 
 test('updates automatically, follows the end, and preserves the position when reading older lines', async ({ page }) => {
+  await page.clock.install();
   let log = Array.from({ length: 200 }, (_, index) => `Line ${index}`).join('\n');
   await page.route('**/api/logs', route => route.fulfill({ contentType: 'text/plain', body: log }));
   await page.goto('/?view=log');
@@ -39,22 +40,26 @@ test('updates automatically, follows the end, and preserves the position when re
   await expect.poll(() => content.evaluate(element => element.scrollHeight - element.scrollTop - element.clientHeight)).toBeLessThanOrEqual(1);
 
   log += '\nNew line';
-  await expect(content).toContainText('New line', { timeout: 5000 });
+  await page.clock.fastForward(2_100);
+  await expect(content).toContainText('New line');
   await expect.poll(() => content.evaluate(element => element.scrollHeight - element.scrollTop - element.clientHeight)).toBeLessThanOrEqual(1);
 
   await content.evaluate(element => { element.scrollTop = 0; });
   log += '\nLater line';
-  await expect(content).toContainText('Later line', { timeout: 5000 });
+  await page.clock.fastForward(2_100);
+  await expect(content).toContainText('Later line');
   expect(await content.evaluate(element => element.scrollTop)).toBe(0);
 });
 
 test('recovers automatically after a failed refresh', async ({ page }) => {
+  await page.clock.install();
   let failed = true;
   await page.route('**/api/logs', route => failed ? route.fulfill({ status: 503 }) : route.fulfill({ body: 'Recovered automatically' }));
   await page.goto('/?view=log');
   await expect(page.getByRole('alert')).toBeVisible();
   failed = false;
-  await expect(page.locator('.log-content')).toHaveText('Recovered automatically', { timeout: 5000 });
+  await page.clock.fastForward(2_100);
+  await expect(page.locator('.log-content')).toHaveText('Recovered automatically');
   await expect(page.getByRole('alert')).toHaveCount(0);
 });
 

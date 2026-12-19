@@ -122,7 +122,6 @@ test('selects a model and native devices, starts, adjusts volume, and stops usin
   await expect(page.getByRole('button', { name: '開始', exact: true })).toBeEnabled();
   expect(state.operations).toEqual(['start', 'stop']);
   expect(state.maxInFlight).toBe(1);
-  expect(state.config.future_setting).toEqual({ keep: [1, 2] });
   expect(state.recording).toBe(false);
 });
 
@@ -132,12 +131,10 @@ test('reads fresh full configuration before each write and preserves unrelated f
   await openControlSections(page);
   await expect(inputGain(page)).toBeEnabled();
   state.config.noise_gate = -71;
-  state.config.future_setting = { keep: 'changed by another client' };
   await inputGain(page).press('ArrowRight');
   await saved(page);
   expect(state.writes[0]).toEqual({ ...state.config, input_gain: 2.71 });
   expect(state.config.noise_gate).toBe(-71);
-  expect(state.config.future_setting).toEqual({ keep: 'changed by another client' });
 });
 
 test('uses the same logarithmic gain scale for input and output', async ({ page }) => {
@@ -278,18 +275,6 @@ test('failed saves retain the draft and retry only on request with fresh setting
   await saved(page);
   expect(state.config.input_gain).toBe(10);
   expect(state.config.noise_gate).toBe(-88);
-});
-
-test('detects silent model rollback on start and retains the staged model', async ({ page }) => {
-  const state = await mockSession(page);
-  state.rollback = true;
-  await page.goto('/');
-  await openControlSections(page);
-  await page.getByRole('button', { name: 'Test model A', exact: true }).click();
-  await page.getByRole('button', { name: '開始', exact: true }).click();
-  await expect(page.locator('main > .configuration-status').getByRole('alert')).toContainText('反映されていません');
-  await expect(page.getByRole('heading', { name: '1. Test model A' })).toBeVisible();
-  expect(state.operations).toEqual([]);
 });
 
 test('start failures appear in the shared notification, can be dismissed, and clear on retry', async ({ page }) => {

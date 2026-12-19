@@ -1,6 +1,7 @@
 import { expect, test, type Page } from './test-fixtures';
 import { ZipWriter, Uint8ArrayWriter, TextReader } from '@zip.js/zip.js';
 import { mockSession, readMultipart } from './session-fixtures';
+import { inspectModelArchive } from '../src/lib/model-archive';
 
 async function makeZip(files: Record<string, string>) {
   const writer = new ZipWriter(new Uint8ArrayWriter());
@@ -66,14 +67,19 @@ test('asks for model selection when a ZIP contains multiple models', async ({ pa
   await expect(submit).toBeEnabled();
 });
 
-test('reports ZIP files without a model and malformed ZIPs', async ({ page }) => {
-  await mockSession(page);
-  await page.goto('/');
-  const dialog = await openUpload(page);
-  const input = dialog.locator('input[accept=".zip"]');
-  await input.setInputFiles({ name: 'empty.zip', mimeType: 'application/zip', buffer: await makeZip({ 'readme.txt': 'hi' }) });
-  await expect(dialog.getByRole('alert')).toContainText('モデルが見つかりません');
-  await input.setInputFiles({ name: 'bad.zip', mimeType: 'application/zip', buffer: Buffer.from('not a zip') });
-  await expect(dialog.getByRole('alert')).toContainText('読み込めませんでした');
-  await expect(dialog.getByRole('button', { name: 'アップロード', exact: true })).toBeDisabled();
+test('inspectModelArchive rejects ZIPs without usable models and malformed archives', async () => {
+  const cases: Array<{ name: string; bytes: Buffer; expectedError?: string }> = [
+    { name: 'no model files', bytes: await makeZip({ 'readme.txt': 'hi' }), expectedError: 'no_model' },
+    { name: 'macOS metadata entries only', bytes: await makeZip({ '__MACOSX/voice.onnx': 'x', 'folder/._voice.pth': 'y' }), expectedError: 'no_model' },
+    { name: 'zero-byte model file', bytes: await makeZip({ 'empty.onnx': '' }), expectedError: 'no_model' },
+    { name: 'malformed non-ZIP bytes', bytes: Buffer.from('not a zip') },
+  ];
+  for (const scenario of cases) {
+    const file = new File([new Uint8Array(scenario.bytes)], `${scenario.name}.zip`, { type: 'application/zip' });
+    if (scenario.expectedError) {
+      await expect(inspectModelArchive(file), scenario.name).rejects.toThrow(scenario.expectedError);
+    } else {
+      await expect(inspectModelArchive(file), scenario.name).rejects.toThrow();
+    }
+  }
 });

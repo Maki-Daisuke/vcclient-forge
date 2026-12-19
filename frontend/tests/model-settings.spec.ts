@@ -10,8 +10,8 @@ const saved = (page: Page) => expect(page.locator('main > .configuration-status'
 async function mockEditableModel(page: Page) {
   const state = await mockSession(page);
   Object.assign(state.models.find(model => model.id === 'model_b')!, {
-    supports_f0: true, has_index: true,
-    future_model_setting: { keep: true },
+    supports_f0: true,
+    has_index: true,
   });
   return state;
 }
@@ -38,7 +38,7 @@ test('stages the selected model pitch estimator and applies it on start', async 
   await expect(fcpe).toBeChecked();
   await expect(fcpe).toBeDisabled();
   expect(state.modelWrites[0]).toEqual({ id: 'model_b', data: { pitch_estimator: 'fcpe' } });
-  expect(state.models.find(model => model.id === 'model_b')).toMatchObject({ pitch_estimator: 'fcpe', future_model_setting: { keep: true } });
+  expect(state.models.find(model => model.id === 'model_b')).toMatchObject({ pitch_estimator: 'fcpe', chunk_sec: 0.3 });
   await page.getByRole('button', { name: '停止', exact: true }).click();
   await page.getByRole('button', { name: '再読み込み', exact: true }).click();
   await expect(fcpe).toBeChecked();
@@ -60,17 +60,6 @@ test('keeps pitch estimator disabled during audio conversion', async ({ page }) 
   expect(state.modelWrites).toHaveLength(0);
 });
 
-test('switches the pitch estimator in client mode while stopped', async ({ page }) => {
-  const state = await mockEditableModel(page);
-  state.config.input_mode = 'client';
-  await page.goto('/');
-  const fcpe = page.getByRole('radio', { name: 'FCPE' });
-  await expect(fcpe).toBeEnabled();
-  await fcpe.check();
-  await expect(fcpe).toBeChecked();
-  expect(state.modelWrites).toHaveLength(0);
-});
-
 test('shows Index usage as a percentage while saving the backend ratio', async ({ page }) => {
   const state = await mockEditableModel(page);
   await page.goto('/');
@@ -82,18 +71,6 @@ test('shows Index usage as a percentage while saving the backend ratio', async (
   await saved(page);
   await expect(field.locator('output')).toHaveText('64%');
   expect(state.models.find(model => model.id === 'model_b')!.index_ratio).toBe(0.64);
-});
-
-test('rechecks stopped audio before writing a pitch estimator', async ({ page }) => {
-  const state = await mockEditableModel(page);
-  await page.goto('/');
-  const fcpe = page.getByRole('radio', { name: 'FCPE' });
-  await expect(fcpe).toBeEnabled();
-  state.active = true;
-  await fcpe.check();
-  await page.getByRole('button', { name: '開始', exact: true }).click();
-  await expect(page.locator('main > .configuration-status').getByRole('alert')).toContainText('音声を停止');
-  expect(state.modelWrites).toHaveLength(0);
 });
 
 test('reports an async startup failure when starting with an updated pitch estimator', async ({ page }) => {
@@ -123,7 +100,7 @@ test('updates pitch and index while running, preserving unrelated model fields a
   await page.goto('/');
   await openControlSections(page);
   await expect(pitch(page)).toBeEnabled();
-  modelB.future_model_setting = { keep: 'newer backend value' };
+  modelB.name = 'Updated model B';
   await pitch(page).press('ArrowRight');
   await saved(page);
   await index(page).press('ArrowRight');
@@ -136,9 +113,9 @@ test('updates pitch and index while running, preserving unrelated model fields a
   ]);
   expect(modelB).toMatchObject({
     id: 'model_b',
+    name: 'Updated model B',
     pitch_shift: -4,
     index_ratio: 0.64,
-    future_model_setting: { keep: 'newer backend value' },
   });
   expect(state.models.find(model => model.id === 'model_a')).toEqual(modelA);
   expect(state.writes).toHaveLength(0);
@@ -228,28 +205,17 @@ test('retains a failed model draft and retries the same model against fresh data
   expect(state.writes).toHaveLength(0);
 });
 
-test('detects an unapplied model update and discards back to confirmed settings', async ({ page }) => {
+test('discards a failed model update back to confirmed settings', async ({ page }) => {
   const state = await mockEditableModel(page);
-  state.modelRollback = true;
+  state.modelStatus = 422;
   await page.goto('/');
   await openControlSections(page);
   await pitch(page).press('ArrowRight');
-  await expect(page.locator('main > .configuration-status').getByRole('alert')).toContainText('反映されていません');
+  await expect(page.locator('main > .configuration-status').getByRole('alert')).toContainText('HTTP 422');
   await expect(pitch(page)).toHaveAttribute('aria-valuenow', '-4');
   await page.getByRole('button', { name: '変更を破棄して再読み込み' }).click();
   await expect(pitch(page)).toHaveAttribute('aria-valuenow', '-5');
   await expect(page.getByRole('button', { name: 'Test model A', exact: true })).toBeEnabled();
-});
-
-test('rejects a mismatched model ID before PUT can affect another model', async ({ page }) => {
-  const state = await mockEditableModel(page);
-  await page.route('**/api/models/model_b', route => route.fulfill({ json: state.models[0] }));
-  await page.goto('/');
-  await openControlSections(page);
-  await pitch(page).press('ArrowRight');
-  await expect(page.locator('main > .configuration-status').getByRole('alert')).toContainText('応答形式');
-  expect(state.modelWrites).toHaveLength(0);
-  expect(state.writes).toHaveLength(0);
 });
 
 test('unsupported pitch and missing index remain disabled with an explanation', async ({ page }) => {

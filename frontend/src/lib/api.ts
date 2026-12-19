@@ -91,7 +91,7 @@ function modelImage(id: string, hasIcon: boolean, iconRevision: number): string 
   return `/api/models/${encodeURIComponent(id)}/icon?v=${iconRevision}`;
 }
 
-function parseConfiguration(configuration: unknown, etag: string | null): ConfirmedConfiguration {
+export function parseConfiguration(configuration: unknown, etag: string | null = null): ConfirmedConfiguration {
   const config = object(configuration);
   if (config.model_id !== undefined && config.model_id !== null && typeof config.model_id !== 'string') invalidResponse();
   const currentModelId = typeof config.model_id === 'string' && config.model_id.length > 0 ? config.model_id : null;
@@ -195,7 +195,7 @@ function parseModel(entry: Record<string, unknown>): ModelSummary {
   };
 }
 
-function parseCatalog(
+export function parseCatalog(
   modelsPayload: unknown,
   settingsResult: { data: unknown; etag: string | null },
 ): ModelCatalog {
@@ -399,12 +399,16 @@ function parseDevices(value: unknown): AudioDevice[] {
   });
 }
 
+export function parseAudioDevices(payload: unknown): AudioDevices {
+  const response = object(payload);
+  return { input: parseDevices(response.inputs), output: parseDevices(response.outputs) };
+}
+
 export async function loadAudioDevices(signal: AbortSignal, rescan = false): Promise<AudioDevices> {
   const payload = rescan
     ? await responseJson(await fetch('/api/devices/audio/reload', { method: 'POST', signal, cache: 'no-store' }), signal)
     : await getJson('/api/devices/audio', signal);
-  const response = object(payload);
-  return { input: parseDevices(response.inputs), output: parseDevices(response.outputs) };
+  return parseAudioDevices(payload);
 }
 
 export interface AudioInputFormat { sampleRate: number; channels: number }
