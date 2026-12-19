@@ -43,6 +43,9 @@ __all__ = [
 ]
 
 
+# Mirror source class
+# You can add in .url "Config.BaseURL" and "Config.RemoteIndexURL" to allow remoote file updates.
+# "Config.RemoteIndexURL" should include a json which is like this {"contentvec-f.onnx": "modules/contentvec-f.onnx", "rinna_hubert_base-f.onnx": "modules/rinna_hubert_base-f.onnx"} , all paths are relative to "Config.BaseURL" and will be used to update the modules info.
 class Source:
     def __init__(self, Name: str, url: dict[str, str], localAsk: str | None = None):
         self.Name = Name
@@ -57,7 +60,7 @@ class Source:
 SourceINFO = {
     "Default": Source(
         Name="Default:Global-HuggingFace",
-        url={"Default": "Default"},
+        url={"Default": "Default"},  #This is a placeholder and will not function.
     ),
     "CN": Source(
         Name="Mirror:China-Modelscope@HelloWorldCoder",
@@ -215,6 +218,7 @@ def _download(target_module: ModuleInfo, callback: ModuleDownloadCallback) -> No
 def download_module(id: str, callback: ModuleDownloadCallback) -> None:
     logger.info("Downloading module: %s", id)
     target_module = _get_target_module(id)
+    # This will make sure updates will not have to wait for mirrors.
     if (UseSource != "Default") and (UseSource in SourceINFO) and (id in SourceINFO[UseSource].url):
         target_module.url = SourceINFO[UseSource].url[id]
     elif UseSource != "Default":
@@ -251,6 +255,7 @@ def download_rvc_modules(callback: ModuleDownloadListCallback) -> None:
     if rvc_modules:
         if system_locale in SourceINFO:
             print(SourceINFO[system_locale].localAsk, flush=True)
+            # This is a security dialog.
             question = input(
                 "After checking you country, we think you might have a better download experience using the source "
                 + SourceINFO[system_locale].Name
