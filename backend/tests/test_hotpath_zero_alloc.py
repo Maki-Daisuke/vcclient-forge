@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import math
 import tracemalloc
 from queue import Queue
@@ -21,6 +22,9 @@ from vcclient.voice_changer.voice_change_manager.voice_changer import VoiceChang
 
 
 def _measure_peak_alloc_bytes(fn) -> int:
+    was_gc_enabled = gc.isenabled()
+    if was_gc_enabled:
+        gc.disable()
     was_tracing = tracemalloc.is_tracing()
     if not was_tracing:
         tracemalloc.start()
@@ -33,6 +37,8 @@ def _measure_peak_alloc_bytes(fn) -> int:
     finally:
         if not was_tracing:
             tracemalloc.stop()
+        if was_gc_enabled:
+            gc.enable()
 
 
 def _reference_quantize_f0(f0: np.ndarray) -> np.ndarray:
@@ -410,7 +416,7 @@ def test_rvc_pipeline_sliding_buffer_and_faiss_blending_match_reference(
     monkeypatch.setattr(pipeline.embedder, "extract_features", spy_extract)
     monkeypatch.setattr(pipeline.rvc, "infer", spy_infer)
 
-    chunks = [rng.uniform(0.05, 0.35, 3200).astype(np.float32) for _ in range(4)]
+    chunks = [rng.uniform(0.05, 0.35, 3200).astype(np.float32) for _ in range(5)]
     pipeline.run(chunks[0], real_crossfade_sec=0.03)
     ptr_after_first = pipeline.audio_buffer.ctypes.data
     pipeline.run(chunks[1], real_crossfade_sec=0.03)
@@ -439,5 +445,13 @@ def test_rvc_pipeline_sliding_buffer_and_faiss_blending_match_reference(
 
     # Steady-state real ORT + FAISS direct-map reconstruct_batch must not allocate a per-chunk feature matrix
     capture_enabled = False
-    peak = _measure_peak_alloc_bytes(lambda: pipeline.run(chunks[3], real_crossfade_sec=0.03))
+    was_gc_enabled = gc.isenabled()
+    if was_gc_enabled:
+        gc.disable()
+    try:
+        pipeline.run(chunks[3], real_crossfade_sec=0.03)
+        peak = _measure_peak_alloc_bytes(lambda: pipeline.run(chunks[4], real_crossfade_sec=0.03))
+    finally:
+        if was_gc_enabled:
+            gc.enable()
     assert peak < 6144

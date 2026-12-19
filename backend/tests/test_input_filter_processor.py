@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import tracemalloc
 from types import SimpleNamespace
 
@@ -282,6 +283,9 @@ def test_sosfilt_steady_state_stays_float32_single_buffer_budget() -> None:
         low_cutoff=12000.0,
     )
 
+    was_gc_enabled = gc.isenabled()
+    if was_gc_enabled:
+        gc.disable()
     was_tracing = tracemalloc.is_tracing()
     if not was_tracing:
         tracemalloc.start()
@@ -301,6 +305,8 @@ def test_sosfilt_steady_state_stays_float32_single_buffer_budget() -> None:
     finally:
         if not was_tracing:
             tracemalloc.stop()
+        if was_gc_enabled:
+            gc.enable()
 
     assert out.dtype == np.float32
     # 4800 float32 samples = 19,200 bytes; single-pass float32 sosfilt must stay under 24 KiB (vs ~110 KiB for filtfilt)

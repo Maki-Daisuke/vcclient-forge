@@ -101,6 +101,9 @@ def _build_synthetic_rvc_onnx_file(path: Path, *, is_f0: bool, channels: int = 3
 
 
 def _measure_peak_bytes(fn) -> int:
+    was_gc_enabled = gc.isenabled()
+    if was_gc_enabled:
+        gc.disable()
     was_tracing = tracemalloc.is_tracing()
     if not was_tracing:
         tracemalloc.start()
@@ -113,6 +116,8 @@ def _measure_peak_bytes(fn) -> int:
     finally:
         if not was_tracing:
             tracemalloc.stop()
+        if was_gc_enabled:
+            gc.enable()
 
 
 @pytest.mark.parametrize("device", DETECTED_DEVICES, ids=lambda d: d.canonical_id)
