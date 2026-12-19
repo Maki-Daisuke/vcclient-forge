@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"io"
 	"strings"
 	"sync/atomic"
@@ -117,5 +118,117 @@ func TestStreamBackendStdoutDrainsAfterReady(t *testing.T) {
 	}
 	if gotLog.String() != wantLog.String() {
 		t.Errorf("drained log length = %d; want %d", gotLog.Len(), wantLog.Len())
+	}
+}
+
+type chunkedReader struct {
+	chunks []string
+}
+
+func (r *chunkedReader) Read(p []byte) (int, error) {
+	for len(r.chunks) > 0 {
+		head := r.chunks[0]
+		if len(head) == 0 {
+			r.chunks = r.chunks[1:]
+			continue
+		}
+		n := copy(p, head)
+		if n == len(head) {
+			r.chunks = r.chunks[1:]
+		} else {
+			r.chunks[0] = head[n:]
+		}
+		return n, nil
+	}
+	return 0, io.EOF
+}
+
+func TestStreamBackendStdoutSplitSentinel(t *testing.T) {
+	type testCase struct {
+		name      string
+		chunks    []string
+		wantReady int
+	}
+
+	singleByteChunks := func(s string) []string {
+		out := make([]string, len(s))
+		for i := range len(s) {
+			out[i] = s[i : i+1]
+		}
+		return out
+	}
+
+	tests := []testCase{
+		{
+			name: "partial read crossing 128-byte boundary preserves sentinel prefix",
+			chunks: []string{
+				strings.Repeat("a", 100),
+				strings.Repeat("b", 30) + READY_SENTINEL[:20],
+				READY_SENTINEL[20:] + "\nready-tail\n",
+			},
+			wantReady: 1,
+		},
+		{
+			name:      "1-byte reads across prefix sentinel and suffix",
+			chunks:    singleByteChunks("booting...\n" + strings.Repeat("p", 140) + READY_SENTINEL + "\nrunning\n"),
+			wantReady: 1,
+		},
+		{
+			name: "eof without ready sentinel never fires onReady",
+			chunks: []string{
+				strings.Repeat("x", 100),
+				"Application: http://localhost:1888\n",
+				"shutting down before ready\n",
+			},
+			wantReady: 0,
+		},
+	}
+
+	for split := 1; split < len(READY_SENTINEL); split++ {
+		tests = append(tests, testCase{
+			name: fmt.Sprintf("sentinel_split_at_%d", split),
+			chunks: []string{
+				strings.Repeat("z", 135),
+				READY_SENTINEL[:split],
+				READY_SENTINEL[split:] + "\nafter\n",
+			},
+			wantReady: 1,
+		})
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			wantLog := strings.Join(tt.chunks, "")
+			reader := &chunkedReader{chunks: append([]string(nil), tt.chunks...)}
+
+			var (
+				gotLog     strings.Builder
+				readyCount int
+				eofCount   int
+			)
+
+			streamBackendStdout(
+				reader,
+				func(text string) {
+					gotLog.WriteString(text)
+				},
+				func() {
+					readyCount++
+				},
+				func() {
+					eofCount++
+				},
+			)
+
+			if readyCount != tt.wantReady {
+				t.Errorf("onReady call count = %d; want %d", readyCount, tt.wantReady)
+			}
+			if eofCount != 1 {
+				t.Errorf("onEOF call count = %d; want 1", eofCount)
+			}
+			if gotLog.String() != wantLog {
+				t.Errorf("emitted log = %q; want %q", gotLog.String(), wantLog)
+			}
+		})
 	}
 }

@@ -88,7 +88,8 @@ func startLocalBackend(
 
 func streamBackendStdout(stdout io.Reader, emitLog func(string), onReady func(), onEOF func()) {
 	buf := make([]byte, STDIO_BUF_LEN)
-	slideBuf := make([]byte, STDIO_BUF_LEN*2)
+	keep := len(READY_SENTINEL) - 1
+	slideBuf := make([]byte, keep+STDIO_BUF_LEN)
 	slideLen := 0
 	ready := false
 	for {
@@ -96,14 +97,14 @@ func streamBackendStdout(stdout io.Reader, emitLog func(string), onReady func(),
 		if n > 0 {
 			emitLog(string(buf[:n]))
 			if !ready {
-				copy(slideBuf[slideLen:cap(slideBuf)], buf[:n])
+				copy(slideBuf[slideLen:], buf[:n])
 				slideLen += n
 				if bytes.Contains(slideBuf[:slideLen], []byte(READY_SENTINEL)) {
 					ready = true
 					onReady()
-				} else if slideLen > STDIO_BUF_LEN {
-					copy(slideBuf, slideBuf[slideLen-STDIO_BUF_LEN:slideLen])
-					slideLen -= STDIO_BUF_LEN
+				} else if slideLen > keep {
+					copy(slideBuf, slideBuf[slideLen-keep:slideLen])
+					slideLen = keep
 				}
 			}
 		}
