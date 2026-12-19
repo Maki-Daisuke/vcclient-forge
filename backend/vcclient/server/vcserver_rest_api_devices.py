@@ -3,7 +3,12 @@ from __future__ import annotations
 from fastapi import APIRouter, Query
 from pydantic import BaseModel
 
-from vcclient.device import DeviceConfig, get_device_catalog, recommend_compute_device, reload_device_catalog
+from vcclient.device import (
+    DeviceConfig,
+    get_device_catalog,
+    recommend_compute_device_and_chunk,
+    reload_device_catalog,
+)
 from vcclient.server.api_common import DomainApiError, DomainApiRoute, ensure_session_stopped
 from vcclient.voice_changer.audio_device_manager import (
     get_audio_input_devices,
@@ -23,10 +28,11 @@ class AudioDevicesResponse(BaseModel):
 
 
 class ComputeDeviceRecommendation(BaseModel):
-    """Recommended compute device returned without mutating persisted settings."""
+    """Recommended compute device and chunk duration returned without mutating persisted settings."""
 
     compute_device_id: int
     device: DeviceConfig
+    recommended_chunk_sec: float
 
 
 class RestAPIDevices:
@@ -79,9 +85,13 @@ class RestAPIDevices:
         with local.lifecycle_lock:
             ensure_session_stopped("Cannot run compute device auto-selection while a conversion session is active.")
             try:
-                device = recommend_compute_device()
+                device, recommended_chunk_sec = recommend_compute_device_and_chunk()
             except LookupError as exc:
                 raise DomainApiError(409, "model_not_found", str(exc)) from exc
             except RuntimeError as exc:
                 raise DomainApiError(500, "compute_auto_select_failed", str(exc)) from exc
-        return ComputeDeviceRecommendation(compute_device_id=device.id, device=device)
+        return ComputeDeviceRecommendation(
+            compute_device_id=device.id,
+            device=device,
+            recommended_chunk_sec=recommended_chunk_sec,
+        )

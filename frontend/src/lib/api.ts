@@ -56,6 +56,8 @@ function boolean(value: unknown): boolean | null {
 function parseSettingsFields(config: Record<string, unknown>): ConfigurationSnapshot {
   const mode = config.input_mode ?? null;
   if (mode !== null && mode !== 'server' && mode !== 'client') invalidResponse();
+  const defaultChunkSeconds = numeric(config.default_chunk_sec);
+  if (defaultChunkSeconds !== null && (defaultChunkSeconds < 0.05 || defaultChunkSeconds > 5)) invalidResponse();
   return {
     inputMode: mode,
     passThrough: null,
@@ -79,6 +81,7 @@ function parseSettingsFields(config: Record<string, unknown>): ConfigurationSnap
     lowPassCutoff: numeric(config.low_pass_filter_cutoff),
     noiseSuppressionEnabled: boolean(config.enable_noise_suppression),
     noiseGate: numeric(config.noise_gate),
+    defaultChunkSeconds,
     extraSeconds: numeric(config.extra_frame_sec),
     ioAnalysisEnabled: boolean(config.realtime_output_status_enabled),
     processAnalysisEnabled: boolean(config.realtime_process_status_enabled),
@@ -448,15 +451,18 @@ export async function loadAudioOutputRates(
 }
 
 export interface ComputeDevice { id: number; name: string }
+export interface ComputeDeviceRecommendation extends ComputeDevice { recommendedChunkSeconds: number }
 
-export async function autoSelectComputeDevice(signal: AbortSignal): Promise<ComputeDevice> {
+export async function autoSelectComputeDevice(signal: AbortSignal): Promise<ComputeDeviceRecommendation> {
   const response = object(await responseJson(await fetch('/api/devices/compute/auto-select', {
     method: 'POST', signal, cache: 'no-store',
   }), signal));
   const device = object(response.device);
+  const recommendedChunkSeconds = numeric(response.recommended_chunk_sec);
   if (!Number.isSafeInteger(response.compute_device_id) || (response.compute_device_id as number) < 0
-    || response.compute_device_id !== device.id || typeof device.name !== 'string' || !device.name.trim()) invalidResponse();
-  return { id: response.compute_device_id as number, name: device.name as string };
+    || response.compute_device_id !== device.id || typeof device.name !== 'string' || !device.name.trim()
+    || recommendedChunkSeconds === null || recommendedChunkSeconds < 0.05 || recommendedChunkSeconds > 5) invalidResponse();
+  return { id: response.compute_device_id as number, name: device.name as string, recommendedChunkSeconds };
 }
 
 export async function loadComputeDevices(signal: AbortSignal): Promise<ComputeDevice[]> {
@@ -484,6 +490,7 @@ const settingsEditFields: Partial<Record<keyof ConfigurationEdits, string>> = {
   outputDeviceRate: 'audio_output_device_sample_rate',
   monitorDeviceRate: 'audio_monitor_device_sample_rate',
   gpuDevice: 'compute_device_id',
+  defaultChunkSeconds: 'default_chunk_sec',
   inputDeviceExclusive: 'audio_input_wasapi_exclusive',
   outputDeviceExclusive: 'audio_output_wasapi_exclusive',
   monitorDeviceExclusive: 'audio_monitor_wasapi_exclusive',

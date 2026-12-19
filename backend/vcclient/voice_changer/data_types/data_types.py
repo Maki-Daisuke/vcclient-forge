@@ -93,10 +93,12 @@ class VoiceChangerConfiguration(BaseModel):
     enable_noise_suppression: bool = True
     noise_gate: float = -60
     extra_frame_sec: float = 0.5
+    default_chunk_sec: float | None = None
     gpu_device_id_int: int = Field(
         default=0,
         validation_alias=AliasChoices("gpu_device_id_int", "compute_device_id"),
     )
+    compute_device_key: str | None = None
     input_sample_rate: int = 48000
     output_sample_rate: int = 48000
     monitor_sample_rate: int = 48000

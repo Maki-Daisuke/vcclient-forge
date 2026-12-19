@@ -42,6 +42,7 @@ from .vc_pipeline import VCPipeline
 
 EMBEDDER_HOP_SAMPLES = 320
 FAISS_TUNING_REPETITIONS = 3
+WARMUP_ITERATIONS: int = 3
 MIN_FORMANT_SHIFT = -3.0
 MAX_FORMANT_SHIFT = 3.0
 
@@ -243,7 +244,8 @@ class RVCPipeline(VCPipeline):
                 chunk_sec,
                 sample_count,
             )
-            self.run(dummy_audio, real_crossfade_sec=real_crossfade_sec)
+            for _ in range(WARMUP_ITERATIONS):
+                self.run(dummy_audio, real_crossfade_sec=real_crossfade_sec)
             self._tune_faiss_threads(sample_count)
             logger.info("RVCPipeline warmup complete.")
         finally:

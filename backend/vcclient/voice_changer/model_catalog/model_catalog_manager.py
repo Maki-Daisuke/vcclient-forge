@@ -28,7 +28,13 @@ from vcclient.server.api_common import (
 
 from .. import voice_changer_const
 from ..data_types.slot_manager_data_types import RVCSlotInfo
-from ..settings_manager import clear_model_id_if_matches
+from ..settings_manager import (
+    clear_model_id_if_matches,
+    get_settings,
+    persist_auto_selected_compute_device,
+    persist_measured_default_chunk_sec,
+)
+from ..settings_manager import settings_manager as _settings_manager_mod
 from ..slot_manager.embedder_metadata import (
     VALID_EMBEDDER_SELECTIONS,
     VALID_EMBEDDERS,
@@ -710,11 +716,92 @@ def get_probe_slot_info(preferred_model_id: str | None = None) -> RVCSlotInfo | 
         candidate_ids = list(order)
         if preferred_model_id and preferred_model_id in entries:
             candidate_ids = [preferred_model_id] + [mid for mid in order if mid != preferred_model_id]
+        fallback_slot: RVCSlotInfo | None = None
         for model_id in candidate_ids:
             slot_info = _to_rvc_slot_info(*entries[model_id])
-            if slot_info is not None:
+            if slot_info is None:
+                continue
+            if slot_info.is_f0:
                 return slot_info
-        return None
+            if fallback_slot is None:
+                fallback_slot = slot_info
+        return fallback_slot
+
+
+def set_all_models_chunk_sec(chunk_sec: float) -> None:
+    """Update persisted `chunk_sec` across all catalog models and refresh the slot cache."""
+    if not math.isfinite(chunk_sec) or not (0.05 <= chunk_sec <= 5.0):
+        raise ValueError(f"chunk_sec must be between 0.05 and 5.0, got {chunk_sec}")
+    with _lock:
+        model_dir = _model_dir()
+        entries, _ = _scan_catalog_locked()
+        for stored, entry_dir in entries.values():
+            stored.chunk_sec = chunk_sec
+            _atomic_write_text(entry_dir / voice_changer_const.SLOT_PARAM_FILE, stored.dump_params_json())
+        _replace_slot_cache_locked(model_dir, entries)
+
+
+def _resolve_settings_device(compute_device_id: int) -> Any:
+    catalog = _settings_manager_mod.get_device_catalog()
+    if 0 <= compute_device_id < len(catalog):
+        return catalog[compute_device_id]
+    return catalog[0]
+
+
+def _resolve_imported_model_chunk_sec(
+    stored: StoredModelParams,
+    target_dir: Path,
+    *,
+    auto_benchmark_chunk: bool,
+    session_active: bool,
+) -> float:
+    current_settings, _ = get_settings()
+    if current_settings.default_chunk_sec is not None:
+        return current_settings.default_chunk_sec
+    if not auto_benchmark_chunk or session_active:
+        return stored.chunk_sec
+
+    probe_slot = _to_rvc_slot_info(stored, target_dir)
+    if probe_slot is None:
+        return stored.chunk_sec
+
+    from vcclient.device import FALLBACK_CHUNK_SEC, device_selector
+
+    if current_settings.compute_device_key is None:
+        try:
+            selected_device, measured_chunk = device_selector.recommend_compute_device_and_chunk(slot=probe_slot)
+        except Exception as exc:
+            logger.warning("Automatic compute device and chunk selection failed during model import: %s", exc)
+            persist_measured_default_chunk_sec(
+                _resolve_settings_device(current_settings.compute_device_id),
+                FALLBACK_CHUNK_SEC,
+            )
+            return stored.chunk_sec
+        persist_auto_selected_compute_device(selected_device, measured_chunk)
+        return measured_chunk
+
+    try:
+        measured_chunk = device_selector.measure_recommended_chunk_sec_for_device(
+            current_settings.compute_device_id,
+            slot=probe_slot,
+        )
+    except Exception as exc:
+        logger.warning(
+            "Chunk duration measurement failed for device %s during model import: %s",
+            current_settings.compute_device_id,
+            exc,
+        )
+        persist_measured_default_chunk_sec(
+            _resolve_settings_device(current_settings.compute_device_id),
+            FALLBACK_CHUNK_SEC,
+        )
+        return stored.chunk_sec
+
+    persist_measured_default_chunk_sec(
+        _resolve_settings_device(current_settings.compute_device_id),
+        measured_chunk,
+    )
+    return measured_chunk
 
 
 def create_model(
@@ -724,10 +811,15 @@ def create_model(
     index_path: Path | None = None,
     icon_path: Path | None = None,
     embedder: EmbedderSelection | None = None,
+    auto_benchmark_chunk: bool = True,
 ) -> tuple[Model, str]:
     normalized_name = name.strip()
     if not normalized_name:
         raise DomainApiError(422, "validation_error", "Model name must not be empty.")
+
+    from ..session_manager import is_session_starting_or_running
+
+    session_active = is_session_starting_or_running() if auto_benchmark_chunk else False
 
     with _lock:
         model_dir = _model_dir()
@@ -789,6 +881,12 @@ def create_model(
                 pitch_shift=estimated.pitch_shift,
                 index_ratio=estimated.index_ratio,
                 formant_shift=estimated.formant_shift,
+            )
+            stored.chunk_sec = _resolve_imported_model_chunk_sec(
+                stored,
+                target_dir,
+                auto_benchmark_chunk=auto_benchmark_chunk,
+                session_active=session_active,
             )
             _atomic_write_text(target_dir / voice_changer_const.SLOT_PARAM_FILE, stored.dump_params_json())
 

@@ -133,6 +133,7 @@ test('parseConfiguration rejects invalid setting types without coercing and maps
   expect(empty.settings.inputGain).toBeNull();
   expect(empty.settings.noiseGate).toBeNull();
   expect(empty.settings.highPassEnabled).toBeNull();
+  expect(empty.settings.defaultChunkSeconds).toBeNull();
 
   for (const [name, badPatch] of [
     ['string boolean', { enable_high_pass_filter: 'false' }],
@@ -140,6 +141,8 @@ test('parseConfiguration rejects invalid setting types without coercing and maps
     ['non-finite number', { noise_gate: Number.NaN }],
     ['unknown input_mode', { input_mode: 'hybrid' }],
     ['numeric model_id', { model_id: 42 }],
+    ['out-of-range default_chunk_sec', { default_chunk_sec: 0.01 }],
+    ['string default_chunk_sec', { default_chunk_sec: '0.2' }],
   ] as const) {
     expect(() => parseConfiguration({ ...configuration, ...badPatch }), name).toThrow(ApiError);
   }

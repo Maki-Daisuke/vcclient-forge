@@ -1,18 +1,38 @@
 from __future__ import annotations
 
 import gc
+import math
 import re
+import time
+from statistics import median
 from typing import TYPE_CHECKING
+
+import numpy as np
 
 from vcclient.logger import logger
 
 from .data_types import DeviceConfig
-from .device_manager import get_device_catalog
+from .device_manager import get_device, get_device_catalog
 
 if TYPE_CHECKING:
     from vcclient.voice_changer.data_types.data_types import VoiceChangerConfiguration
     from vcclient.voice_changer.data_types.slot_manager_data_types import RVCSlotInfo
     from vcclient.voice_changer.voice_change_manager.vc_pipelines.rvc_pipeline import RVCPipeline
+
+PROBE_CHUNK_SEC: float = 0.20
+FALLBACK_CHUNK_SEC: float = 0.50
+BENCHMARK_ITERATIONS: int = 3
+
+
+def select_recommended_chunk_sec(probe_elapsed_sec: float) -> float:
+    """Map median 0.20s-chunk inference time (seconds) to a safe default chunk duration preset."""
+    if probe_elapsed_sec <= 0.060:
+        return 0.15
+    if probe_elapsed_sec <= 0.080:
+        return 0.20
+    if probe_elapsed_sec <= 0.115:
+        return 0.35
+    return 0.50
 
 
 def _get_configuration() -> VoiceChangerConfiguration:
@@ -73,20 +93,56 @@ def _verify_device_sessions(pipeline: RVCPipeline, device: DeviceConfig) -> None
         session.disable_fallback()
 
 
-def _probe_first_working_device(conf: VoiceChangerConfiguration, slot: RVCSlotInfo) -> DeviceConfig:
-    """Test ranked compute devices against `slot` and return the first device whose pipeline warms up cleanly."""
+def _benchmark_pipeline_chunk_sec(
+    pipeline: RVCPipeline,
+    *,
+    chunk_sec: float = PROBE_CHUNK_SEC,
+    input_sample_rate: int = 16000,
+) -> float:
+    from vcclient.voice_changer.voice_changer_const import CROSSFADE_SEC
+
+    sample_count = max(1, int(round(chunk_sec * input_sample_rate)))
+    real_crossfade_sec = min(chunk_sec, CROSSFADE_SEC)
+    t = np.arange(sample_count, dtype=np.float32) / float(input_sample_rate)
+    dummy_audio = (0.1 * np.sin(2.0 * math.pi * 440.0 * t)).astype(np.float32)
+
+    durations: list[float] = []
+    try:
+        for _ in range(BENCHMARK_ITERATIONS):
+            start = time.perf_counter()
+            pipeline.run(dummy_audio, real_crossfade_sec=real_crossfade_sec)
+            durations.append(time.perf_counter() - start)
+    finally:
+        pipeline.reset_buffers()
+
+    median_sec = float(median(durations))
+    recommended = select_recommended_chunk_sec(median_sec)
+    logger.info(
+        "Chunk benchmark completed (probe_chunk_sec=%.2f, median_ms=%.1f, recommended_chunk_sec=%.2f)",
+        chunk_sec,
+        median_sec * 1000.0,
+        recommended,
+    )
+    return recommended
+
+
+def _probe_first_working_device(conf: VoiceChangerConfiguration, slot: RVCSlotInfo) -> tuple[DeviceConfig, float]:
+    """Test ranked compute devices against `slot` and return `(device, recommended_chunk_sec)`."""
+    from vcclient.voice_changer.data_types.slot_manager_data_types import RVCSlotInfo
     from vcclient.voice_changer.voice_change_manager.vc_pipelines.rvc_pipeline import RVCPipeline
 
+    probe_slot = slot.model_copy(update={"chunk_sec": PROBE_CHUNK_SEC}) if isinstance(slot, RVCSlotInfo) else slot
     for device in _initial_device_candidates(get_device_catalog()):
         conf.gpu_device_id_int = device.id
         print(f"Testing inference device: {device.name}", flush=True)
         pipeline: RVCPipeline | None = None
         try:
-            pipeline = RVCPipeline(slot)
+            pipeline = RVCPipeline(probe_slot)
             _verify_device_sessions(pipeline, device)
             pipeline.warmup()
             _verify_device_sessions(pipeline, device)
-            return device
+            recommended_chunk_sec = _benchmark_pipeline_chunk_sec(pipeline)
+            return (device, recommended_chunk_sec)
         except Exception as e:
             logger.warning("Initial device test failed for %s: %s", device.canonical_id, e, exc_info=True)
             print(f"Inference device test failed: {device.name}", flush=True)
@@ -99,19 +155,59 @@ def _probe_first_working_device(conf: VoiceChangerConfiguration, slot: RVCSlotIn
     raise RuntimeError("No inference device passed the initial pipeline test; see vcclient.log for details.")
 
 
-def recommend_compute_device() -> DeviceConfig:
-    """Probe available compute devices against a valid model and return the recommended device without persisting."""
+def recommend_compute_device_and_chunk(slot: RVCSlotInfo | None = None) -> tuple[DeviceConfig, float]:
+    """Probe available compute devices against a valid model and return `(device, recommended_chunk_sec)`."""
     conf = _get_configuration()
-    slot = _get_probe_slot(conf.model_id)
-    if slot is None:
+    target_slot = slot if slot is not None else _get_probe_slot(conf.model_id)
+    if target_slot is None:
         raise LookupError("No valid RVC model is available for compute device auto-selection.")
 
     original_device_id = conf.gpu_device_id_int
     try:
-        device = _probe_first_working_device(conf, slot)
+        device, recommended_chunk_sec = _probe_first_working_device(conf, target_slot)
     finally:
         conf.gpu_device_id_int = original_device_id
 
-    logger.info("Recommended compute device selected: %s", device.canonical_id)
-    print(f"Inference device selected: {device.name}", flush=True)
-    return device
+    logger.info(
+        "Recommended compute device selected: %s (recommended_chunk_sec=%.2f)",
+        device.canonical_id,
+        recommended_chunk_sec,
+    )
+    print(f"Inference device selected: {device.name} (recommended chunk: {recommended_chunk_sec:.2f}s)", flush=True)
+    return (device, recommended_chunk_sec)
+
+
+def recommend_compute_device() -> DeviceConfig:
+    """Probe available compute devices against a valid model and return the recommended device without persisting."""
+    return recommend_compute_device_and_chunk()[0]
+
+
+def measure_recommended_chunk_sec_for_device(
+    device: DeviceConfig | int,
+    slot: RVCSlotInfo | None = None,
+) -> float:
+    """Measure and return the recommended chunk duration on a specific compute device."""
+    from vcclient.voice_changer.data_types.slot_manager_data_types import RVCSlotInfo
+    from vcclient.voice_changer.voice_change_manager.vc_pipelines.rvc_pipeline import RVCPipeline
+
+    target_device = get_device(device) if isinstance(device, int) else device
+    conf = _get_configuration()
+    target_slot = slot if slot is not None else _get_probe_slot(conf.model_id)
+    if target_slot is None:
+        raise LookupError("No valid RVC model is available for chunk duration measurement.")
+
+    probe_slot = (
+        target_slot.model_copy(update={"chunk_sec": PROBE_CHUNK_SEC})
+        if isinstance(target_slot, RVCSlotInfo)
+        else target_slot
+    )
+    pipeline: RVCPipeline | None = None
+    try:
+        pipeline = RVCPipeline(probe_slot, device=target_device)
+        _verify_device_sessions(pipeline, target_device)
+        pipeline.warmup()
+        _verify_device_sessions(pipeline, target_device)
+        return _benchmark_pipeline_chunk_sec(pipeline)
+    finally:
+        pipeline = None
+        gc.collect()

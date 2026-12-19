@@ -154,6 +154,7 @@ def download_initial_samples(callback: Callable[[list[SampleDownloadStatus]], No
                 model_path=model_path,
                 index_path=None,
                 icon_path=icon_path,
+                auto_benchmark_chunk=False,
             )
             if first_model_id is None:
                 first_model_id = created.id

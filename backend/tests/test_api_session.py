@@ -119,7 +119,11 @@ class _DummyPipeline(VCPipeline):
 
 
 @pytest.fixture
-def session_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generator[tuple[TestClient, str, str], None, None]:
+def session_env(
+    synthetic_rvc_modules: object,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Generator[tuple[TestClient, str, str], None, None]:
     model_dir = tmp_path / "model_dir"
     model_dir.mkdir(parents=True, exist_ok=True)
     config_file = tmp_path / "vc_conf.json"
@@ -155,6 +159,7 @@ def session_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generator[tu
         lambda: devices,
     )
     monkeypatch.setattr(vcserver_rest_api_devices, "get_device_catalog", lambda: devices)
+    monkeypatch.setattr("vcclient.device.device_selector.get_device_catalog", lambda: devices)
 
     in_dev = AudioDevice(
         kind="audioinput", index=1, name="Mic", host_api="WASAPI", default_samplerate=48000, max_input_channels=2

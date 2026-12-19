@@ -51,6 +51,7 @@ const stagedKeys: (keyof ConfigurationEdits)[] = [
   'outputDeviceExclusive',
   'monitorDeviceExclusive',
   'gpuDevice',
+  'defaultChunkSeconds',
   'extraSeconds',
 ];
 
@@ -223,7 +224,7 @@ export class NativeSession {
     if (!persisted) return null;
     const sessionSnap = this.sessionState?.status !== 'stopped' ? this.sessionState?.snapshot : null;
     const base: ConfigurationSnapshot = sessionSnap
-      ? { ...persisted, ...sessionSnap }
+      ? { ...persisted, ...sessionSnap, defaultChunkSeconds: persisted.defaultChunkSeconds }
       : { ...persisted, passThrough: false, recording: false };
     return {
       ...base,
@@ -694,7 +695,7 @@ export class NativeSession {
     if (!this.canConfigure || !this.settings?.inputMode || this.settings.gpuDevice === null
       || devices.status !== 'ready' || !Number.isSafeInteger(id) || !devices.devices.some(device => device.id === id)
       || id === this.settings.gpuDevice) return;
-    this.edit({ gpuDevice: id }, true);
+    this.edit({ gpuDevice: id, defaultChunkSeconds: null }, true);
   }
 
   async autoSelectComputeDevice() {
@@ -706,7 +707,10 @@ export class NativeSession {
       if (this.disposed) return;
       const state = this.catalog.computeDeviceState;
       if (state.status !== 'ready' || !state.devices.some(item => item.id === device.id)) throw new ApiError('invalid_response');
-      this.edit({ gpuDevice: device.id }, true);
+      this.edit({ gpuDevice: device.id, defaultChunkSeconds: device.recommendedChunkSeconds }, true);
+      if (this.currentModel?.status === 'ready' && this.currentModel.settings) {
+        this.stageModel(this.currentModel.id, { chunkSeconds: device.recommendedChunkSeconds });
+      }
     } catch (error) {
       if (!this.disposed) this.computeSelectError = this.apiError(error);
     } finally {
