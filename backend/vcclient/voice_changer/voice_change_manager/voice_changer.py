@@ -118,6 +118,10 @@ class VoiceChanger(EventEmitter):
         self._passthrough_gate_active = False
         self._passthrough_gate_open = True
         self._passthrough_gate_below_samples = 0
+        self.waveform_rest = np.array([], dtype=np.float32)
+        self.convert_chunk_bulk_queue_in = Queue()
+        self.convert_chunk_bulk_queue_out = Queue()
+        self.convert_chunk_bulk_queue_monitor = Queue()
 
     def _require_pipeline(self) -> VCPipeline:
         if self.vc_pipeline is None:
@@ -519,7 +523,7 @@ class VoiceChanger(EventEmitter):
     _bulk_in_len: int = 0
     _bulk_chunk_pool: tuple[np.ndarray, ...] | None = None
     _bulk_chunk_pool_idx: int = 0
-    convert_chunk_bulk_queue_in: Queue[np.ndarray] = Queue()
+    convert_chunk_bulk_queue_in: Queue[np.ndarray | None] = Queue()
     convert_chunk_bulk_queue_out: Queue[np.ndarray] = Queue()
     convert_chunk_bulk_queue_monitor: Queue[np.ndarray] = Queue()
 
@@ -576,8 +580,11 @@ class VoiceChanger(EventEmitter):
             return None
         self.vc_info.bulk_process_start_flag = False
         if self.bulk_process is not None and self.bulk_process.is_alive():
+            self.convert_chunk_bulk_queue_in.put_nowait(None)
             self.bulk_process.join()
-            return None
+        self.convert_chunk_bulk_queue_in = Queue()
+        self.convert_chunk_bulk_queue_out = Queue()
+        self.convert_chunk_bulk_queue_monitor = Queue()
 
     def convert_chunk_bulk(self, waveform: np.ndarray) -> tuple[np.ndarray | None, np.ndarray | None]:
         try:
@@ -663,6 +670,8 @@ class VoiceChanger(EventEmitter):
                         self.convert_chunk_bulk_queue_monitor = Queue()
                         return None
                     w = self.convert_chunk_bulk_queue_in.get(timeout=0.5)
+                    if w is None or self.vc_info.bulk_process_start_flag is False:
+                        continue
                     converted, converted_for_monitor = self.convert_chunk(w)
                     silence_delay_samples = round(self.input_sample_rate * SILENCE_SKIP_DELAY_SEC)
                     if np.any(converted):
