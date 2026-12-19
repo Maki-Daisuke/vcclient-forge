@@ -33,28 +33,40 @@ REGISTERED_MODULES: list[ModuleInfo] = [
     ModuleInfo(
         id="contentvec-f.onnx",
         display_name="contentvec-f.onnx",
-        url="https://huggingface.co/wok000/vcclient_modules/resolve/main/contentvec/contentvec-f.onnx",
+        urls=[
+            "https://huggingface.co/wok000/vcclient_modules/resolve/main/contentvec/contentvec-f.onnx",
+            "https://www.modelscope.cn/models/HelloWorldCoder/VCC-Forged-RVC-Models/resolve/master/Runtime/contentvec/contentvec-f.onnx",
+        ],
         save_to=ModuleDir / Path("contentvec/contentvec-f.onnx"),
         hash="4b31ed3d95a568fab7952de923ff7f7d3d17128ea6fce69f665509d24c3156db",
     ),
     ModuleInfo(
         id="rinna_hubert_base-f.onnx",
         display_name="rinna_hubert_base-f.onnx",
-        url="https://huggingface.co/wok000/vcclient_modules/resolve/main/rinna_hubert/rinna_hubert_base-f.onnx",
+        urls=[
+            "https://huggingface.co/wok000/vcclient_modules/resolve/main/rinna_hubert/rinna_hubert_base-f.onnx",
+            "https://www.modelscope.cn/models/HelloWorldCoder/VCC-Forged-RVC-Models/resolve/master/Runtime/rinna_hubert/rinna_hubert_base-f.onnx",
+        ],
         save_to=ModuleDir / Path("rinna_hubert/rinna_hubert_base-f.onnx"),
         hash="d00e262757fa1550faac53fa6140dad16ca75603a36ecfead468920a9f744a16",
     ),
     ModuleInfo(
         id="rmvpe_20231006.onnx",
         display_name="rmvpe_20231006.onnx",
-        url="https://huggingface.co/wok000/vcclient_modules/resolve/main/rmvpe/rmvpe_20231006.onnx",
+        urls=[
+            "https://huggingface.co/wok000/vcclient_modules/resolve/main/rmvpe/rmvpe_20231006.onnx",
+            "https://www.modelscope.cn/models/HelloWorldCoder/VCC-Forged-RVC-Models/resolve/master/Runtime/rmvpe/rmvpe_20231006.onnx",
+        ],
         save_to=ModuleDir / Path("rmvpe/rmvpe_20231006.onnx"),
         hash="84f0586308e36157f75b77c8591bf636d6719c0c4ba95f8faf3df479e7566219",
     ),
     ModuleInfo(
         id="fcpe.onnx",
         display_name="fcpe.onnx",
-        url="https://huggingface.co/gzivdo/fcpe-onnx/resolve/main/fcpe.onnx",
+        urls=[
+            "https://huggingface.co/gzivdo/fcpe-onnx/resolve/main/fcpe.onnx",
+            "https://www.modelscope.cn/models/HelloWorldCoder/VCC-Forged-RVC-Models/resolve/master/Runtime/fcpe/fcpe.onnx",
+        ],
         save_to=ModuleDir / Path("fcpe/fcpe.onnx"),
         hash="b7e4f3871b10641869b7ac5a2d56ed94deb37552c0336d77e17ad6e66760adf0",
     ),
@@ -127,39 +139,72 @@ def is_rvc_ready() -> bool:
     return True
 
 
+def _download_from_url(target_module: ModuleInfo, url: str, callback: ModuleDownloadCallback) -> None:
+    with requests.get(url, stream=True, allow_redirects=True, timeout=(10.0, 60.0)) as req:
+        req.raise_for_status()
+        content_length_header = req.headers.get("content-length")
+        content_length = int(content_length_header) if content_length_header is not None else 1073741824
+        chunk_size = 1048576
+        chunk_num = max(1, math.ceil(content_length / chunk_size))
+        progress = 0.0
+        chunk_index = 0
+
+        with open(target_module.save_to, "wb") as f:
+            for chunk in req.iter_content(chunk_size=chunk_size):
+                if not chunk:
+                    continue
+                f.write(chunk)
+                chunk_index += 1
+                progress = min(1, round(chunk_index / chunk_num, 2))
+                callback(ModuleDownloadStatus(id=target_module.id, status="processing", progress=progress))
+
+    callback(ModuleDownloadStatus(id=target_module.id, status="validating", progress=progress))
+
+    if not _check_hash(target_module.id):
+        target_module.save_to.unlink(missing_ok=True)
+        raise RuntimeError(f"Hash validation failed for module: {target_module.id}")
+
+
 def _download(target_module: ModuleInfo, callback: ModuleDownloadCallback) -> None:
     target_module.save_to.parent.mkdir(parents=True, exist_ok=True)
-    req = requests.get(target_module.url, stream=True, allow_redirects=True, timeout=(10.0, 60.0))
-    content_length_header = req.headers.get("content-length")
-    content_length = int(content_length_header) if content_length_header is not None else 1073741824
-    chunk_size = 1048576
-    chunk_num = math.ceil(content_length / chunk_size)
-
-    try:
-        with open(target_module.save_to, "wb") as f:
-            for i, chunk in enumerate(req.iter_content(chunk_size=chunk_size)):
-                f.write(chunk)
-                callback(
-                    ModuleDownloadStatus(
-                        id=target_module.id, status="processing", progress=min(1, round((i + 1) / chunk_num, 2))
-                    )
-                )
-
+    urls = [u for u in target_module.urls if u]
+    if not urls:
+        logger.error("No download URL configured for module: %s", target_module.id)
         callback(
             ModuleDownloadStatus(
-                id=target_module.id, status="validating", progress=min(1, round((i + 1) / chunk_num, 2))
+                id=target_module.id,
+                status="error",
+                progress=1,
+                error_message=f"No download URL configured for module: {target_module.id}",
             )
         )
+        return
 
-        if not _check_hash(target_module.id):
-            if target_module.save_to.exists():
-                target_module.save_to.unlink(missing_ok=True)
-            raise RuntimeError(f"Hash validation failed for module: {target_module.id}")
-    except Exception as e:
-        if target_module.save_to.exists():
+    last_error: Exception | None = None
+    for attempt, url in enumerate(urls):
+        if attempt > 0:
+            callback(ModuleDownloadStatus(id=target_module.id, status="processing", progress=0))
+        try:
+            _download_from_url(target_module, url, callback)
+            last_error = None
+            break
+        except Exception as e:
             target_module.save_to.unlink(missing_ok=True)
-        logger.error("Downloading error: %s, %s", target_module.id, e)
-        callback(ModuleDownloadStatus(id=target_module.id, status="error", progress=1, error_message=str(e)))
+            last_error = e
+            if attempt + 1 < len(urls):
+                logger.warning(
+                    "Download attempt %d/%d failed for %s from %s (%s); trying next mirror.",
+                    attempt + 1,
+                    len(urls),
+                    target_module.id,
+                    url,
+                    e,
+                )
+            else:
+                logger.error("Downloading error: %s, %s", target_module.id, e)
+
+    if last_error is not None:
+        callback(ModuleDownloadStatus(id=target_module.id, status="error", progress=1, error_message=str(last_error)))
         return
 
     logger.info("Downloading completed: %s", target_module.id)

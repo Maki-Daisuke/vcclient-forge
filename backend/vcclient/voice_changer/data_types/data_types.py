@@ -117,7 +117,7 @@ class GPUInfo(BaseModel):
 class ModuleInfo(BaseModel):
     id: str
     display_name: str
-    url: str
+    urls: list[str] = Field(min_length=1)
     save_to: Path
     hash: str
 
