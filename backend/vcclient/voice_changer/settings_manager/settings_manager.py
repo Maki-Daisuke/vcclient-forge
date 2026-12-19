@@ -49,12 +49,12 @@ class UserSettings(BaseModel):
         default=1.0,
         validation_alias=AliasChoices("output_gain", "audio_output_device_gain"),
     )
-    enable_high_pass_filter: bool = True
+    enable_high_pass_filter: bool = False
     high_pass_filter_cutoff: float = 100.0
-    enable_low_pass_filter: bool = True
+    enable_low_pass_filter: bool = False
     low_pass_filter_cutoff: float = 12000.0
     enable_noise_suppression: bool = True
-    noise_gate: float = -35.0
+    noise_gate: float = -60.0
     enable_performance_monitor: bool = True
     realtime_process_status_enabled: bool = True
     realtime_output_status_enabled: bool = True

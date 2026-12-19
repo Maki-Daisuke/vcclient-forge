@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -14,8 +14,10 @@ from vcclient.server.vcserver_rest_api import get_rest_api
 from vcclient.voice_changer import voice_changer_const
 from vcclient.voice_changer.configuration_manager import configuration_manager as configuration_manager_mod
 from vcclient.voice_changer.configuration_manager.configuration_manager import ConfigurationManager
+from vcclient.voice_changer.data_types.data_types import VoiceChangerConfiguration
 from vcclient.voice_changer.data_types.slot_manager_data_types import RVCSlotInfo
 from vcclient.voice_changer.model_catalog import model_catalog_manager, sanitize_model_dirname
+from vcclient.voice_changer.session_manager.data_types import SessionSnapshot
 from vcclient.voice_changer.settings_manager import settings_manager
 from vcclient.voice_changer.voice_change_manager.voice_changer import VoiceChanger
 
@@ -1473,3 +1475,41 @@ def test_unreadable_onnx_keeps_entry_eligible_for_migration_until_file_restored(
     finally:
         model_catalog_manager._cached_model_dir = None
         model_catalog_manager._cached_slot_infos = {}
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        VoiceChangerConfiguration,
+        settings_manager.UserSettings,
+        lambda: SessionSnapshot(model_id="m1"),
+    ],
+    ids=["VoiceChangerConfiguration", "UserSettings", "SessionSnapshot"],
+)
+def test_default_noise_and_filter_settings(
+    factory: Callable[[], VoiceChangerConfiguration | settings_manager.UserSettings | SessionSnapshot],
+) -> None:
+    instance = factory()
+    assert instance.enable_noise_suppression is True
+    assert instance.noise_gate == -60.0
+    assert instance.enable_high_pass_filter is False
+    assert instance.high_pass_filter_cutoff == 100.0
+    assert instance.enable_low_pass_filter is False
+    assert instance.low_pass_filter_cutoff == 12000.0
+
+
+def test_default_settings_allow_low_sample_rate_server_input_without_lpf_nyquist_error(
+    domain_env: tuple[TestClient, Path, Path],
+) -> None:
+    client, _, _ = domain_env
+    initial = client.get("/api/settings").json()
+    assert initial["enable_noise_suppression"] is True
+    assert initial["noise_gate"] == -60.0
+    assert initial["enable_high_pass_filter"] is False
+    assert initial["enable_low_pass_filter"] is False
+
+    res = client.put(
+        "/api/settings",
+        json={**initial, "input_mode": "server", "audio_input_device_sample_rate": 16000},
+    )
+    assert res.status_code == 200

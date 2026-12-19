@@ -66,9 +66,9 @@ class VoiceChangerConfiguration(BaseModel):
     pass_through: bool = False
     recording_started: bool = False
     enable_performance_monitor: bool = True
-    enable_high_pass_filter: bool = True
+    enable_high_pass_filter: bool = False
     high_pass_filter_cutoff: float = 100
-    enable_low_pass_filter: bool = True
+    enable_low_pass_filter: bool = False
     low_pass_filter_cutoff: float = 12000
     audio_input_device_index: int = -1
     audio_input_device_channel: int = Field(default=1, ge=1)
@@ -91,7 +91,7 @@ class VoiceChangerConfiguration(BaseModel):
     realtime_process_status_enabled: bool = True
     realtime_output_status_enabled: bool = True
     enable_noise_suppression: bool = True
-    noise_gate: float = -35
+    noise_gate: float = -60
     extra_frame_sec: float = 0.5
     gpu_device_id_int: int = Field(
         default=0,
