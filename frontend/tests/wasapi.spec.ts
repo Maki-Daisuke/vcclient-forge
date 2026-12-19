@@ -25,6 +25,7 @@ test('uses the same label and alignment for all three sample rate selectors', as
 });
 
 test('keeps input format choices stable during session polling', async ({ page }) => {
+  await page.clock.install();
   await mockSession(page);
   const formatRequests: string[] = [];
   page.on('request', request => {
@@ -40,8 +41,11 @@ test('keeps input format choices stable during session polling', async ({ page }
   await rate.focus();
   const waitForSessionPoll = () => page.waitForResponse(response =>
     new URL(response.url()).pathname === '/api/session' && response.request().method() === 'GET');
-  await waitForSessionPoll();
-  await waitForSessionPoll();
+  for (let pollCount = 0; pollCount < 2; pollCount++) {
+    const polled = waitForSessionPoll();
+    await page.clock.fastForward(2_100);
+    await polled;
+  }
 
   expect(formatRequests).toHaveLength(1);
   await expect(rate).toBeFocused();

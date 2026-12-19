@@ -339,13 +339,19 @@ export class ClientAudio {
       const capture = new AudioWorkletNode(context, 'audio-capture');
       this.capture = capture;
       capture.port.onmessage = event => {
-        if (
-          generation === this.generation
-          && socket.readyState === WebSocket.OPEN
-          && event.data instanceof Float32Array
-          && event.data.buffer instanceof ArrayBuffer
-        ) {
-          socket.send(new Float32Array(event.data.buffer, event.data.byteOffset, event.data.length));
+        if (generation !== this.generation) return;
+        const chunk = event.data;
+        if (!(chunk instanceof Float32Array) || !(chunk.buffer instanceof ArrayBuffer)) return;
+        const { buffer } = chunk;
+        if (socket.readyState === WebSocket.OPEN) {
+          if (chunk.byteOffset === 0 && chunk.byteLength === buffer.byteLength) {
+            socket.send(buffer);
+          } else {
+            socket.send(new Float32Array(buffer, chunk.byteOffset, chunk.length));
+          }
+        }
+        if (buffer.byteLength > 0) {
+          capture.port.postMessage(chunk, [buffer]);
         }
       };
       context.createMediaStreamSource(stream).connect(inputGainNode);
@@ -365,8 +371,12 @@ export class ClientAudio {
 
   stop() {
     ++this.generation;
-    this.capture?.disconnect();
-    this.capture = null;
+    if (this.capture) {
+      this.capture.port.onmessage = null;
+      this.capture.port.close();
+      this.capture.disconnect();
+      this.capture = null;
+    }
     this.inputGainNode?.disconnect();
     this.inputGainNode = null;
     this.stopPlayback(this.outputPlayback);

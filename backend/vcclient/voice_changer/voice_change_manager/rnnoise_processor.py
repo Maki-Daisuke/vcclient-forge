@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import ctypes
 import importlib.util
+import math
 import platform
 import sys
 import threading
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import samplerate as sr
@@ -80,11 +82,19 @@ def _get_rnnoise_lib() -> ctypes.CDLL:
         return lib
 
 
-def _process_frames_in_place(lib: ctypes.CDLL, state: int, buf: np.ndarray, frame_count: int) -> None:
-    base_addr = buf.ctypes.data
-    step_bytes = RNNOISE_FRAME_SIZE * _FLOAT_SIZE
+def _sanitize_nonfinite_1d(buf: np.ndarray) -> None:
+    if buf.size > 0 and not math.isfinite(float(np.dot(buf, buf))):
+        np.nan_to_num(buf, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+
+
+def _process_frames_in_place(
+    lib: ctypes.CDLL,
+    state: int,
+    ptrs: tuple[Any, ...],
+    frame_count: int,
+) -> None:
     for idx in range(frame_count):
-        ptr = ctypes.cast(base_addr + idx * step_bytes, _FLOAT_PTR)
+        ptr = ptrs[idx]
         lib.rnnoise_process_frame(state, ptr, ptr)
 
 
@@ -97,10 +107,49 @@ class RnnoiseProcessor:
         self._last_sample_rate: int | None = None
         self._cushioned: bool = False
         self._resample_primed: bool = False
-        self._in_fifo: np.ndarray = np.empty(0, dtype=np.float32)
-        self._out_fifo: np.ndarray = np.empty(0, dtype=np.float32)
+        self._work_buf: np.ndarray = np.empty(0, dtype=np.float32)
+        self._work_ptrs: tuple[Any, ...] = ()
+        self._out_view_buf: np.ndarray = np.empty(0, dtype=np.float32)
+        self._resample_in_buf: np.ndarray = np.empty(0, dtype=np.float32)
+        self._in_fifo_buf: np.ndarray = np.empty(0, dtype=np.float32)
+        self._in_start: int = 0
+        self._in_end: int = 0
+        self._out_fifo_buf: np.ndarray = np.empty(0, dtype=np.float32)
+        self._out_start: int = 0
+        self._out_end: int = 0
         self._resampler_to_48k: sr.Resampler | None = None
         self._resampler_from_48k: sr.Resampler | None = None
+
+    def _ensure_work_buf_locked(self, min_samples: int) -> np.ndarray:
+        if self._work_buf.shape[0] < min_samples:
+            frames = (max(min_samples, 24000) + RNNOISE_FRAME_SIZE - 1) // RNNOISE_FRAME_SIZE
+            cap = frames * RNNOISE_FRAME_SIZE
+            buf = np.empty(cap, dtype=np.float32)
+            base_addr = buf.ctypes.data
+            step_bytes = RNNOISE_FRAME_SIZE * _FLOAT_SIZE
+            self._work_ptrs = tuple(ctypes.cast(base_addr + idx * step_bytes, _FLOAT_PTR) for idx in range(frames))
+            self._work_buf = buf
+        return self._work_buf
+
+    @staticmethod
+    def _ensure_fifo_space(
+        buf: np.ndarray,
+        start: int,
+        end: int,
+        add_len: int,
+    ) -> tuple[np.ndarray, int, int]:
+        if end + add_len <= buf.shape[0]:
+            return buf, start, end
+        active = end - start
+        if active + add_len <= buf.shape[0]:
+            if active > 0:
+                buf[:active] = buf[start:end]
+            return buf, 0, active
+        new_cap = max(buf.shape[0] * 2, (active + add_len) * 2, RNNOISE_FRAME_SIZE * 8)
+        new_buf = np.empty(new_cap, dtype=np.float32)
+        if active > 0:
+            new_buf[:active] = buf[start:end]
+        return new_buf, 0, active
 
     def _ensure_state_locked(self) -> tuple[ctypes.CDLL, int]:
         lib = _get_rnnoise_lib()
@@ -118,8 +167,10 @@ class RnnoiseProcessor:
         self._last_sample_rate = None
         self._cushioned = False
         self._resample_primed = False
-        self._in_fifo = np.empty(0, dtype=np.float32)
-        self._out_fifo = np.empty(0, dtype=np.float32)
+        self._in_start = 0
+        self._in_end = 0
+        self._out_start = 0
+        self._out_end = 0
         self._resampler_to_48k = None
         self._resampler_from_48k = None
 
@@ -145,38 +196,81 @@ class RnnoiseProcessor:
         except Exception:
             pass
 
-    def _process_48k_locked(self, lib: ctypes.CDLL, state: int, samples_48k: np.ndarray) -> np.ndarray:
+    def _process_48k_locked(
+        self,
+        lib: ctypes.CDLL,
+        state: int,
+        samples_48k: np.ndarray,
+        *,
+        sanitize: bool,
+        copy_output: bool,
+    ) -> np.ndarray:
         n = int(samples_48k.shape[0])
         if n == 0:
             return np.empty(0, dtype=np.float32)
 
         if not self._cushioned and n % RNNOISE_FRAME_SIZE == 0:
-            buf = np.ascontiguousarray(samples_48k * _PCM_SCALE, dtype=np.float32)
-            _process_frames_in_place(lib, state, buf, n // RNNOISE_FRAME_SIZE)
+            buf = self._ensure_work_buf_locked(n)[:n]
+            np.copyto(buf, samples_48k, casting="unsafe")
+            if sanitize:
+                _sanitize_nonfinite_1d(buf)
+            buf *= _PCM_SCALE
+            _process_frames_in_place(lib, state, self._work_ptrs, n // RNNOISE_FRAME_SIZE)
             buf *= _INV_PCM_SCALE
-            return buf
+            return buf.copy() if copy_output else buf
 
         if not self._cushioned:
-            self._in_fifo = np.zeros(RNNOISE_FRAME_SIZE, dtype=np.float32)
+            self._in_fifo_buf, self._in_start, self._in_end = self._ensure_fifo_space(
+                self._in_fifo_buf, 0, 0, RNNOISE_FRAME_SIZE + n
+            )
+            self._in_fifo_buf[:RNNOISE_FRAME_SIZE].fill(0.0)
+            self._in_end = RNNOISE_FRAME_SIZE
             self._cushioned = True
 
-        scaled = np.ascontiguousarray(samples_48k * _PCM_SCALE, dtype=np.float32)
-        self._in_fifo = np.concatenate((self._in_fifo, scaled)) if self._in_fifo.size else scaled
-        frame_count = int(self._in_fifo.shape[0]) // RNNOISE_FRAME_SIZE
+        self._in_fifo_buf, self._in_start, self._in_end = self._ensure_fifo_space(
+            self._in_fifo_buf, self._in_start, self._in_end, n
+        )
+        dst_in = self._in_fifo_buf[self._in_end : self._in_end + n]
+        np.copyto(dst_in, samples_48k, casting="unsafe")
+        if sanitize:
+            _sanitize_nonfinite_1d(dst_in)
+        dst_in *= _PCM_SCALE
+        self._in_end += n
+
+        avail_in = self._in_end - self._in_start
+        frame_count = avail_in // RNNOISE_FRAME_SIZE
         if frame_count > 0:
             full_len = frame_count * RNNOISE_FRAME_SIZE
-            work = np.ascontiguousarray(self._in_fifo[:full_len], dtype=np.float32)
-            self._in_fifo = self._in_fifo[full_len:].copy()
-            _process_frames_in_place(lib, state, work, frame_count)
+            work = self._ensure_work_buf_locked(full_len)[:full_len]
+            np.copyto(work, self._in_fifo_buf[self._in_start : self._in_start + full_len])
+            self._in_start += full_len
+            if self._in_start == self._in_end:
+                self._in_start = 0
+                self._in_end = 0
+            _process_frames_in_place(lib, state, self._work_ptrs, frame_count)
             work *= _INV_PCM_SCALE
-            self._out_fifo = np.concatenate((self._out_fifo, work)) if self._out_fifo.size else work
+            self._out_fifo_buf, self._out_start, self._out_end = self._ensure_fifo_space(
+                self._out_fifo_buf, self._out_start, self._out_end, full_len
+            )
+            np.copyto(self._out_fifo_buf[self._out_end : self._out_end + full_len], work)
+            self._out_end += full_len
 
-        assert self._out_fifo.shape[0] >= n, "RNNoise cushioned FIFO invariant violated"
-        out = self._out_fifo[:n].copy()
-        self._out_fifo = self._out_fifo[n:].copy()
+        assert self._out_end - self._out_start >= n, "RNNoise cushioned FIFO invariant violated"
+        src_out = self._out_fifo_buf[self._out_start : self._out_start + n]
+        if copy_output:
+            out = src_out.copy()
+        else:
+            if self._out_view_buf.shape[0] < n:
+                self._out_view_buf = np.empty(max(n, 24000), dtype=np.float32)
+            out = self._out_view_buf[:n]
+            np.copyto(out, src_out)
+        self._out_start += n
+        if self._out_start == self._out_end:
+            self._out_start = 0
+            self._out_end = 0
         return out
 
-    def process(self, waveform: np.ndarray, sample_rate: int) -> np.ndarray:
+    def process(self, waveform: np.ndarray, sample_rate: int, *, copy_output: bool = True) -> np.ndarray:
         """Denoise a 1D mono audio chunk at `sample_rate` and return float32 audio."""
         if waveform.ndim != 1:
             raise ValueError(f"RNNoise expects a 1D mono waveform, got shape {waveform.shape}")
@@ -185,14 +279,6 @@ class RnnoiseProcessor:
         if waveform.size == 0:
             return np.empty(0, dtype=np.float32)
 
-        samples = np.nan_to_num(
-            np.asarray(waveform, dtype=np.float32),
-            copy=True,
-            nan=0.0,
-            posinf=0.0,
-            neginf=0.0,
-        )
-
         with self._lock:
             if self._last_sample_rate is not None and self._last_sample_rate != sample_rate:
                 self._reset_locked()
@@ -200,7 +286,14 @@ class RnnoiseProcessor:
             lib, state = self._ensure_state_locked()
 
             if sample_rate == RNNOISE_SAMPLE_RATE:
-                return self._process_48k_locked(lib, state, samples)
+                return self._process_48k_locked(lib, state, waveform, sanitize=True, copy_output=copy_output)
+
+            n = waveform.shape[0]
+            if self._resample_in_buf.shape[0] < n:
+                self._resample_in_buf = np.empty(max(n, 24000), dtype=np.float32)
+            samples = self._resample_in_buf[:n]
+            np.copyto(samples, waveform, casting="unsafe")
+            _sanitize_nonfinite_1d(samples)
 
             if self._resampler_to_48k is None or self._resampler_from_48k is None:
                 self._resampler_to_48k = sr.Resampler("sinc_fastest", channels=1)
@@ -214,7 +307,7 @@ class RnnoiseProcessor:
                 ),
                 dtype=np.float32,
             )
-            denoised_48k = self._process_48k_locked(lib, state, upsampled)
+            denoised_48k = self._process_48k_locked(lib, state, upsampled, sanitize=False, copy_output=False)
             resampled_back = np.asarray(
                 self._resampler_from_48k.process(
                     denoised_48k,

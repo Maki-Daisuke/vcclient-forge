@@ -2,13 +2,17 @@ from __future__ import annotations
 
 import numpy as np
 
-from vcclient.device import DeviceConfig, get_device
+from vcclient.device import DeviceConfig, OrtSingleOutputRunner, get_device
 from vcclient.voice_changer.data_types.voice_changer_data_types import RVCInferencerInfo
 
 from .rvc_inferencer import RVCInferencer, extract_onnx_audio_output
 
 
 class RVCInferencerOnnxNoF0(RVCInferencer):
+    _p_len_buf: np.ndarray | None = None
+    _feats_buf: np.ndarray | None = None
+    _ort_runner: OrtSingleOutputRunner | None = None
+
     def load_model(
         self,
         file=None,
@@ -42,6 +46,8 @@ class RVCInferencerOnnxNoF0(RVCInferencer):
             self.isHalf = True
 
         self.inferencer_type_version = inferencer_type_version
+        if self._ort_runner is not None:
+            self._ort_runner.clear()
         return self
 
     def infer(
@@ -60,7 +66,10 @@ class RVCInferencerOnnxNoF0(RVCInferencer):
                     feats = np.pad(feats, ((0, 0), (0, pad_len), (0, 0)))
                 elif feats.shape[1] > self.target_frames:
                     feats = feats[:, : self.target_frames, :]
-                pitch_length = np.array([self.target_frames], dtype=np.int64)
+                if self._p_len_buf is None:
+                    self._p_len_buf = np.empty((1,), dtype=np.int64)
+                self._p_len_buf[0] = self.target_frames
+                pitch_length = self._p_len_buf
             if feats.ndim != 3:
                 raise RuntimeError(
                     f"Exeption in {self.__class__.__name__} feats.ndim is not 3 (size :{feats.ndim}, {feats.shape})"
@@ -74,26 +83,34 @@ class RVCInferencerOnnxNoF0(RVCInferencer):
                     f"Exeption in {self.__class__.__name__} sid.ndim is not 1 (size :{sid.ndim}, {sid.shape})"
                 )
 
-            if self.isHalf:
-                audio1 = self.onnx_session.run(
-                    ["audio"],
-                    {
-                        "feats": feats.astype(np.float16),
-                        "p_len": pitch_length.astype(np.int64),
-                        "sid": sid.astype(np.int64),
-                    },
-                )
+            target_dtype = np.dtype(np.float16 if self.isHalf else np.float32)
+            if feats.dtype == target_dtype and feats.flags.c_contiguous:
+                feats_feed = feats
             else:
-                audio1 = self.onnx_session.run(
-                    ["audio"],
-                    {
-                        "feats": feats.astype(np.float32),
-                        "p_len": pitch_length.astype(np.int64),
-                        "sid": sid.astype(np.int64),
-                    },
-                )
+                if (
+                    self._feats_buf is None
+                    or self._feats_buf.shape != feats.shape
+                    or self._feats_buf.dtype != target_dtype
+                ):
+                    self._feats_buf = np.empty(feats.shape, dtype=target_dtype)
+                np.copyto(self._feats_buf, feats, casting="unsafe")
+                feats_feed = self._feats_buf
 
-            return extract_onnx_audio_output(audio1[0])
+            runner = self._ort_runner
+            if runner is None:
+                runner = OrtSingleOutputRunner()
+                self._ort_runner = runner
+            raw_audio = runner.run(
+                self.onnx_session,
+                "audio",
+                {
+                    "feats": feats_feed,
+                    "p_len": np.ascontiguousarray(pitch_length, dtype=np.int64),
+                    "sid": np.ascontiguousarray(sid, dtype=np.int64),
+                },
+            )
+
+            return extract_onnx_audio_output(raw_audio)
         except Exception as e:
             raise RuntimeError(f"Exeption in {self.__class__.__name__}", e)
 

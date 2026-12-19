@@ -205,5 +205,10 @@ def resolve_cuda_device_provider(
     import onnxruntime as ort
 
     if "CUDAExecutionProvider" in ort.get_available_providers():
-        return (["CUDAExecutionProvider"], [{"device_id": device.device_index}])
+        # Pad 3D Conv1D tensors as [N, C, 1, L] (matching PyTorch's cuDNN Conv1d layout) rather than
+        # ORT's default [N, C, L, 1], avoiding severe TF32 + InstanceNorm accuracy drift on ContentVec.
+        return (
+            ["CUDAExecutionProvider"],
+            [{"device_id": device.device_index, "cudnn_conv1d_pad_to_nc1d": 1}],
+        )
     return device._fallback_to_cpu("CUDAExecutionProvider")

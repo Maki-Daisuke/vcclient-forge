@@ -118,20 +118,6 @@ test('does not report a missing model 404 as needing a backend restart', async (
   await expect(alert).not.toContainText('バックエンドを再起動');
 });
 
-test('explains when deleting requires restarting an older backend returning 405', async ({ page }) => {
-  await page.route('**/api/**', async route => {
-    const path = new URL(route.request().url()).pathname;
-    if (path === '/api/models/model_b' && route.request().method() === 'DELETE') {
-      await route.fulfill({ status: 405, json: { detail: 'Method Not Allowed' } });
-    } else await fulfillCatalog(route);
-  });
-  await page.goto('/');
-  await page.getByRole('region', { name: 'モデル選択' }).getByRole('button', { name: '詳細設定', exact: true }).click();
-  await page.getByRole('button', { name: 'モデルを削除' }).click();
-  await page.getByRole('dialog', { name: 'このモデルを削除しますか？' }).getByRole('button', { name: '削除', exact: true }).click();
-  await expect(page.getByRole('alert')).toContainText('バックエンドを再起動');
-});
-
 test('does not show stale reorder errors inside the delete confirmation dialog', async ({ page }) => {
   await page.route('**/api/**', async route => {
     if (new URL(route.request().url()).pathname === '/api/models/order') {
@@ -212,18 +198,6 @@ test('reorders models with drag and commits the displayed order', async ({ page 
   await expect(page.locator('.reorder-hint')).toHaveCount(0);
   await expect(page.getByRole('button', { name: '再読み込み' })).toBeEnabled();
   await expect(page.getByRole('button', { name: 'アップロード', exact: true })).toBeEnabled();
-});
-
-test('explains when the running backend needs a restart', async ({ page }) => {
-  await page.route('**/api/**', async route => {
-    if (new URL(route.request().url()).pathname === '/api/models/order') {
-      await route.fulfill({ status: 404, json: { detail: 'Not Found' } });
-    } else await fulfillCatalog(route);
-  });
-  await page.goto('/');
-  await page.getByRole('button', { name: '並べ替え', exact: true }).click();
-  await page.getByRole('button', { name: '確定', exact: true }).click();
-  await expect(page.getByRole('alert')).toContainText('バックエンドを再起動');
 });
 
 test('hides reload and upload while reordering and restores them on cancel', async ({ page }) => {

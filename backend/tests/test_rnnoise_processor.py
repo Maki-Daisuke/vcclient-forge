@@ -1,14 +1,14 @@
 from __future__ import annotations
 
-import subprocess
+import importlib.abc
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
 
 from vcclient.voice_changer.data_types.voice_changer_data_types import PipelineInfo
+from vcclient.voice_changer.session_manager.data_types import SessionSnapshot
 from vcclient.voice_changer.voice_change_manager.rnnoise_processor import (
     RnnoiseProcessor,
     _shared_library_filename,
@@ -16,28 +16,35 @@ from vcclient.voice_changer.voice_change_manager.rnnoise_processor import (
 )
 from vcclient.voice_changer.voice_change_manager.vc_pipelines.vc_pipeline import VCPipeline
 from vcclient.voice_changer.voice_change_manager.voice_changer import VoiceChanger
+from vcclient.voice_changer.voice_changer_const import VoiceChangerInputMode
 
 
-def test_rnnoise_loads_without_importing_pyrnnoise_or_heavy_dependencies() -> None:
-    code = (
-        "import sys, numpy as np\n"
-        "from vcclient.voice_changer.voice_change_manager.rnnoise_processor import RnnoiseProcessor\n"
-        "proc = RnnoiseProcessor()\n"
-        "out = proc.process(np.zeros(960, dtype=np.float32), 48000)\n"
-        "proc.close()\n"
-        "assert out.shape == (960,)\n"
-        "for mod in ('pyrnnoise', 'audiolab', 'av', 'matplotlib'):\n"
-        "    assert mod not in sys.modules, f'{mod} should not be imported'\n"
-    )
-    backend_dir = Path(__file__).resolve().parents[1]
-    res = subprocess.run(
-        [sys.executable, "-c", code],
-        cwd=backend_dir,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert res.returncode == 0, res.stderr
+class _ForbiddenModuleFinder(importlib.abc.MetaPathFinder):
+    def __init__(self, forbidden: tuple[str, ...]) -> None:
+        self._forbidden = forbidden
+
+    def find_spec(self, fullname: str, path, target=None):
+        top = fullname.split(".", 1)[0]
+        if top in self._forbidden:
+            raise ImportError(f"{fullname} must not be imported by RnnoiseProcessor")
+        return None
+
+
+def test_rnnoise_loads_without_importing_pyrnnoise_or_heavy_dependencies(monkeypatch: pytest.MonkeyPatch) -> None:
+    forbidden = ("pyrnnoise", "audiolab", "av", "matplotlib")
+    for mod_name in [k for k in sys.modules if k.split(".", 1)[0] in forbidden]:
+        monkeypatch.delitem(sys.modules, mod_name, raising=False)
+    monkeypatch.setattr(sys, "meta_path", [_ForbiddenModuleFinder(forbidden), *sys.meta_path])
+
+    proc = RnnoiseProcessor()
+    try:
+        out = proc.process(np.zeros(960, dtype=np.float32), 48000)
+    finally:
+        proc.close()
+
+    assert out.shape == (960,)
+    for mod in forbidden:
+        assert mod not in sys.modules
 
 
 def test_resolve_rnnoise_library_prefers_frozen_meipass(
@@ -55,11 +62,11 @@ def test_resolve_rnnoise_library_prefers_frozen_meipass(
 @pytest.mark.parametrize(
     ("sample_rate", "chunk_sizes", "exact_length"),
     [
-        (48000, [480, 2400, 2400], True),
-        (48000, [1000, 1000, 1000, 137], True),
-        (48000, [6000, 6000, 6000], True),
-        (44100, [22050, 22050], False),
-        (16000, [8000, 8000], False),
+        (48000, [480, 1440, 1440], True),
+        (48000, [1000, 1000, 137], True),
+        (48000, [3600, 3600], True),
+        (44100, [4410, 4410], False),
+        (16000, [3200, 3200], False),
     ],
 )
 def test_rnnoise_processor_streaming_shapes_and_dtypes(
@@ -99,15 +106,15 @@ def test_rnnoise_processor_handles_peaks_above_unity_without_assertion_or_nan() 
 
 def test_rnnoise_processor_attenuates_stationary_broadband_noise() -> None:
     rng = np.random.default_rng(123)
-    noise = rng.normal(0.0, 0.05, 48000).astype(np.float32)
+    noise = rng.normal(0.0, 0.05, 19200).astype(np.float32)
     processor = RnnoiseProcessor()
     try:
         out = processor.process(noise, 48000)
     finally:
         processor.close()
 
-    in_rms = float(np.sqrt(np.mean(np.square(noise[9600:]))))
-    out_rms = float(np.sqrt(np.mean(np.square(out[9600:]))))
+    in_rms = float(np.sqrt(np.mean(np.square(noise[4800:]))))
+    out_rms = float(np.sqrt(np.mean(np.square(out[4800:]))))
     assert out_rms < in_rms * 0.1
 
 
@@ -128,7 +135,7 @@ class _RecordingStubPipeline(VCPipeline):
         return np.float32
 
     def get_chunk_sec(self) -> float:
-        return 0.5
+        return 0.3
 
     def needs_crossfade(self) -> bool:
         return False
@@ -143,7 +150,7 @@ class _RecordingStubPipeline(VCPipeline):
         pass
 
     def get_pipeline_info(self) -> PipelineInfo:
-        return PipelineInfo(slot_index=-1, input_sample_rate=16000, output_sample_rate=16000, chunk_sec=0.5)
+        return PipelineInfo(slot_index=-1, input_sample_rate=16000, output_sample_rate=16000, chunk_sec=0.3)
 
     def run(self, audio: np.ndarray, real_crossfade_sec: float) -> np.ndarray:
         self.received.append(audio.copy())
@@ -155,15 +162,15 @@ def _make_snapshot(
     enable_noise_suppression: bool,
     input_pitch_shift: int = 0,
     pass_through: bool = False,
-    input_mode: str = "client",
+    input_mode: VoiceChangerInputMode = "client",
     audio_monitor_device_index: int = -1,
     enable_high_pass_filter: bool = False,
     high_pass_filter_cutoff: float = 100.0,
     enable_low_pass_filter: bool = False,
     low_pass_filter_cutoff: float = 12000.0,
     noise_gate: float = -100.0,
-) -> SimpleNamespace:
-    return SimpleNamespace(
+) -> SessionSnapshot:
+    return SessionSnapshot(
         model_id="m1",
         compute_device_id=0,
         input_mode=input_mode,
@@ -182,107 +189,97 @@ def _make_snapshot(
     )
 
 
-def test_voice_changer_convert_chunk_applies_and_resets_rnnoise() -> None:
+def test_voice_changer_convert_chunk_applies_and_resets_rnnoise(voice_changer: VoiceChanger) -> None:
     rng = np.random.default_rng(99)
-    noisy_chunk = rng.normal(0.0, 0.05, 24000).astype(np.float32)
-
-    vc = VoiceChanger()
+    noisy_chunk = rng.normal(0.0, 0.05, 14400).astype(np.float32)
     stub = _RecordingStubPipeline()
-    try:
-        vc.configure_for_session(
-            _make_snapshot(enable_noise_suppression=False),
-            stub,
-            input_sample_rate=48000,
-            output_sample_rate=48000,
-            monitor_sample_rate=None,
-        )
-        vc._convert_chunk(noisy_chunk)
-        vc._convert_chunk(noisy_chunk)
-        raw_16k_rms = float(np.sqrt(np.mean(np.square(stub.received[-1]))))
-        assert vc._rnnoise_active is False
 
-        stub.received.clear()
-        vc.apply_live_snapshot(_make_snapshot(enable_noise_suppression=True))
-        vc._convert_chunk(noisy_chunk)
-        vc._convert_chunk(noisy_chunk)
-        denoised_16k_rms = float(np.sqrt(np.mean(np.square(stub.received[-1]))))
-        assert vc._rnnoise_active is True
-        assert denoised_16k_rms < raw_16k_rms * 0.1
+    voice_changer.configure_for_session(
+        _make_snapshot(enable_noise_suppression=False),
+        stub,
+        input_sample_rate=48000,
+        output_sample_rate=48000,
+        monitor_sample_rate=None,
+    )
+    voice_changer._convert_chunk(noisy_chunk)
+    voice_changer._convert_chunk(noisy_chunk)
+    raw_16k_rms = float(np.sqrt(np.mean(np.square(stub.received[-1]))))
+    assert voice_changer._rnnoise_active is False
 
-        # Disabling live resets active flag and internal native state on the next chunk.
-        vc.apply_live_snapshot(_make_snapshot(enable_noise_suppression=False))
-        vc._convert_chunk(noisy_chunk)
-        assert vc._rnnoise_active is False
-        assert vc.rnnoise_processor._state is None
-    finally:
-        vc.rnnoise_processor.close()
+    stub.received.clear()
+    voice_changer.apply_live_snapshot(_make_snapshot(enable_noise_suppression=True))
+    voice_changer._convert_chunk(noisy_chunk)
+    voice_changer._convert_chunk(noisy_chunk)
+    denoised_16k_rms = float(np.sqrt(np.mean(np.square(stub.received[-1]))))
+    assert voice_changer._rnnoise_active is True
+    assert denoised_16k_rms < raw_16k_rms * 0.1
+
+    voice_changer.apply_live_snapshot(_make_snapshot(enable_noise_suppression=False))
+    voice_changer._convert_chunk(noisy_chunk)
+    assert voice_changer._rnnoise_active is False
+    assert voice_changer.rnnoise_processor._state is None
 
 
-def test_voice_changer_passthrough_applies_rnnoise_filters_and_noise_gate() -> None:
+def test_voice_changer_passthrough_applies_rnnoise_filters_and_noise_gate(voice_changer: VoiceChanger) -> None:
     rng = np.random.default_rng(77)
-    noisy_chunk = rng.normal(0.0, 0.05, 24000).astype(np.float32)
-
-    vc = VoiceChanger()
+    noisy_chunk = rng.normal(0.0, 0.05, 14400).astype(np.float32)
     stub = _RecordingStubPipeline()
-    try:
-        vc.configure_for_session(
-            _make_snapshot(
-                enable_noise_suppression=False,
-                pass_through=True,
-                input_mode="server",
-                audio_monitor_device_index=0,
-                noise_gate=-100.0,
-            ),
-            stub,
-            input_sample_rate=48000,
-            output_sample_rate=48000,
-            monitor_sample_rate=48000,
+
+    voice_changer.configure_for_session(
+        _make_snapshot(
+            enable_noise_suppression=False,
+            pass_through=True,
+            input_mode="server",
+            audio_monitor_device_index=0,
+            noise_gate=-100.0,
+        ),
+        stub,
+        input_sample_rate=48000,
+        output_sample_rate=48000,
+        monitor_sample_rate=48000,
+    )
+
+    raw_out, raw_mon = voice_changer._convert_chunk(noisy_chunk)
+    assert raw_mon is not None
+    assert stub.received == []
+    raw_rms = float(np.sqrt(np.mean(np.square(raw_out[4800:]))))
+
+    voice_changer.apply_live_snapshot(
+        _make_snapshot(enable_noise_suppression=True, pass_through=True, noise_gate=-100.0)
+    )
+    voice_changer._convert_chunk(noisy_chunk)
+    clean_out, clean_mon = voice_changer._convert_chunk(noisy_chunk)
+    assert clean_mon is not None
+    assert float(np.sqrt(np.mean(np.square(clean_out[4800:])))) < raw_rms * 0.1
+    assert float(np.sqrt(np.mean(np.square(clean_mon[4800:])))) < raw_rms * 0.1
+
+    t = np.arange(14400, dtype=np.float32) / 48000.0
+    tone_10k = (0.2 * np.sin(2.0 * np.pi * 10000.0 * t)).astype(np.float32)
+    voice_changer.apply_live_snapshot(
+        _make_snapshot(
+            enable_noise_suppression=False,
+            pass_through=True,
+            enable_high_pass_filter=True,
+            high_pass_filter_cutoff=200.0,
+            enable_low_pass_filter=True,
+            low_pass_filter_cutoff=2000.0,
+            noise_gate=-100.0,
         )
+    )
+    filtered_out, _ = voice_changer._convert_chunk(tone_10k)
+    assert float(np.sqrt(np.mean(np.square(filtered_out)))) < 0.01
 
-        # 1. RNNoise attenuates broadband noise in passthrough (and monitor) output without calling pipeline.run.
-        raw_out, raw_mon = vc._convert_chunk(noisy_chunk)
-        assert raw_mon is not None
-        assert stub.received == []
-        raw_rms = float(np.sqrt(np.mean(np.square(raw_out[9600:]))))
+    voice_changer.apply_live_snapshot(
+        _make_snapshot(enable_noise_suppression=False, pass_through=True, noise_gate=-35.0)
+    )
+    quiet_chunk = np.full(12000, 10 ** (-50.0 / 20.0), dtype=np.float32)
+    first_quiet, _ = voice_changer._convert_chunk(quiet_chunk)
+    assert np.any(first_quiet)
+    gated_out, gated_mon = voice_changer._convert_chunk(quiet_chunk)
+    assert not np.any(gated_out[512:])
+    assert gated_mon is not None and not np.any(gated_mon[512:])
 
-        vc.apply_live_snapshot(_make_snapshot(enable_noise_suppression=True, pass_through=True, noise_gate=-100.0))
-        vc._convert_chunk(noisy_chunk)
-        clean_out, clean_mon = vc._convert_chunk(noisy_chunk)
-        assert clean_mon is not None
-        clean_rms = float(np.sqrt(np.mean(np.square(clean_out[9600:]))))
-        assert clean_rms < raw_rms * 0.1
-        assert float(np.sqrt(np.mean(np.square(clean_mon[9600:])))) < raw_rms * 0.1
-
-        # 2. High-pass / low-pass filters attenuate out-of-band frequencies in passthrough output.
-        t = np.arange(24000, dtype=np.float32) / 48000.0
-        tone_10k = (0.2 * np.sin(2.0 * np.pi * 10000.0 * t)).astype(np.float32)
-        vc.apply_live_snapshot(
-            _make_snapshot(
-                enable_noise_suppression=False,
-                pass_through=True,
-                enable_high_pass_filter=True,
-                high_pass_filter_cutoff=200.0,
-                enable_low_pass_filter=True,
-                low_pass_filter_cutoff=2000.0,
-                noise_gate=-100.0,
-            )
-        )
-        filtered_out, _ = vc._convert_chunk(tone_10k)
-        assert float(np.sqrt(np.mean(np.square(filtered_out)))) < 0.01
-
-        # 3. Noise gate closes on sub-threshold audio after the 200ms hold and reopens above threshold.
-        vc.apply_live_snapshot(_make_snapshot(enable_noise_suppression=False, pass_through=True, noise_gate=-35.0))
-        quiet_chunk = np.full(12000, 10 ** (-50.0 / 20.0), dtype=np.float32)
-        first_quiet, _ = vc._convert_chunk(quiet_chunk)
-        assert np.any(first_quiet)  # held open for 200ms
-        gated_out, gated_mon = vc._convert_chunk(quiet_chunk)
-        # Skip libsamplerate sinc_best's 286-sample FIR tail from first_quiet before asserting digital silence.
-        assert not np.any(gated_out[512:])
-        assert gated_mon is not None and not np.any(gated_mon[512:])
-
-        loud_chunk = np.full(12000, 10 ** (-20.0 / 20.0), dtype=np.float32)
-        reopened_out, _ = vc._convert_chunk(loud_chunk)
-        assert float(np.sqrt(np.mean(np.square(reopened_out)))) > 0.05
-        assert stub.received == []
-    finally:
-        vc.rnnoise_processor.close()
+    loud_chunk = np.full(12000, 10 ** (-20.0 / 20.0), dtype=np.float32)
+    reopened_out, _ = voice_changer._convert_chunk(loud_chunk)
+    assert float(np.sqrt(np.mean(np.square(reopened_out)))) > 0.05
+    assert stub.received == []

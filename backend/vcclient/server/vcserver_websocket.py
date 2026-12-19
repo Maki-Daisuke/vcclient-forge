@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 import threading
 import time
 from typing import Any
@@ -192,7 +193,11 @@ class WebSocketHub:
                     continue
 
                 try:
-                    unpacked_data = np.frombuffer(data, dtype="<f4").astype(np.float32, copy=True)
+                    unpacked_data = (
+                        np.frombuffer(data, dtype=np.float32)
+                        if sys.byteorder == "little"
+                        else np.frombuffer(data, dtype="<f4").astype(np.float32)
+                    )
                     vc = VoiceChanger.peek_instance()
                     if vc is None or not vc.is_convert_chunk_bulk_started():
                         continue

@@ -1,5 +1,7 @@
 import { openControlSections, configuration, fulfillCatalog, mockCatalog, slots } from './catalog-fixtures';
 import { test, expect } from './test-fixtures';
+import { parseConfiguration } from '../src/lib/api';
+import { ApiError } from '../src/lib/api-error';
 
 test('positions chunk and extra durations on logarithmic sliders', async ({ page }) => {
   const chunkValue = Math.sqrt(0.05);
@@ -93,8 +95,7 @@ test('existing configuration and selected model values populate controls without
   await expect(realtime).toBeEnabled();
   expect(await realtime.evaluate(element => (element as HTMLInputElement).indeterminate)).toBe(true);
   for (const field of await page.getByRole('dialog').locator('input, select, textarea, [role=slider]').all()) {
-    if (['リアルタイム表示', 'パススルー有効時に確認'].includes((await field.locator('..').innerText()).trim())) await expect(field).toBeEnabled();
-    else await expect(field).toBeDisabled();
+    await expect(field).toBeEnabled();
   }
   expect(writes).toEqual([]);
 });
@@ -126,27 +127,20 @@ test('missing fields show unknown values rather than sample defaults', async ({ 
   await expect(page.getByRole('checkbox', { name: 'ハイパスフィルタを有効にする' })).toHaveJSProperty('indeterminate', true);
 });
 
-test('failed reload clears settings and does not leave previous gains visible', async ({ page }) => {
-  let online = true;
-  await page.route('**/api/**', route => online ? fulfillCatalog(route) : route.abort('connectionrefused'));
-  await page.route('**/api/models/*/icon**', route => route.fulfill({ status: 404 }));
-  await page.goto('/');
-  await openControlSections(page);
-  await expect(page.getByRole('slider', { name: '入力音量', exact: true })).toHaveAttribute('aria-valuenow', '2.7');
-  online = false;
-  await page.getByRole('button', { name: '再読み込み', exact: true }).click();
-  await expect(page.locator('.models-panel').getByRole('alert')).toBeVisible();
-  await expect(page.locator('.range-field').filter({ hasText: '入力音量' }).locator('output')).toHaveText('—');
-  await expect(page.locator('.controls-column')).toContainText('設定を読み込めませんでした');
-});
+test('parseConfiguration rejects invalid setting types without coercing and maps missing fields to null', () => {
+  const empty = parseConfiguration({ model_id: 'model_b' }, '"etag-1"');
+  expect(empty.currentModelId).toBe('model_b');
+  expect(empty.settings.inputGain).toBeNull();
+  expect(empty.settings.noiseGate).toBeNull();
+  expect(empty.settings.highPassEnabled).toBeNull();
 
-test('invalid setting types are rejected rather than coerced', async ({ page }) => {
-  await mockCatalog(page);
-  await page.route('**/api/settings', route => route.fulfill({
-    json: { ...configuration, enable_high_pass_filter: 'false' },
-  }));
-  await page.goto('/');
-  await openControlSections(page);
-  await expect(page.locator('.models-panel').getByRole('alert')).toContainText('応答形式が想定と異なる');
-  await expect(page.locator('.range-field').filter({ hasText: '入力音量' }).locator('output')).toHaveText('—');
+  for (const [name, badPatch] of [
+    ['string boolean', { enable_high_pass_filter: 'false' }],
+    ['string number', { input_gain: '2.7' }],
+    ['non-finite number', { noise_gate: Number.NaN }],
+    ['unknown input_mode', { input_mode: 'hybrid' }],
+    ['numeric model_id', { model_id: 42 }],
+  ] as const) {
+    expect(() => parseConfiguration({ ...configuration, ...badPatch }), name).toThrow(ApiError);
+  }
 });

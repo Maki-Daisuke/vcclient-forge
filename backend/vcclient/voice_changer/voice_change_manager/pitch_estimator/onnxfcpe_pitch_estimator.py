@@ -4,11 +4,11 @@ from pathlib import Path
 
 import numpy as np
 
-from vcclient.device import DeviceConfig, get_device
+from vcclient.device import DeviceConfig, OrtSingleOutputRunner, get_device
 
 from ...data_types.voice_changer_data_types import PitchEstimatorInfo
 from ...voice_changer_const import PitchEstimatorType
-from .pitch_estimator import PitchEstimator
+from .pitch_estimator import PitchEstimator, quantize_f0_mel_inplace, sanitize_nonfinite_inplace
 
 
 class FCPEOnnxPitchEstimator(PitchEstimator):
@@ -17,6 +17,13 @@ class FCPEOnnxPitchEstimator(PitchEstimator):
     Runs FCPE pitch estimation completely free of PyTorch dependencies
     using ONNX Runtime and NumPy.
     """
+
+    _input_buf: np.ndarray | None = None
+    _pitch_bufs: tuple[np.ndarray, np.ndarray] | None = None
+    _coarse_bufs: tuple[np.ndarray, np.ndarray] | None = None
+    _mel_scratch: np.ndarray | None = None
+    _buf_slot: int = 0
+    _ort_runner: OrtSingleOutputRunner | None = None
 
     def __init__(
         self,
@@ -42,6 +49,26 @@ class FCPEOnnxPitchEstimator(PitchEstimator):
             self.device.create_session(self.file, patch_type="fcpe")
         )
 
+    def _acquire_output_buffers(self, pitch_length: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        if (
+            self._pitch_bufs is None
+            or self._coarse_bufs is None
+            or self._mel_scratch is None
+            or self._pitch_bufs[0].shape[1] != pitch_length
+        ):
+            self._pitch_bufs = (
+                np.empty((1, pitch_length), dtype=np.float32),
+                np.empty((1, pitch_length), dtype=np.float32),
+            )
+            self._coarse_bufs = (
+                np.empty((1, pitch_length), dtype=np.int64),
+                np.empty((1, pitch_length), dtype=np.int64),
+            )
+            self._mel_scratch = np.empty((1, pitch_length), dtype=np.float64)
+        slot = self._buf_slot
+        self._buf_slot = slot ^ 1
+        return self._coarse_bufs[slot], self._pitch_bufs[slot], self._mel_scratch
+
     def estimate(
         self,
         audio: np.ndarray,
@@ -54,16 +81,14 @@ class FCPEOnnxPitchEstimator(PitchEstimator):
         try:
             if not isinstance(audio, np.ndarray):
                 raise TypeError(f"audio should be np.ndarray, got {type(audio)}")
-            if prev_pitch is None:
-                prev_pitch = np.zeros([1, 1], dtype=np.float32)
-            elif not isinstance(prev_pitch, np.ndarray):
+            if prev_pitch is not None and not isinstance(prev_pitch, np.ndarray):
                 raise TypeError(f"prev_pitch should be np.ndarray, got {type(prev_pitch)}")
 
             if audio.ndim != 1:
                 raise RuntimeError(
                     f"Exception in {self.__class__.__name__} audio.ndim is not 1 (size: {audio.ndim}, {audio.shape})"
                 )
-            if prev_pitch.ndim != 2:
+            if prev_pitch is not None and prev_pitch.ndim != 2:
                 raise RuntimeError(
                     f"Exception in {self.__class__.__name__} prev_pitch.ndim is not 2 (size: {prev_pitch.ndim}, {prev_pitch.shape})"
                 )
@@ -72,37 +97,48 @@ class FCPEOnnxPitchEstimator(PitchEstimator):
 
             # FCPE requires minimum samples for pre-pad 432 (safe threshold: 3200 samples = 0.2s)
             min_samples = 3200
-            if audio.shape[0] < min_samples:
-                pad_size = min_samples - audio.shape[0]
-                audio = np.pad(audio, (pad_size, 0), mode="constant")
+            if audio.shape[0] >= min_samples and audio.dtype == np.float32 and audio.flags.c_contiguous:
+                input_audio = audio.reshape(1, audio.shape[0], 1)
+            else:
+                target_samples = max(min_samples, audio.shape[0])
+                if self._input_buf is None or self._input_buf.shape[1] != target_samples:
+                    self._input_buf = np.empty((1, target_samples, 1), dtype=np.float32)
+                pad_size = target_samples - audio.shape[0]
+                if pad_size > 0:
+                    self._input_buf[0, :pad_size, 0].fill(0.0)
+                np.copyto(self._input_buf[0, pad_size:, 0], audio, casting="unsafe")
+                input_audio = self._input_buf
 
-            # FCPE expects input shape: [1, n_samples, 1] @ 16kHz
-            input_audio = audio.astype(np.float32)[None, :, None]
-
-            output = self.onnx_session.run(
-                ["f0_hz"],
+            runner = self._ort_runner
+            if runner is None:
+                runner = OrtSingleOutputRunner()
+                self._ort_runner = runner
+            raw_f0 = runner.run(
+                self.onnx_session,
+                "f0_hz",
                 {"audio": input_audio},
             )
-            f0 = np.atleast_1d(output[0].squeeze())
-            f0 = np.nan_to_num(f0, nan=0.0)
-            f0[f0 < 0] = 0.0
-            f0 *= pow(2, up_key / 12)
-
+            f0 = np.asarray(raw_f0).reshape(-1)
+            f0_coarse, pitch, mel_scratch = self._acquire_output_buffers(pitch_length)
+            pitch_row = pitch[0]
             if f0.shape[0] < pitch_length:
-                pitch = np.pad(f0, (pitch_length - f0.shape[0], 0), mode="constant")
-            else:
-                pitch = f0[-pitch_length:]
+                pad = pitch_length - f0.shape[0]
+                pitch_row[:pad].fill(0.0)
+                np.copyto(pitch_row[pad:], f0, casting="unsafe")
+            elif pitch_length > 0:
+                np.copyto(pitch_row, f0[f0.shape[0] - pitch_length :], casting="unsafe")
 
-            f0_mel = 1127 * np.log(1 + pitch / 700)
-            f0_mel[f0_mel > 0] = (f0_mel[f0_mel > 0] - self.f0_mel_min) * 254 / (self.f0_mel_max - self.f0_mel_min) + 1
-            f0_mel[f0_mel <= 1] = 1
-            f0_mel[f0_mel > 255] = 255
-            f0_coarse = np.rint(f0_mel).astype(int)
+            sanitize_nonfinite_inplace(pitch)
+            np.maximum(pitch, 0.0, out=pitch)
+            if up_key != 0:
+                pitch *= pow(2.0, up_key / 12.0)
+
+            quantize_f0_mel_inplace(pitch, mel_scratch, f0_coarse)
 
         except Exception as e:
             raise RuntimeError(f"Exception in {self.__class__.__name__}: {e}") from e
 
-        return f0_coarse.reshape(1, -1), pitch.reshape(1, -1)
+        return f0_coarse, pitch
 
     def get_info(self) -> PitchEstimatorInfo:
         return PitchEstimatorInfo(

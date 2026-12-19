@@ -3,6 +3,7 @@ from __future__ import annotations
 import os
 import time
 from collections.abc import Callable
+from pathlib import Path
 
 from ...device import get_device
 from ...exception import (
@@ -14,9 +15,18 @@ from ...exception import (
     ERROR_CODE_LOCAL_VOICE_CHANGER_INTERFACE_ACTIVE,
     VCClientError,
 )
+from .. import voice_changer_const
 from ..audio_device_manager import check_available_sample_rate, get_audio_input_device, get_audio_output_device
 from ..data_types.data_types import AudioDevice, VoiceChangerConfiguration, load_audio_settings_json
 from ..voice_changer_const import AudioDeviceType, ConfigFile
+
+_INITIAL_CONFIG_FILE = ConfigFile
+
+
+def _resolve_config_file() -> Path:
+    if ConfigFile != _INITIAL_CONFIG_FILE:
+        return Path(ConfigFile)
+    return Path(voice_changer_const.ConfigFile)
 
 
 class ConfigurationManager:
@@ -35,8 +45,9 @@ class ConfigurationManager:
         self.voice_changer_configuration.pass_through = False
 
     def reload(self, *, defer_initial_save: bool = False) -> None:
-        if os.path.exists(ConfigFile):
-            with open(ConfigFile, "r", encoding="utf-8") as f:
+        config_path = _resolve_config_file()
+        if os.path.exists(config_path):
+            with open(config_path, "r", encoding="utf-8") as f:
                 self.voice_changer_configuration = VoiceChangerConfiguration.model_validate(
                     load_audio_settings_json(f.read())
                 )
@@ -161,7 +172,9 @@ class ConfigurationManager:
         self.save_voice_changer_configuration()
 
     def save_voice_changer_configuration(self) -> None:
-        with open(ConfigFile, "w", encoding="utf-8") as f:
+        config_path = _resolve_config_file()
+        config_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(config_path, "w", encoding="utf-8") as f:
             f.write(
                 self.voice_changer_configuration.model_dump_json(
                     indent=4,

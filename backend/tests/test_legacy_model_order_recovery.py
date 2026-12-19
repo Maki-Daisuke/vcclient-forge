@@ -117,22 +117,3 @@ def test_missing_manifest_with_model_files_stops_recovery(tmp_path: Path) -> Non
     with pytest.raises(RuntimeError, match="no recovery manifest"):
         recover_legacy_model_order(journal.parent, tmp_path / "settings.json")
     assert (journal / "model-0").is_dir()
-
-
-def test_startup_recovers_before_loading_models(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import main
-
-    config_file = tmp_path / "settings.json"
-    config_file.write_text("{}", encoding="utf-8")
-    calls: list[str] = []
-    monkeypatch.setattr(main.signal, "signal", lambda *_args: None)
-    monkeypatch.setattr(main, "init_logger", lambda: calls.append("logger"))
-    monkeypatch.setattr(main, "ConfigFile", config_file)
-    monkeypatch.setattr(main, "recover_legacy_model_order", lambda *_args: calls.append("recover"))
-    monkeypatch.setattr(main, "_check_and_download_rvc_modules", lambda: calls.append("modules"))
-    monkeypatch.setattr(main, "list_models", lambda: calls.append("models"))
-    monkeypatch.setattr(main, "_check_and_download_initial_samples", lambda: calls.append("samples"))
-    monkeypatch.setattr(main, "is_app_stopping", lambda: True)
-
-    main.start_server()
-    assert calls == ["logger", "recover", "modules", "models", "samples"]

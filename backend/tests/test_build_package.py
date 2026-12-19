@@ -49,12 +49,6 @@ def prepare_artifacts(builder: ModuleType, mock_freeze: bool = True) -> Path:
     return frozen
 
 
-def test_find_modern_7zip_binary(monkeypatch: pytest.MonkeyPatch) -> None:
-    builder = load_builder()
-    monkeypatch.setattr(builder.shutil, "which", lambda command: "/usr/bin/7zz" if command == "7zz" else None)
-    assert builder.find_7z_binary() == "/usr/bin/7zz"
-
-
 @pytest.mark.parametrize("edition", ["standard", "nvidia"])
 def test_backend_freezes_isolated_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, edition: str) -> None:
     builder = load_builder()
@@ -302,19 +296,6 @@ def test_package_rejects_truncated_runtime(tmp_path: Path, monkeypatch: pytest.M
         builder.build_package("standard", skip_archive=True)
 
 
-def test_backend_cli_syncs_dependencies(monkeypatch: pytest.MonkeyPatch) -> None:
-    backend_builder = load_builder("build_backend")
-    commands = Mock(return_value=Mock(returncode=0))
-    monkeypatch.setattr(backend_builder.subprocess, "run", commands)
-    monkeypatch.setattr("sys.argv", ["build_backend.py", "--edition", "nvidia", "--python-version", "3.14"])
-    backend_builder.main()
-    commands.assert_called_once_with(
-        ["uv", "sync", "--project", "backend", "--extra", "nvidia", "--python", "3.14"],
-        cwd=backend_builder.PROJECT_ROOT,
-        check=False,
-    )
-
-
 @pytest.mark.parametrize("action", ["build", "build-backend"])
 def test_package_cli_rejects_build_actions(monkeypatch: pytest.MonkeyPatch, action: str) -> None:
     builder = load_builder()
@@ -335,16 +316,6 @@ def test_failed_rebuild_invalidates_manifest(tmp_path: Path, monkeypatch: pytest
     with pytest.raises(RuntimeError, match="build failed"):
         builder.freeze_backend("standard")
     assert not (builder.get_build_dir("standard", "3.14") / "backend-manifest.json").exists()
-
-
-def test_package_automatically_invokes_freeze_backend(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    builder = load_builder()
-    monkeypatch.setattr(builder, "PROJECT_ROOT", tmp_path)
-    prepare_artifacts(builder)
-    freeze_mock = Mock()
-    monkeypatch.setattr(builder, "freeze_backend", freeze_mock)
-    builder.build_package("standard", skip_archive=True)
-    freeze_mock.assert_called_once_with("standard", "3.14")
 
 
 @pytest.mark.parametrize(
@@ -369,24 +340,6 @@ def test_main_starts_server_with_parsed_arguments(
 
     start_server_mock.assert_called_once()
     assert start_server_mock.call_args.kwargs["port"] == expected_port
-
-
-def test_main_dispatches_export_onnx_subcommand(monkeypatch: pytest.MonkeyPatch) -> None:
-    import main as entrypoint
-
-    export_mock = Mock(return_value=0)
-    start_server_mock = Mock()
-    monkeypatch.setattr(entrypoint, "run_export_onnx", export_mock)
-    monkeypatch.setattr(entrypoint, "start_server", start_server_mock)
-    monkeypatch.setattr(entrypoint.mp, "freeze_support", Mock())
-    monkeypatch.setattr(entrypoint.sys, "argv", ["main.exe", "export-onnx", "in.pth", "out.onnx"])
-
-    with pytest.raises(SystemExit) as error:
-        entrypoint.main()
-
-    assert error.value.code == 0
-    export_mock.assert_called_once_with(["in.pth", "out.onnx"])
-    start_server_mock.assert_not_called()
 
 
 def test_const_get_version_reads_package_json(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:

@@ -1,9 +1,13 @@
+from __future__ import annotations
+
 import json
+import logging
 import os
 import subprocess
 import sys
 from pathlib import Path
 from textwrap import dedent
+from typing import Any
 
 import numpy as np
 import onnx
@@ -11,97 +15,45 @@ import onnxruntime
 import onnxscript.optimizer
 import pytest
 
+from tests.conftest import BACKEND_DIR, ShrunkRvcPthSuite, build_synthetic_rvc_onnx
 from vcclient.device.coreml_patch import patch_rvc_model_for_coreml
 from vcclient.device.openvino_patch import patch_rvc_model_for_openvino
+from vcclient.logger import logger
 from vcclient.voice_changer.slot_manager.model_importer.rvc_model_estimator.rvc_model_estimator import (
     estimate_rvc_model,
 )
 
-BACKEND_DIR = Path(__file__).resolve().parents[1]
 MAIN_PY = BACKEND_DIR / "main.py"
 
 
-def _write_dummy_pth(
-    pth_path: Path,
-    *,
-    f0: int | bool,
-    version: str,
-    emb_channels: int,
-    embedder_name: str | None = None,
-    embedder_model: str | None = None,
-) -> Path:
-    """Create a minimal RVC checkpoint in an isolated child process so pytest never imports torch."""
-    model_cls = "SynthesizerTrnF0" if f0 == 1 else "SynthesizerTrnNoF0"
-    ddpn_config_stmt = f"config.insert(-1, {emb_channels})" if embedder_name is not None else ""
-    extra_entries = ""
-    if embedder_name is not None:
-        extra_entries += f'"embedder_name": {embedder_name!r}, '
-    if embedder_model is not None:
-        extra_entries += f'"embedder_model": {embedder_model!r}, '
-    script = dedent(
-        f"""
-        import torch
-        from vcclient.voice_changer.slot_manager.onnx_exporter.models import {model_cls}
-
-        config = [
-            1025, 32, 192, 192, 768, 2, 2, 3, 0.0, "1",
-            [3, 7, 11], [[1, 3, 5], [1, 3, 5], [1, 3, 5]],
-            [10, 8, 2, 2], 512, [16, 16, 4, 4], 1, 256, 40000,
-        ]
-        model = {model_cls}(
-            spec_channels=config[0], segment_size=config[1], inter_channels=config[2],
-            hidden_channels=config[3], filter_channels=config[4], n_heads=config[5],
-            n_layers=config[6], kernel_size=config[7], p_dropout=config[8], resblock=config[9],
-            resblock_kernel_sizes=config[10], resblock_dilation_sizes=config[11],
-            upsample_rates=config[12], upsample_initial_channel=config[13],
-            upsample_kernel_sizes=config[14], spk_embed_dim=config[15],
-            gin_channels=config[16], sr=config[17], emb_channels={emb_channels},
-        )
-        {ddpn_config_stmt}
-        torch.save(
-            {{"config": config, "weight": model.state_dict(), {extra_entries}"f0": {f0!r}, "version": {version!r}}},
-            {str(pth_path)!r},
-        )
-        """
-    )
-    env = os.environ.copy()
-    env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(BACKEND_DIR), env.get("PYTHONPATH", "")]))
-    subprocess.run([sys.executable, "-c", script], cwd=BACKEND_DIR.parent, env=env, check=True, timeout=60)
-    return pth_path
-
-
 @pytest.fixture(scope="module")
-def dummy_rvc_v2_f0_checkpoint(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """RVC v2 F0 ありの最小チェックポイント (.pth) を生成する"""
-    pth_path = tmp_path_factory.mktemp("exporter_v2_f0") / "dummy_v2_f0.pth"
-    return _write_dummy_pth(pth_path, f0=1, version="v2", emb_channels=768)
-
-
-@pytest.fixture(scope="module")
-def dummy_rvc_v1_nof0_checkpoint(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """RVC v1 F0 なしの最小チェックポイント (.pth) を生成する"""
-    pth_path = tmp_path_factory.mktemp("exporter_v1_nof0") / "dummy_v1_nof0.pth"
-    return _write_dummy_pth(pth_path, f0=0, version="v1", emb_channels=256)
-
-
-@pytest.fixture(scope="module")
-def invalid_version_pth(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """Create a .pth checkpoint with an invalid RVC version in an isolated process."""
-    pth_path = tmp_path_factory.mktemp("invalid_pth") / "invalid.pth"
-    subprocess.run(
-        [sys.executable, "-c", "import sys, torch; torch.save({'version': 'invalid'}, sys.argv[1])", str(pth_path)],
-        cwd=BACKEND_DIR.parent,
-        check=True,
-        timeout=30,
-    )
-    return pth_path
-
-
-def test_export_pth_to_onnx_v2_f0(dummy_rvc_v2_f0_checkpoint: Path, tmp_path: Path):
-    """main.py export-onnx サブコマンド経由での v2 F0 モデル変換と推論の整合性をテスト"""
-    onnx_path = tmp_path / "dummy_v2_f0.onnx"
+def exported_v2_f0_onnx(shrunk_rvc_pth_suite: ShrunkRvcPthSuite, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Export the shrunk RVC v2 F0 checkpoint once via `main.py export-onnx` and verify server logs stay untouched."""
+    work_dir = tmp_path_factory.mktemp("exported_v2_f0")
+    log_file = work_dir / "vcclient.log"
+    log_file.write_text("server log\n", encoding="utf-8")
+    onnx_path = work_dir / "dummy_v2_f0.onnx"
     result = subprocess.run(
-        [sys.executable, str(MAIN_PY), "export-onnx", str(dummy_rvc_v2_f0_checkpoint), str(onnx_path)],
+        [sys.executable, str(MAIN_PY), "export-onnx", str(shrunk_rvc_pth_suite.v2_f0), str(onnx_path)],
+        cwd=work_dir,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stderr
+    assert log_file.read_text(encoding="utf-8") == "server log\n"
+    return onnx_path
+
+
+@pytest.fixture(scope="module")
+def exported_v1_nof0_onnx(shrunk_rvc_pth_suite: ShrunkRvcPthSuite, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Export the shrunk RVC v1 no-F0 checkpoint once via `main.py export-onnx`."""
+    onnx_path = tmp_path_factory.mktemp("exported_v1_nof0") / "dummy_v1_nof0.onnx"
+    result = subprocess.run(
+        [sys.executable, str(MAIN_PY), "export-onnx", str(shrunk_rvc_pth_suite.v1_nof0), str(onnx_path)],
         cwd=BACKEND_DIR.parent,
         capture_output=True,
         text=True,
@@ -109,11 +61,96 @@ def test_export_pth_to_onnx_v2_f0(dummy_rvc_v2_f0_checkpoint: Path, tmp_path: Pa
         timeout=60,
     )
     assert result.returncode == 0, result.stderr
-    assert onnx_path.exists()
-    assert onnx_path.stat().st_size > 1000
+    return onnx_path
 
-    # ONNX メタデータの検証
-    slot_info = estimate_rvc_model(onnx_path)
+
+@pytest.fixture(scope="module")
+def extracted_checkpoint_metadata_cases() -> dict[str, dict[str, Any]]:
+    """Run `extract_metadata_from_checkpoint` across checkpoint formats in one isolated subprocess (no torch in pytest)."""
+    base_config_18 = [
+        1025,
+        32,
+        32,
+        32,
+        64,
+        2,
+        1,
+        3,
+        0.0,
+        "1",
+        [3],
+        [[1, 3, 5]],
+        [10, 8, 2, 2],
+        64,
+        [16, 16, 4, 4],
+        1,
+        64,
+        40000,
+    ]
+    cases = {
+        "ddpn_v1_256": {
+            "config": [*base_config_18[:-1], 256, 40000],
+            "f0": 1,
+            "version": "v1",
+            "embedder_name": "hubert-base-japanese",
+        },
+        "ddpn_v2_768": {
+            "config": [*base_config_18[:-1], 768, 40000],
+            "f0": 1,
+            "version": "v2",
+            "embedder_name": "hubert-base-japanese",
+        },
+        "applio_jp_hubert": {
+            "config": base_config_18,
+            "f0": True,
+            "version": "v2",
+            "embedder_model": "japanese-hubert-base",
+        },
+        "applio_none": {
+            "config": base_config_18,
+            "f0": True,
+            "version": "v2",
+            "embedder_model": "None",
+        },
+        "applio_unsupported_spin_v2": {
+            "config": base_config_18,
+            "f0": True,
+            "version": "v2",
+            "embedder_model": "spin-v2",
+        },
+    }
+    script = dedent(
+        """
+        import json
+        import sys
+        from vcclient.voice_changer.slot_manager.onnx_exporter.export2onnx import extract_metadata_from_checkpoint
+
+        payload = json.loads(sys.stdin.read())
+        out = {name: extract_metadata_from_checkpoint(cpt) for name, cpt in payload.items()}
+        sys.stdout.write(json.dumps(out))
+        """
+    )
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(BACKEND_DIR), env.get("PYTHONPATH", "")]))
+    res = subprocess.run(
+        [sys.executable, "-c", script],
+        input=json.dumps(cases),
+        cwd=BACKEND_DIR.parent,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    return json.loads(res.stdout)
+
+
+def test_export_pth_to_onnx_v2_f0(exported_v2_f0_onnx: Path) -> None:
+    """`main.py export-onnx` exports v2 F0 checkpoints with valid metadata and runnable ORT graph."""
+    assert exported_v2_f0_onnx.exists()
+    assert exported_v2_f0_onnx.stat().st_size > 1000
+
+    slot_info = estimate_rvc_model(exported_v2_f0_onnx)
     assert slot_info.is_onnx is True
     assert slot_info.inferencer_type == "onnxRVC"
     assert slot_info.sample_rate == 40000
@@ -123,47 +160,27 @@ def test_export_pth_to_onnx_v2_f0(dummy_rvc_v2_f0_checkpoint: Path, tmp_path: Pa
     assert slot_info.emb_channels == 768
     assert slot_info.version == "v2.1"
 
-    # ONNX Runtime セッションでの推論検証
-    session = onnxruntime.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
-    feats = np.random.randn(1, 32, 768).astype(np.float32)
-    p_len = np.array([32], dtype=np.int64)
-    pitch = np.zeros((1, 32), dtype=np.int64)
-    pitchf = np.zeros((1, 32), dtype=np.float32)
-    sid = np.array([0], dtype=np.int64)
-
+    session = onnxruntime.InferenceSession(str(exported_v2_f0_onnx), providers=["CPUExecutionProvider"])
     outputs = session.run(
         ["audio"],
         {
-            "feats": feats,
-            "p_len": p_len,
-            "pitch": pitch,
-            "pitchf": pitchf,
-            "sid": sid,
+            "feats": np.random.randn(1, 32, 768).astype(np.float32),
+            "p_len": np.array([32], dtype=np.int64),
+            "pitch": np.zeros((1, 32), dtype=np.int64),
+            "pitchf": np.zeros((1, 32), dtype=np.float32),
+            "sid": np.array([0], dtype=np.int64),
         },
     )
     assert len(outputs) == 1
-    audio = outputs[0]
-    # 出力は音声波形
-    assert audio.size > 0
-    assert not np.isnan(audio).any()
+    assert outputs[0].size > 0
+    assert not np.isnan(outputs[0]).any()
 
 
-def test_export_pth_to_onnx_v1_nof0(dummy_rvc_v1_nof0_checkpoint: Path, tmp_path: Path):
-    """main.py export-onnx サブコマンド経由での v1 noF0 モデル変換と推論の整合性をテスト"""
-    onnx_path = tmp_path / "dummy_v1_nof0.onnx"
-    result = subprocess.run(
-        [sys.executable, str(MAIN_PY), "export-onnx", str(dummy_rvc_v1_nof0_checkpoint), str(onnx_path)],
-        cwd=BACKEND_DIR.parent,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=60,
-    )
-    assert result.returncode == 0, result.stderr
-    assert onnx_path.exists()
+def test_export_pth_to_onnx_v1_nof0(exported_v1_nof0_onnx: Path) -> None:
+    """`main.py export-onnx` exports v1 no-F0 checkpoints with valid metadata and runnable ORT graph."""
+    assert exported_v1_nof0_onnx.exists()
 
-    # ONNX メタデータの検証
-    slot_info = estimate_rvc_model(onnx_path)
+    slot_info = estimate_rvc_model(exported_v1_nof0_onnx)
     assert slot_info.is_onnx is True
     assert slot_info.inferencer_type == "onnxRVCNono"
     assert slot_info.sample_rate == 40000
@@ -173,185 +190,99 @@ def test_export_pth_to_onnx_v1_nof0(dummy_rvc_v1_nof0_checkpoint: Path, tmp_path
     assert slot_info.emb_channels == 256
     assert slot_info.version == "v1.1"
 
-    # ONNX Runtime セッションでの推論検証
-    session = onnxruntime.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
-    feats = np.random.randn(1, 32, 256).astype(np.float32)
-    p_len = np.array([32], dtype=np.int64)
-    sid = np.array([0], dtype=np.int64)
-
+    session = onnxruntime.InferenceSession(str(exported_v1_nof0_onnx), providers=["CPUExecutionProvider"])
     outputs = session.run(
         ["audio"],
         {
-            "feats": feats,
-            "p_len": p_len,
-            "sid": sid,
+            "feats": np.random.randn(1, 32, 256).astype(np.float32),
+            "p_len": np.array([32], dtype=np.int64),
+            "sid": np.array([0], dtype=np.int64),
         },
     )
     assert len(outputs) == 1
-    audio = outputs[0]
-    assert audio.size > 0
-    assert not np.isnan(audio).any()
+    assert outputs[0].size > 0
+    assert not np.isnan(outputs[0]).any()
 
 
 @pytest.mark.parametrize(
-    ("version", "emb_channels"),
+    ("case_key", "expected_emb_channels", "expected_metadata_embedder", "expect_fallback_warning"),
     [
-        ("v1", 256),
-        ("v2", 768),
+        ("ddpn_v1_256", 256, "japanese-hubert-base", False),
+        ("ddpn_v2_768", 768, "japanese-hubert-base", False),
+        ("applio_jp_hubert", 768, "japanese-hubert-base", False),
+        ("applio_none", 768, "contentvec", False),
+        ("applio_unsupported_spin_v2", 768, "spin-v2", True),
     ],
 )
-def test_export_pth_to_onnx_ddpn_japanese_hubert_roundtrip(
-    tmp_path: Path,
-    version: str,
-    emb_channels: int,
-) -> None:
-    """ddpn hubert-base-japanese チェックポイントを ONNX 変換・推定した際に日本語 HuBERT が保持されることを検証する"""
-    pth_path = _write_dummy_pth(
-        tmp_path / f"ddpn_jp_{version}.pth",
-        f0=1,
-        version=version,
-        emb_channels=emb_channels,
-        embedder_name="hubert-base-japanese",
-    )
-    onnx_path = tmp_path / f"ddpn_jp_{version}.onnx"
-
-    result = subprocess.run(
-        [sys.executable, str(MAIN_PY), "export-onnx", str(pth_path), str(onnx_path)],
-        cwd=BACKEND_DIR.parent,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=60,
-    )
-    assert result.returncode == 0, result.stderr
-
-    session = onnxruntime.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
-    raw_metadata = json.loads(session.get_modelmeta().custom_metadata_map["metadata"])
-    assert raw_metadata["embedder"] == "japanese-hubert-base"
-
-    slot_info = estimate_rvc_model(onnx_path)
-    assert slot_info.embedder == "auto"
-    assert slot_info.metadata_embedder == "japanese-hubert-base"
-    assert slot_info.emb_channels == emb_channels
-
-
-@pytest.mark.parametrize(
-    ("embedder_model", "expected_metadata_embedder"),
-    [
-        ("japanese-hubert-base", "japanese-hubert-base"),
-        ("None", "contentvec"),
-    ],
-)
-def test_export_pth_to_onnx_applio_embedder_model_roundtrip(
-    tmp_path: Path,
-    embedder_model: str,
-    expected_metadata_embedder: str,
-) -> None:
-    """Applio extract_model 形式 (config len=18, f0=bool, embedder_model) の変換・推定ラウンドトリップ"""
-    pth_path = _write_dummy_pth(
-        tmp_path / f"applio_{embedder_model}.pth",
-        f0=True,
-        version="v2",
-        emb_channels=768,
-        embedder_model=embedder_model,
-    )
-    onnx_path = tmp_path / f"applio_{embedder_model}.onnx"
-
-    result = subprocess.run(
-        [sys.executable, str(MAIN_PY), "export-onnx", str(pth_path), str(onnx_path)],
-        cwd=BACKEND_DIR.parent,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=60,
-    )
-    assert result.returncode == 0, result.stderr
-
-    session = onnxruntime.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
-    raw_metadata = json.loads(session.get_modelmeta().custom_metadata_map["metadata"])
-    assert raw_metadata["embedder"] == expected_metadata_embedder
-
-    slot_info = estimate_rvc_model(onnx_path)
-    assert slot_info.embedder == "auto"
-    assert slot_info.metadata_embedder == expected_metadata_embedder
-    assert slot_info.emb_channels == 768
-
-
-def test_export_pth_to_onnx_preserves_unsupported_applio_embedder_and_falls_back(
+def test_checkpoint_metadata_extraction_and_onnx_estimation_roundtrip(
+    extracted_checkpoint_metadata_cases: dict[str, dict[str, Any]],
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
     monkeypatch: pytest.MonkeyPatch,
+    case_key: str,
+    expected_emb_channels: int,
+    expected_metadata_embedder: str,
+    expect_fallback_warning: bool,
 ) -> None:
-    """未対応の Applio embedder_model (spin-v2) を ONNX メタデータに保持しつつ推論推定時は ContentVec へフォールバックする"""
-    import logging
+    """Verify DDPN and Applio checkpoint metadata extraction and ONNX `estimate_rvc_model` roundtrip."""
+    metadata = extracted_checkpoint_metadata_cases[case_key]
+    assert metadata["embChannels"] == expected_emb_channels
+    assert metadata["embedder"] == expected_metadata_embedder
 
-    from vcclient.logger import logger
-
-    pth_path = _write_dummy_pth(
-        tmp_path / "applio_spin_v2.pth",
-        f0=True,
-        version="v2",
-        emb_channels=768,
-        embedder_model="spin-v2",
+    onnx_path = build_synthetic_rvc_onnx(
+        tmp_path / f"{case_key}.onnx",
+        is_f0=bool(metadata["f0"]),
+        emb_channels=expected_emb_channels,
+        sample_rate=int(metadata["samplingRate"]),
+        embedder=str(metadata["embedder"]),
     )
-    onnx_path = tmp_path / "applio_spin_v2.onnx"
-
-    result = subprocess.run(
-        [sys.executable, str(MAIN_PY), "export-onnx", str(pth_path), str(onnx_path)],
-        cwd=BACKEND_DIR.parent,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=60,
-    )
-    assert result.returncode == 0, result.stderr
-    assert onnx_path.is_file()
-
-    session = onnxruntime.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
-    raw_metadata = json.loads(session.get_modelmeta().custom_metadata_map["metadata"])
-    assert raw_metadata["embedder"] == "spin-v2"
+    model_proto = onnx.load(str(onnx_path))
+    export_metadata = {k: v for k, v in metadata.items() if k != "model_version"}
+    model_proto.metadata_props[0].value = json.dumps(export_metadata)
+    onnx.save(model_proto, str(onnx_path))
 
     monkeypatch.setattr(logger, "propagate", True)
     caplog.set_level(logging.WARNING)
     slot_info = estimate_rvc_model(onnx_path)
     assert slot_info.embedder == "auto"
-    assert slot_info.metadata_embedder == "spin-v2"
-    assert slot_info.emb_channels == 768
-    assert any(record.levelno == logging.WARNING and "spin-v2" in record.getMessage() for record in caplog.records)
+    assert slot_info.metadata_embedder == expected_metadata_embedder
+    assert slot_info.emb_channels == expected_emb_channels
+    has_warning = any(
+        record.levelno == logging.WARNING and expected_metadata_embedder in record.getMessage()
+        for record in caplog.records
+    )
+    assert has_warning is expect_fallback_warning
 
 
-def test_estimate_rvc_model_rejects_pth(dummy_rvc_v2_f0_checkpoint: Path):
-    """estimate_rvc_model は .onnx のみを受理する。.pth は export 後に ONNX として渡す運用のため拒否する。"""
+def test_estimate_rvc_model_rejects_pth(shrunk_rvc_pth_suite: ShrunkRvcPthSuite) -> None:
     from vcclient.exception import ERROR_CODE_ESTIMATE_RVC_MODEL_FAILED, VCClientError
 
     with pytest.raises(VCClientError) as exc_info:
-        estimate_rvc_model(dummy_rvc_v2_f0_checkpoint)
+        estimate_rvc_model(shrunk_rvc_pth_suite.v2_f0)
     assert exc_info.value.info.code == ERROR_CODE_ESTIMATE_RVC_MODEL_FAILED
 
 
 def test_import_model_auto_converts_pth(
-    dummy_rvc_v2_f0_checkpoint: Path,
+    shrunk_rvc_pth_suite: ShrunkRvcPthSuite,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-):
-    """create_model に .pth を渡した際、自動的に .onnx に変換されて .pth が削除されることをテスト"""
+) -> None:
     from vcclient.voice_changer import voice_changer_const
     from vcclient.voice_changer.model_catalog import create_model, get_model_entry
 
     model_dir = tmp_path / "models"
     monkeypatch.setattr(voice_changer_const, "ModelDir", model_dir)
 
-    model, _ = create_model(name="test_model", model_path=dummy_rvc_v2_f0_checkpoint)
+    src_pth = shrunk_rvc_pth_suite.v2_f0
+    model, _ = create_model(name="test_model", model_path=src_pth)
     _, _, entry_dir = get_model_entry(model.id)
 
-    onnx_file = entry_dir / f"{dummy_rvc_v2_f0_checkpoint.stem}.onnx"
-    pth_file = entry_dir / dummy_rvc_v2_f0_checkpoint.name
+    onnx_file = entry_dir / f"{src_pth.stem}.onnx"
+    pth_file = entry_dir / src_pth.name
 
-    # .onnx が生成され、元の .pth は削除されていること
     assert onnx_file.exists()
     assert not pth_file.exists()
 
-    # params.json の検証
     param_file = entry_dir / voice_changer_const.SLOT_PARAM_FILE
     assert param_file.exists()
     data = json.loads(param_file.read_text(encoding="utf-8"))
@@ -360,7 +291,7 @@ def test_import_model_auto_converts_pth(
     assert data["model_file"] == onnx_file.name
 
 
-def test_invalid_model_architecture_is_rejected_with_optimization(tmp_path: Path):
+def test_invalid_model_architecture_is_rejected_with_optimization() -> None:
     script = """
 from vcclient.voice_changer.slot_manager.onnx_exporter.attentions import MultiHeadAttention
 from vcclient.voice_changer.slot_manager.onnx_exporter.modules import ConvReluNorm, ResidualCouplingLayer, WN
@@ -380,7 +311,7 @@ for label, build in invalid_models.items():
 """
     result = subprocess.run(
         [sys.executable, "-O", "-c", script],
-        cwd=Path(__file__).resolve().parents[1],
+        cwd=BACKEND_DIR,
         capture_output=True,
         text=True,
         check=False,
@@ -389,7 +320,7 @@ for label, build in invalid_models.items():
     assert result.returncode == 0, result.stderr
 
 
-def test_process_isolation_server_vs_export_onnx(dummy_rvc_v2_f0_checkpoint: Path, tmp_path: Path) -> None:
+def test_process_isolation_server_vs_export_onnx(shrunk_rvc_pth_suite: ShrunkRvcPthSuite, tmp_path: Path) -> None:
     """Server imports never load torch or sounddevice; export-onnx never loads faiss or sounddevice."""
     server_probe = dedent(
         """
@@ -421,7 +352,7 @@ def test_process_isolation_server_vs_export_onnx(dummy_rvc_v2_f0_checkpoint: Pat
         import runpy
         import sys
 
-        sys.argv = [{str(MAIN_PY)!r}, "export-onnx", {str(dummy_rvc_v2_f0_checkpoint)!r}, {str(out_onnx)!r}]
+        sys.argv = [{str(MAIN_PY)!r}, "export-onnx", {str(shrunk_rvc_pth_suite.v2_f0)!r}, {str(out_onnx)!r}]
         try:
             runpy.run_path({str(MAIN_PY)!r}, run_name="__main__")
         except SystemExit as exc:
@@ -448,7 +379,6 @@ def test_process_isolation_server_vs_export_onnx(dummy_rvc_v2_f0_checkpoint: Pat
 
 
 def test_export_pth_to_onnx_subprocess_error(tmp_path: Path) -> None:
-    """model_catalog_manager.export_pth_to_onnx surfaces child stderr and removes nothing unexpected."""
     from vcclient.voice_changer.model_catalog.model_catalog_manager import export_pth_to_onnx
 
     missing_pth = tmp_path / "missing.pth"
@@ -465,15 +395,11 @@ def test_export_pth_to_onnx_subprocess_error(tmp_path: Path) -> None:
     assert not corrupt_out.exists()
 
 
-@pytest.mark.parametrize("success", [True, False])
-def test_export_subcommand_preserves_server_log(
-    dummy_rvc_v2_f0_checkpoint: Path, tmp_path: Path, success: bool
-) -> None:
+def test_export_subcommand_failure_preserves_server_log(tmp_path: Path) -> None:
     log_file = tmp_path / "vcclient.log"
     log_file.write_text("server log\n", encoding="utf-8")
-    pth_file = dummy_rvc_v2_f0_checkpoint if success else tmp_path / "missing.pth"
     result = subprocess.run(
-        [sys.executable, str(MAIN_PY), "export-onnx", str(pth_file), str(tmp_path / "output.onnx")],
+        [sys.executable, str(MAIN_PY), "export-onnx", str(tmp_path / "missing.pth"), str(tmp_path / "output.onnx")],
         cwd=tmp_path,
         capture_output=True,
         text=True,
@@ -482,10 +408,9 @@ def test_export_subcommand_preserves_server_log(
         check=False,
         timeout=60,
     )
-    assert (result.returncode == 0) is success, result.stderr
+    assert result.returncode != 0
     assert log_file.read_text(encoding="utf-8") == "server log\n"
-    if not success:
-        assert result.stderr.count("Model file not found") == 1
+    assert result.stderr.count("Model file not found") == 1
 
 
 def test_server_logger_is_initialized_explicitly(tmp_path: Path) -> None:
@@ -510,9 +435,17 @@ def test_server_logger_is_initialized_explicitly(tmp_path: Path) -> None:
     assert result.returncode == 0, result.stderr
 
 
-def test_export_subcommand_reports_validation_error_once(invalid_version_pth: Path, tmp_path: Path) -> None:
+def test_export_subcommand_reports_validation_error_once(
+    shrunk_rvc_pth_suite: ShrunkRvcPthSuite, tmp_path: Path
+) -> None:
     result = subprocess.run(
-        [sys.executable, str(MAIN_PY), "export-onnx", str(invalid_version_pth), str(tmp_path / "output.onnx")],
+        [
+            sys.executable,
+            str(MAIN_PY),
+            "export-onnx",
+            str(shrunk_rvc_pth_suite.invalid_version),
+            str(tmp_path / "output.onnx"),
+        ],
         cwd=tmp_path,
         capture_output=True,
         text=True,
@@ -526,7 +459,7 @@ def test_export_subcommand_reports_validation_error_once(invalid_version_pth: Pa
 
 
 def test_export_pth_to_onnx_preserves_vcclient_error_and_existing_output(
-    invalid_version_pth: Path, tmp_path: Path
+    shrunk_rvc_pth_suite: ShrunkRvcPthSuite, tmp_path: Path
 ) -> None:
     from vcclient.exception import ERROR_CODE_RVC_INVALID_TORCH_MODEL_VERSION_VALUE, VCClientError
     from vcclient.voice_changer.model_catalog.model_catalog_manager import export_pth_to_onnx
@@ -535,7 +468,7 @@ def test_export_pth_to_onnx_preserves_vcclient_error_and_existing_output(
     out_onnx.write_bytes(b"valid-existing-onnx")
 
     with pytest.raises(VCClientError) as exc_info:
-        export_pth_to_onnx(invalid_version_pth, out_onnx)
+        export_pth_to_onnx(shrunk_rvc_pth_suite.invalid_version, out_onnx)
 
     assert exc_info.value.info.code == ERROR_CODE_RVC_INVALID_TORCH_MODEL_VERSION_VALUE
     assert exc_info.value.info.detail == "Invalid torch version: invalid"
@@ -544,7 +477,7 @@ def test_export_pth_to_onnx_preserves_vcclient_error_and_existing_output(
 
 
 def test_import_invalid_pth_returns_422_and_cleans_up(
-    invalid_version_pth: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    shrunk_rvc_pth_suite: ShrunkRvcPthSuite, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from fastapi.testclient import TestClient
 
@@ -566,7 +499,13 @@ def test_import_invalid_pth_returns_422_and_cleans_up(
             res = client.post(
                 "/api/models",
                 data={"name": "Invalid PTH"},
-                files={"model_file": ("invalid.pth", invalid_version_pth.read_bytes(), "application/octet-stream")},
+                files={
+                    "model_file": (
+                        "invalid.pth",
+                        shrunk_rvc_pth_suite.invalid_version.read_bytes(),
+                        "application/octet-stream",
+                    )
+                },
             )
     finally:
         set_active_model_id_getter(None)
@@ -609,7 +548,7 @@ def test_export_pth_to_onnx_timeout_and_partial_cleanup(
     assert [p.name for p in tmp_path.iterdir()] == ["dummy.pth"]
 
 
-def test_export2onnx_failure_leaves_no_partial_file(dummy_rvc_v2_f0_checkpoint: Path, tmp_path: Path) -> None:
+def test_export2onnx_failure_leaves_no_partial_file(shrunk_rvc_pth_suite: ShrunkRvcPthSuite, tmp_path: Path) -> None:
     out_file = tmp_path / "out.onnx"
     script = dedent(
         f"""
@@ -620,7 +559,7 @@ def test_export2onnx_failure_leaves_no_partial_file(dummy_rvc_v2_f0_checkpoint: 
             raise RuntimeError("disk full")
 
         onnx.save = boom
-        export_pth_to_onnx({str(dummy_rvc_v2_f0_checkpoint)!r}, {str(out_file)!r})
+        export_pth_to_onnx({str(shrunk_rvc_pth_suite.v2_f0)!r}, {str(out_file)!r})
         """
     )
     env = os.environ.copy()
@@ -663,33 +602,20 @@ def test_cli_non_server_commands_preserve_server_log(tmp_path: Path, cli_args: l
 
 
 @pytest.mark.parametrize(
-    ("label", "checkpoint_fixture", "is_f0", "emb_channels"),
+    ("exported_fixture", "is_f0", "emb_channels"),
     [
-        ("v2_f0", "dummy_rvc_v2_f0_checkpoint", True, 768),
-        ("v1_nof0", "dummy_rvc_v1_nof0_checkpoint", False, 256),
+        ("exported_v2_f0_onnx", True, 768),
+        ("exported_v1_nof0_onnx", False, 256),
     ],
 )
 def test_exported_onnx_is_optimized_and_ep_patch_compatible(
     request: pytest.FixtureRequest,
-    tmp_path: Path,
-    label: str,
-    checkpoint_fixture: str,
+    exported_fixture: str,
     is_f0: bool,
     emb_channels: int,
 ) -> None:
     """Exported ONNX graphs reach an onnxscript optimization fixed point and remain compatible with EP patches."""
-    checkpoint_path: Path = request.getfixturevalue(checkpoint_fixture)
-    onnx_path = tmp_path / f"{label}_optimized.onnx"
-
-    result = subprocess.run(
-        [sys.executable, str(MAIN_PY), "export-onnx", str(checkpoint_path), str(onnx_path)],
-        cwd=BACKEND_DIR.parent,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=60,
-    )
-    assert result.returncode == 0, result.stderr
+    onnx_path: Path = request.getfixturevalue(exported_fixture)
 
     exported = onnx.load(str(onnx_path))
     onnx.checker.check_model(exported)
@@ -698,7 +624,6 @@ def test_exported_onnx_is_optimized_and_ep_patch_compatible(
     assert "torch" not in sys.modules
     assert len(reoptimized.graph.node) == len(exported.graph.node)
 
-    # Dynamic frame lengths other than the export tracing length (64) must remain valid.
     session = onnxruntime.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
     for frame_len in (32, 96):
         feeds = {

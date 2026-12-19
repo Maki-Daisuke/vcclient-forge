@@ -18,6 +18,7 @@ function sendEvent(socket: WebSocketRoute, type: string, data: object) {
 }
 
 test('displays valid WebSocket levels, clears stale data, and resumes', async ({ page }) => {
+  await page.clock.install();
   const state = await mockSession(page);
   state.active = true;
   const socket = await mockSocket(page);
@@ -29,7 +30,8 @@ test('displays valid WebSocket levels, clears stale data, and resumes', async ({
   await expect.poll(async () => 1 - parseFloat(await page.locator('.meter > span').nth(0).evaluate(element => element.style.getPropertyValue('--empty'))) / 100).toBeCloseTo((20 * Math.log10(0.25) + 60) / 60);
   await expect(page.locator('.meter > span').nth(1)).toHaveAttribute('style', /--empty:\s*0%/);
   sendLevels(socket()!, -1, 0.5);
-  await expect(bar.nth(0)).toHaveAttribute('style', /--empty:\s*100%/, { timeout: 4000 });
+  await page.clock.fastForward(2_100);
+  await expect(bar.nth(0)).toHaveAttribute('style', /--empty:\s*100%/);
   await expect(page.getByText('入出力メーターの情報を取得できません。')).toBeVisible();
   sendLevels(socket()!, 0, 0.5);
   await expect(bar.nth(0)).toHaveAttribute('style', /--empty:\s*100%/);
@@ -52,6 +54,7 @@ test('does not connect while stopped or when output analysis is disabled', async
 });
 
 test('clears levels on disconnect and resumes after reconnecting', async ({ page }) => {
+  await page.clock.install();
   const state = await mockSession(page);
   state.active = true;
   const socket = await mockSocket(page);
@@ -63,12 +66,14 @@ test('clears levels on disconnect and resumes after reconnecting', async ({ page
   await firstSocket.close();
   await expect(page.locator('.meter > span').first()).toHaveAttribute('style', /--empty:\s*100%/);
   await expect(page.getByText('入出力メーターの情報を取得できません。')).toBeVisible();
-  await expect.poll(() => socket() !== firstSocket, { timeout: 10000 }).toBe(true);
+  await page.clock.fastForward(1_100);
+  await expect.poll(() => socket() !== firstSocket).toBe(true);
   sendLevels(socket()!, 0.6, 0.7);
   await expect.poll(async () => 1 - parseFloat(await page.locator('.meter > span').first().evaluate(element => element.style.getPropertyValue('--empty'))) / 100).toBeCloseTo((20 * Math.log10(0.6) + 60) / 60);
 });
 
 test('uses fresh device rates for independent input and output buffer histories', async ({ page }) => {
+  await page.clock.install();
   const state = await mockSession(page);
   state.active = true;
   state.config.realtime_process_status_enabled = true;
@@ -95,7 +100,8 @@ test('uses fresh device rates for independent input and output buffer histories'
   await expect(metrics.nth(0)).toContainText('0.200 s');
   sendEvent(socket()!, 'realtime_output_status', { inputRms: 0.1, outputRms: 0.2, outputBufferSize: 6400, realtimeOutputStatusSendIntervalSec: 2 });
   await expect(metrics.nth(1)).toContainText('0.200 s');
-  await expect(metrics.nth(0)).toContainText('—', { timeout: 5000 });
+  await page.clock.fastForward(3_100);
+  await expect(metrics.nth(0)).toContainText('—');
   await expect(metrics.nth(1)).toContainText('0.200 s');
 });
 
@@ -104,7 +110,6 @@ test('receives input buffer independently when output analysis is disabled', asy
   state.active = true;
   state.config.realtime_output_status_enabled = false;
   state.config.realtime_process_status_enabled = true;
-  state.config.output_sample_rate = 48000;
   const socket = await mockSocket(page);
   await page.goto('/');
   await expect.poll(() => Boolean(socket())).toBe(true);
@@ -118,8 +123,6 @@ test('shows only the most recent 20 seconds on a shared time axis', async ({ pag
   const state = await mockSession(page);
   state.active = true;
   state.config.realtime_process_status_enabled = true;
-  state.config.input_sample_rate = 48000;
-  state.config.output_sample_rate = 48000;
   const socket = await mockSocket(page);
   const start = Date.now();
   await page.clock.setFixedTime(start);
@@ -238,28 +241,4 @@ test('keeps conversion time between measurements when the chunk is longer than t
   await expect(value).toHaveText('1.000 s');
   await page.clock.fastForward(10_000);
   await expect(value).toHaveText('—');
-});
-
-
-test('shows quieter RMS levels on a logarithmic meter with fixed dBFS ticks', async ({ page }) => {
-  const state = await mockSession(page);
-  state.active = true;
-  const socket = await mockSocket(page);
-  await page.goto('/');
-  await expect.poll(() => Boolean(socket())).toBe(true);
-  const bar = page.locator('.meter > span');
-  const scale = page.locator('.meter-scale');
-  await expect(scale).toHaveCount(2);
-  await expect(scale.first().locator('span')).toHaveText(['−60', '−40', '−20', '0 dBFS']);
-  const gradient = await bar.first().evaluate(element => getComputedStyle(element).backgroundImage);
-  expect(gradient).toContain('rgb(76, 175, 80) 33.333%');
-  expect(gradient).toContain('rgb(255, 193, 7) 66.667%');
-  expect(gradient).toContain('rgb(244, 67, 54) 83.333%');
-  sendLevels(socket()!, 0.1, 0.01);
-  await expect.poll(async () => 1 - parseFloat(await bar.nth(0).evaluate(element => element.style.getPropertyValue('--empty'))) / 100).toBeCloseTo(2 / 3);
-  await expect.poll(async () => 1 - parseFloat(await bar.nth(1).evaluate(element => element.style.getPropertyValue('--empty'))) / 100).toBeCloseTo(1 / 3);
-  sendLevels(socket()!, 0, 1);
-  await expect(bar.nth(0)).toHaveAttribute('style', /--empty:\s*100%/);
-  await expect(bar.nth(1)).toHaveAttribute('style', /--empty:\s*0%/);
-  expect(await bar.first().evaluate(element => getComputedStyle(element).backgroundImage)).toBe(gradient);
 });

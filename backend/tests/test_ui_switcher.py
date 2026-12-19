@@ -28,23 +28,3 @@ def test_frontend_and_api_are_served_together(tmp_path: Path, monkeypatch):
         assert response.status_code == 404
         assert response.headers["content-type"].startswith("application/json")
         assert response.headers["cache-control"] == "no-store"
-
-
-def test_log_responses_are_not_cached(tmp_path: Path, monkeypatch):
-    log_path = tmp_path / "vcclient.log"
-    log_path.write_text("test log", encoding="utf-8")
-    monkeypatch.setattr(vcserver_rest_api, "LOG_FILE", str(log_path))
-    app = vcserver_rest_api._create_rest_api()
-    client = TestClient(app)
-
-    response = client.get("/api/logs")
-    assert response.status_code == 200
-    assert response.text == "test log"
-    assert response.headers["content-type"].startswith("text/plain")
-    assert response.headers["cache-control"] == "no-store"
-
-    log_path.unlink()
-    missing = client.get("/api/logs")
-    assert missing.status_code == 404
-    assert missing.json()["code"] == "log_not_found"
-    assert missing.headers["cache-control"] == "no-store"

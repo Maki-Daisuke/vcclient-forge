@@ -1,5 +1,7 @@
 import { test, expect } from './test-fixtures';
-import { slots, fulfillCatalog, mockCatalog } from './catalog-fixtures';
+import { configuration, slots, fulfillCatalog, mockCatalog } from './catalog-fixtures';
+import { parseCatalog } from '../src/lib/api';
+import { ApiError } from '../src/lib/api-error';
 
 test.beforeEach(async ({ page }) => {
   await page.route('**/api/models/*/icon**', route => route.fulfill({ status: 404 }));
@@ -78,54 +80,36 @@ test('network failure clears old models and reload recovers the current selectio
   await expect(page.locator('.models-panel').getByRole('alert')).toHaveCount(0);
 });
 
-test('reloads /api/models on manual reload', async ({ page }) => {
-  let calls = 0;
-  let currentModels: Record<string, unknown>[] = slots;
-  await page.route('**/api/**', async route => {
-    const url = new URL(route.request().url());
-    if (url.pathname === '/api/models') {
-      calls++;
-      return route.fulfill({ json: currentModels });
-    }
-    return fulfillCatalog(route);
-  });
+test('rejects HTML in place of JSON without rendering partial models', async ({ page }) => {
+  await page.route('**/api/**', route => new URL(route.request().url()).pathname === '/api/models'
+    ? route.fulfill({ contentType: 'text/html', body: '<html>wrong server</html>' }) : fulfillCatalog(route));
   await page.goto('/');
-  await expect(page.locator('.model-card')).toHaveCount(2);
-  expect(calls).toBe(1);
-  currentModels = [...slots, { ...slots[0], id: 'model_c', name: 'Test model C' }];
-  await page.getByRole('button', { name: '再読み込み', exact: true }).click();
-  await expect(page.getByRole('button', { name: 'Test model C', exact: true })).toBeVisible();
-  expect(calls).toBe(2);
+  await expect(page.locator('.models-panel').getByRole('alert')).toContainText('応答形式が想定と異なる');
+  await expect(page.locator('.model-card')).toHaveCount(0);
 });
 
-for (const invalid of [
-  { name: 'HTML in place of JSON', response: { contentType: 'text/html', body: '<html>wrong server</html>' } },
-  { name: 'an unexpected list envelope', response: { json: { models: slots } } },
-  { name: 'a nonstring ID', response: { json: [{ ...slots[0], id: 7 }] } },
-  { name: 'duplicate IDs', response: { json: [slots[0], slots[0]] } },
-]) {
-  test(`rejects ${invalid.name}`, async ({ page }) => {
-    await page.route('**/api/**', route => new URL(route.request().url()).pathname === '/api/models'
-      ? route.fulfill(invalid.response) : fulfillCatalog(route));
-    await page.goto('/');
-    await expect(page.locator('.models-panel').getByRole('alert')).toContainText('応答形式が想定と異なる');
-    await expect(page.locator('.model-card')).toHaveCount(0);
-  });
-}
+test('parseCatalog rejects malformed model lists and invalid selected model IDs', () => {
+  const validSettings = { data: configuration, etag: '"settings-1"' };
+  const invalidCases: Array<{ name: string; models: unknown; settings: unknown }> = [
+    { name: 'unexpected list envelope', models: { models: slots }, settings: configuration },
+    { name: 'non-string ID', models: [{ ...slots[0], id: 7 }], settings: configuration },
+    { name: 'blank ID', models: [{ ...slots[0], id: '   ' }], settings: configuration },
+    { name: 'duplicate IDs', models: [slots[0], slots[0]], settings: configuration },
+    { name: 'non-boolean supports_f0', models: [{ ...slots[0], supports_f0: 'true' }], settings: configuration },
+    { name: 'unknown embedder selection', models: [{ ...slots[0], embedder: 'unknown' }], settings: configuration },
+    { name: 'non-string current model_id', models: slots, settings: { ...configuration, model_id: 7 } },
+  ];
+  for (const scenario of invalidCases) {
+    expect(() => parseCatalog(scenario.models, { data: scenario.settings, etag: validSettings.etag }), scenario.name)
+      .toThrow(ApiError);
+  }
+});
 
 test('a failed configuration request does not publish a partial list', async ({ page }) => {
   await page.route('**/api/**', route => route.request().url().endsWith('/settings')
     ? route.fulfill({ status: 503 }) : fulfillCatalog(route));
   await page.goto('/');
   await expect(page.locator('.models-panel').getByRole('alert')).toContainText('HTTP 503');
-  await expect(page.locator('.model-card')).toHaveCount(0);
-});
-
-test('an invalid current model ID does not silently choose a model', async ({ page }) => {
-  await page.route('**/api/**', route => route.request().url().endsWith('/settings')
-    ? route.fulfill({ json: { model_id: 7 } }) : fulfillCatalog(route));
-  await page.goto('/');
-  await expect(page.locator('.models-panel').getByRole('alert')).toContainText('応答形式が想定と異なる');
   await expect(page.locator('.model-card')).toHaveCount(0);
 });
 

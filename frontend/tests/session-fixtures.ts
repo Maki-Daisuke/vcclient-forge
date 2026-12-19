@@ -6,7 +6,7 @@ import {
   outputDevices,
   slots,
   fulfillCatalog,
-  mockCatalog,
+  seedExpandedControlSections,
 } from './catalog-fixtures';
 
 export async function readMultipart(request: Request): Promise<FormData> {
@@ -15,8 +15,10 @@ export async function readMultipart(request: Request): Promise<FormData> {
   }).formData();
 }
 
-export async function mockSession(page: Page) {
-  await mockCatalog(page);
+export async function mockSession(page: Page, options: { expandSections?: boolean } = {}) {
+  if (options.expandSections !== false) {
+    await seedExpandedControlSections(page);
+  }
 
   let activeFlag = false;
   let startingFlag = false;
@@ -26,7 +28,7 @@ export async function mockSession(page: Page) {
   const modelRevs: Record<string, number> = {};
 
   const state = {
-    config: { ...configuration, future_setting: { keep: [1, 2] } } as Record<string, unknown>,
+    config: { ...configuration } as Record<string, unknown>,
     models: structuredClone(slots) as Record<string, unknown>[],
     passThrough: false,
     recording: false,
@@ -59,14 +61,12 @@ export async function mockSession(page: Page) {
     startStatus: 200,
     startErrorCode: 'session_start_failed',
     startErrorMessage: 'Test start failure',
-    rollback: false,
     enforceEtag: false,
     gate: null as Promise<void> | null,
     modelGate: null as Promise<void> | null,
     sessionGate: null as Promise<void> | null,
     asyncStartError: null as { code: string; message: string; details?: Record<string, unknown> } | null,
     modelStatus: 200,
-    modelRollback: false,
     writes: [] as Record<string, unknown>[],
     sessionWrites: [] as Record<string, unknown>[],
     operations: [] as string[],
@@ -141,16 +141,15 @@ export async function mockSession(page: Page) {
       const updated = model
         ? { ...model, has_icon: true, icon_revision: Number(model.icon_revision ?? 0) + 1 }
         : undefined;
-      if (state.modelStatus === 200 && !state.modelRollback && updated) {
+      if (state.modelStatus === 200 && updated) {
         state.models = state.models.map(item => item.id === id ? updated : item);
       }
-      const current = state.models.find(item => item.id === id) ?? model;
       const etag = state.modelStatus === 200 ? bumpModelEtag(id) : getModelEtag(id);
       await route.fulfill({
         status: state.modelStatus,
         headers: { ETag: etag },
         json: state.modelStatus === 200
-          ? (state.modelRollback ? current : updated)
+          ? updated
           : { code: 'internal_error', message: 'Test icon save failure' },
       });
       --state.inFlight;
@@ -186,16 +185,15 @@ export async function mockSession(page: Page) {
       state.maxInFlight = Math.max(state.maxInFlight, ++state.inFlight);
       if (state.modelGate) await state.modelGate;
       const updated = model ? { ...model, ...payload } : undefined;
-      if (state.modelStatus === 200 && !state.modelRollback && model && updated) {
+      if (state.modelStatus === 200 && model && updated) {
         Object.assign(model, updated);
       }
-      const current = state.models.find(item => item.id === id) ?? model;
       const etag = state.modelStatus === 200 ? bumpModelEtag(id) : getModelEtag(id);
       await route.fulfill({
         status: state.modelStatus,
         headers: { ETag: etag },
         json: state.modelStatus === 200
-          ? (state.modelRollback ? current : updated)
+          ? updated
           : { code: 'internal_error', message: 'Test model save failure' },
       });
       --state.inFlight;
@@ -226,7 +224,7 @@ export async function mockSession(page: Page) {
       state.writes.push(payload);
       state.maxInFlight = Math.max(state.maxInFlight, ++state.inFlight);
       if (state.gate) await state.gate;
-      if (state.putStatus === 200 && !state.rollback) state.config = payload;
+      if (state.putStatus === 200) state.config = payload;
       const etag = state.putStatus === 200 ? nextSettingsEtag() : currentSettingsEtag();
       await route.fulfill({
         status: state.putStatus,
@@ -358,11 +356,9 @@ export async function mockSession(page: Page) {
           json: { code: 'internal_error', message: 'Test session update failure' },
         });
       }
-      if (!state.rollback) {
-        snapshotValue = { ...payload };
-        state.passThrough = Boolean(payload.pass_through);
-        state.recording = Boolean(payload.recording);
-      }
+      snapshotValue = { ...payload };
+      state.passThrough = Boolean(payload.pass_through);
+      state.recording = Boolean(payload.recording);
       --state.inFlight;
       return route.fulfill({
         status: 200,

@@ -43,11 +43,12 @@ def has_noise_gate_onset(samples: np.ndarray, threshold_db: float, sample_rate: 
     threshold_power = 10.0 ** (threshold_db / 10.0)
     if full_size:
         blocks = samples[:full_size].reshape(-1, window)
-        if np.any(np.mean(np.square(blocks), axis=1) >= threshold_power):
+        if bool(np.any(np.einsum("ij,ij->i", blocks, blocks) >= threshold_power * window)):
             return True
     if full_size < samples.size:
         # Overlap the last window so a short remainder cannot trigger on a single sample.
-        return bool(np.mean(np.square(samples[-window:])) >= threshold_power)
+        tail = samples[-window:]
+        return float(np.dot(tail, tail)) >= threshold_power * tail.shape[0]
     return False
 
 
@@ -60,7 +61,7 @@ def evaluate_chunk_noise_gate(
     below_threshold_samples: int,
 ) -> tuple[bool, int]:
     """Evaluate OBS-style noise gate state for a 1D float chunk and return `(is_open, below_samples)`."""
-    vol = float(np.sqrt(np.mean(np.square(samples)))) if samples.size > 0 else 0.0
+    vol = math.sqrt(float(np.dot(samples, samples)) / samples.size) if samples.size > 0 else 0.0
     vol_db = -np.inf if vol < 1e-06 else 20.0 * math.log10(vol)
     next_open, next_below = update_noise_gate_state(
         vol_db,

@@ -6,7 +6,7 @@ from typing import Any
 import numpy as np
 import onnxruntime
 
-from vcclient.device import DeviceConfig, get_device
+from vcclient.device import DeviceConfig, OrtSingleOutputRunner, get_device
 from vcclient.logger import logger
 
 from ...data_types.voice_changer_data_types import EmbedderInfo
@@ -24,6 +24,9 @@ class ContentvecOnnx(Embedder):
     onnx_session: onnxruntime.InferenceSession
     isHalf: bool | None = None
     device: DeviceConfig | None = None
+    _output_names: list[str] | None = None
+    _input_buf: np.ndarray | None = None
+    _ort_runner: OrtSingleOutputRunner | None = None
 
     def load_model(
         self,
@@ -40,6 +43,9 @@ class ContentvecOnnx(Embedder):
         self.embedder_type = embedder_type
         self.deviceId = self.device.id
         self.layer = layer
+        self._output_names = ["units9"] if layer == 9 else ["unit12"]
+        if self._ort_runner is not None:
+            self._ort_runner.clear()
 
         self.onnx_session, self.candidate_onnx_providers, self.candidate_onnx_provider_options = (
             self.device.create_session(model_file, patch_type="embedder")
@@ -74,17 +80,24 @@ class ContentvecOnnx(Embedder):
                 raise RuntimeError(
                     f"Exeption in {self.__class__.__name__} audio.ndim is not 1 (size :{audio.ndim}, {audio.shape})"
                 )
-            audio = audio.reshape(1, -1)
-            if self.isHalf:
-                unit = self.onnx_session.run(["units9", "unit12", "unit12s"], {"audio": audio.astype(np.float16)})
+            target_dtype = np.dtype(np.float16 if self.isHalf else np.float32)
+            n = audio.shape[0]
+            if audio.dtype == target_dtype and audio.flags.c_contiguous:
+                audio_2d = audio.reshape(1, n)
             else:
-                unit = self.onnx_session.run(["units9", "unit12", "unit12s"], {"audio": audio.astype(np.float32)})
-            if self.layer == 9:
-                res = unit[0]
-                return res
-            else:
-                res = unit[1]
-                return res
+                if self._input_buf is None or self._input_buf.shape != (1, n) or self._input_buf.dtype != target_dtype:
+                    self._input_buf = np.empty((1, n), dtype=target_dtype)
+                np.copyto(self._input_buf[0], audio, casting="unsafe")
+                audio_2d = self._input_buf
+
+            output_name = (
+                self._output_names[0] if self._output_names is not None else ("units9" if self.layer == 9 else "unit12")
+            )
+            runner = self._ort_runner
+            if runner is None:
+                runner = OrtSingleOutputRunner()
+                self._ort_runner = runner
+            return runner.run(self.onnx_session, output_name, {"audio": audio_2d})
         except Exception as e:
             raise RuntimeError(f"Exeption in {self.__class__.__name__}", e)
 
