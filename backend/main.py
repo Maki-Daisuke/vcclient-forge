@@ -224,7 +224,8 @@ def start_server(
     try:
         stop_app()
         vcserver.stop()
-        VoiceChanger.get_instance().stop_convert_chunk_bulk()
+        if (vc := VoiceChanger.peek_instance()) is not None:
+            vc.stop_convert_chunk_bulk()
     except KeyboardInterrupt:
         print("\nforce exit vcclient.", flush=True)
         os._exit(1)

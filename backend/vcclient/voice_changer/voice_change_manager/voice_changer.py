@@ -74,16 +74,9 @@ class VoiceChanger(EventEmitter):
         return cls._instance
 
     @classmethod
-    def get_or_create_raw(cls) -> VoiceChanger:
-        if cls._instance is None:
-            cls._instance = cls()
-        return cls._instance
-
-    @classmethod
     def get_instance(cls) -> VoiceChanger:
         if cls._instance is None:
             cls._instance = cls()
-        cls._instance.check_and_update_pipeline()
         return cls._instance
 
     def check_and_update_pipeline(self) -> None:

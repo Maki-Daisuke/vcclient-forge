@@ -126,3 +126,35 @@ async def test_status_event_from_audio_thread_reaches_websocket_client(monkeypat
         server.should_exit = True
         await asyncio.to_thread(thread.join, 5)
         assert not thread.is_alive()
+
+
+def test_subscribe_core_events_does_not_load_pipeline(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(vcserver_websocket.VoiceChanger, "_instance", None)
+    monkeypatch.setattr(vcserver_websocket.LocalVoiceChangerInterface, "get_instance", EventEmitter)
+
+    def fail_check_and_update_pipeline(_self: object) -> None:
+        raise AssertionError("subscribe_core_events must not call check_and_update_pipeline")
+
+    monkeypatch.setattr(
+        vcserver_websocket.VoiceChanger,
+        "check_and_update_pipeline",
+        fail_check_and_update_pipeline,
+    )
+
+    hub = vcserver_websocket.WebSocketHub()
+    received: list[tuple[str, dict[str, object]]] = []
+    monkeypatch.setattr(hub, "broadcast_status", lambda event_type, data: received.append((event_type, data)))
+
+    vc = None
+    try:
+        hub.subscribe_core_events()
+        vc = vcserver_websocket.VoiceChanger.peek_instance()
+        assert vc is not None
+        assert vc.vc_pipeline is None
+
+        payload: dict[str, object] = {"elapsedTime": 0.05}
+        vc.emit("status", "realtime_process_status", payload)
+        assert received == [("realtime_process_status", payload)]
+    finally:
+        if vc is not None:
+            vc.rnnoise_processor.close()

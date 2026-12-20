@@ -482,7 +482,7 @@ def _run_startup(
         if _generation != gen or _status != "starting":
             return
 
-        vc = VoiceChanger.get_or_create_raw()
+        vc = VoiceChanger.get_instance()
         native_started = False
         bulk_started = False
         try:
@@ -656,7 +656,7 @@ def put_session(
             )
 
         _validate_live_scalars(snapshot, _input_sample_rate)
-        vc = VoiceChanger.get_or_create_raw()
+        vc = VoiceChanger.get_instance()
         _active_snapshot = snapshot
         vc.apply_live_snapshot(snapshot)
         state = _build_state_locked()

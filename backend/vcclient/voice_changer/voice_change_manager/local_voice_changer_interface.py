@@ -215,11 +215,9 @@ class LocalVoiceChangerInterface(EventEmitter):
         with self.lifecycle_lock:
             self.local_voice_changer_enabled = False
             vc = getattr(self, "vc", None) or VoiceChanger.peek_instance()
-            if vc is not None and getattr(vc, "_active_snapshot", None) is not None:
+            if vc is not None:
                 self.vc = vc
-            else:
-                self.vc = VoiceChanger.get_instance()
-            self.vc.stop_convert_chunk_bulk()
+                vc.stop_convert_chunk_bulk()
 
     def run(self) -> None:
         with self.lifecycle_lock:
@@ -247,7 +245,7 @@ class LocalVoiceChangerInterface(EventEmitter):
         if is_session:
             vc = getattr(self, "vc", None) or VoiceChanger.peek_instance()
             if vc is None:
-                vc = VoiceChanger.get_or_create_raw()
+                vc = VoiceChanger.get_instance()
             self.vc = vc
         else:
             self.vc = VoiceChanger.get_instance()

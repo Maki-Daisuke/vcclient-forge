@@ -7,6 +7,7 @@ import pytest
 from vcclient.voice_changer.audio_device_manager import run_on_audio_device_thread
 from vcclient.voice_changer.data_types.data_types import AudioDevice, VoiceChangerConfiguration
 from vcclient.voice_changer.voice_change_manager.local_voice_changer_interface import LocalVoiceChangerInterface
+from vcclient.voice_changer.voice_change_manager.voice_changer import VoiceChanger
 
 
 def test_run_does_not_start_after_stop(monkeypatch):
@@ -114,3 +115,20 @@ def test_setup_fallback_passes_effective_wasapi_exclusive_to_default_sample_rate
     assert interface.input_extra_settings == (("wasapi", True) if expected_exclusive[0] else None)
     assert interface.output_extra_settings == (("wasapi", True) if expected_exclusive[1] else None)
     assert interface.monitor_extra_settings == (("wasapi", True) if expected_exclusive[2] else None)
+
+
+def test_stop_is_noop_when_voice_changer_not_instantiated(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(VoiceChanger, "_instance", None)
+
+    def fail_init(_self: object) -> None:
+        raise AssertionError("LocalVoiceChangerInterface.stop must not instantiate VoiceChanger")
+
+    monkeypatch.setattr(VoiceChanger, "__init__", fail_init)
+
+    interface = LocalVoiceChangerInterface()
+    interface.local_voice_changer_enabled = True
+    interface.stop()
+
+    assert interface.local_voice_changer_enabled is False
+    assert VoiceChanger.peek_instance() is None
+    assert not hasattr(interface, "vc")

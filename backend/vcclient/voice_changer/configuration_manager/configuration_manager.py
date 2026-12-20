@@ -98,8 +98,8 @@ class ConfigurationManager:
         elif not conf.recording_started and self.voice_changer_configuration.recording_started:
             from vcclient.voice_changer.voice_change_manager.voice_changer import VoiceChanger
 
-            vc = VoiceChanger.get_instance()
-            vc.stop_recording()
+            if (vc_existing := VoiceChanger.peek_instance()) is not None:
+                vc_existing.stop_recording()
 
         change_audio = False
         if (

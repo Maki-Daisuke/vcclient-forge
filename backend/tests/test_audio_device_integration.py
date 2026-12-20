@@ -127,7 +127,7 @@ def test_real_audio_device_discovery_and_probing() -> None:
             audio_monitor_device_index=-1,
             output_gain=0.0,
         )
-        vc = VoiceChanger.get_or_create_raw()
+        vc = VoiceChanger.get_instance()
         vc.configure_for_session(
             snapshot,
             _SilentPipeline(),

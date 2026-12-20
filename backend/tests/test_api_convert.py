@@ -29,7 +29,9 @@ def test_convert_chunk_passthrough(monkeypatch):
     t = np.linspace(0, duration_sec, num_samples, endpoint=False, dtype=np.float32)
     audio = 0.5 * np.sin(2 * np.pi * 440 * t)
 
-    res_audio, _ = VoiceChanger.get_instance().convert_chunk(audio)
+    vc = VoiceChanger.get_instance()
+    vc.check_and_update_pipeline()
+    res_audio, _ = vc.convert_chunk(audio)
     assert res_audio is not None
     assert len(res_audio) > 0
     assert not np.isnan(res_audio).any()
