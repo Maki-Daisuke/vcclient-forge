@@ -239,3 +239,48 @@ def test_device_config_create_session_npu_rvc_fallback() -> None:
             patch_type="rmvpe",
         )
         assert providers_rmvpe == ["OpenVINOExecutionProvider", "CPUExecutionProvider"]
+
+
+@pytest.mark.parametrize(
+    ("dml_available", "expected_canonical_ids"),
+    [
+        (False, ["cpu"]),
+        (True, ["cpu", "dml:0"]),
+    ],
+    ids=["directml_unavailable", "directml_available"],
+)
+def test_catalog_windows_directml_gating(
+    monkeypatch: pytest.MonkeyPatch,
+    dml_available: bool,
+    expected_canonical_ids: list[str],
+) -> None:
+    """Verify Windows catalog skips DirectML detection when DmlExecutionProvider is unavailable."""
+    monkeypatch.setattr(dm_module, "_device_catalog", list(dm_module._device_catalog))
+    mock_dml_gpu = GPUInfo(
+        name="[DirectML] NVIDIA GeForce RTX 4090",
+        device_id="0",
+        adapter_ram=24138 * 1024 * 1024,
+        device_id_int=0,
+        discrete=True,
+    )
+    detect_dml = MagicMock(return_value=[mock_dml_gpu])
+
+    with (
+        patch("vcclient.device.device_manager.is_tensorrt_rtx_available", return_value=False),
+        patch("vcclient.device.device_manager.is_cuda_available", return_value=False),
+        patch("platform.system", return_value="Windows"),
+        patch("vcclient.device.device_manager.is_directml_available", return_value=dml_available),
+        patch("vcclient.device.providers.directml.detect_windows_gpus", detect_dml),
+        patch("vcclient.device.device_manager.is_openvino_available", return_value=False),
+        patch("vcclient.device.device_manager.is_webgpu_available", return_value=False),
+    ):
+        catalog = reload_device_catalog()
+
+    assert [d.canonical_id for d in catalog] == expected_canonical_ids
+    if dml_available:
+        detect_dml.assert_called_once()
+        assert catalog[1].provider == "directml"
+        assert catalog[1].device_index == 0
+        assert catalog[1].metadata == {"discrete": True}
+    else:
+        detect_dml.assert_not_called()

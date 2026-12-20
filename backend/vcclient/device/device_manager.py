@@ -56,7 +56,7 @@ def reload_device_catalog() -> list[DeviceConfig]:
 
     # 3. DirectML (Windows) / CoreML (macOS)
     system = platform.system()
-    if system == "Windows":
+    if system == "Windows" and is_directml_available():
         sys_gpus = providers.directml.detect_windows_gpus()
         for g in sys_gpus:
             catalog.append(
@@ -208,6 +208,11 @@ def reconcile_persisted_compute_device(
 def is_cuda_available() -> bool:
     """Check if CUDAExecutionProvider is available in the current runtime environment."""
     return providers.cuda.is_cuda_available()
+
+
+def is_directml_available() -> bool:
+    """Check if DmlExecutionProvider is available in the current runtime environment."""
+    return providers.directml.is_directml_available()
 
 
 def is_tensorrt_rtx_available() -> bool:
