@@ -1,9 +1,20 @@
 from abc import abstractmethod
+from typing import Any
 
 import numpy as np
 
 from ...data_types.voice_changer_data_types import RVCInferencerInfo
 from .inferencer import Inferencer
+
+INT64_DTYPE: np.dtype[np.int64] = np.dtype(np.int64)
+FLOAT32_DTYPE: np.dtype[np.float32] = np.dtype(np.float32)
+
+
+def ensure_c_contiguous(arr: np.ndarray, dtype: np.dtype[Any]) -> np.ndarray:
+    """Return `arr` unchanged when already C-contiguous with `dtype`, otherwise convert."""
+    if arr.dtype == dtype and arr.flags.c_contiguous:
+        return arr
+    return np.ascontiguousarray(arr, dtype=dtype)
 
 
 def extract_onnx_audio_output(raw_output: np.ndarray) -> np.ndarray:

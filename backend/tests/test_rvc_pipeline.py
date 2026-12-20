@@ -18,6 +18,7 @@ from vcclient.voice_changer.session_manager.data_types import SessionSnapshot
 from vcclient.voice_changer.voice_change_manager.vc_pipelines import rvc_pipeline
 from vcclient.voice_changer.voice_change_manager.vc_pipelines.rvc_pipeline import (
     MAX_FORMANT_SHIFT,
+    WARMUP_ITERATIONS,
     RVCPipeline,
     _reconstruct_faiss_queries,
 )
@@ -153,6 +154,20 @@ def test_warmup_runs_real_sessions_and_resets_buffers_including_on_error(
     pipeline = _make_real_pipeline(synthetic_rvc_modules, chunk_sec=0.2, extra_frame_sec=0.1)
     observed: list[np.ndarray] = []
     orig_run = pipeline.run
+    iob_calls: dict[str, list[int]] = {"pitch": [], "embedder": [], "rvc": []}
+
+    for label, comp in (
+        ("pitch", pipeline.pitch_estimator),
+        ("embedder", pipeline.embedder),
+        ("rvc", pipeline.rvc),
+    ):
+        orig_iob = comp.onnx_session.run_with_iobinding
+
+        def tracked_iob(iobinding, _orig=orig_iob, _lbl=label):
+            iob_calls[_lbl].append(id(iobinding))
+            return _orig(iobinding)
+
+        monkeypatch.setattr(comp.onnx_session, "run_with_iobinding", tracked_iob)
 
     def tracked_run(audio: np.ndarray, real_crossfade_sec: float) -> np.ndarray:
         observed.append(audio.copy())
@@ -163,10 +178,23 @@ def test_warmup_runs_real_sessions_and_resets_buffers_including_on_error(
     monkeypatch.setattr(pipeline, "run", tracked_run)
     pipeline.warmup()
 
-    assert len(observed) == 1
-    assert observed[0].shape == (3200,)
-    assert observed[0].dtype == np.float32
-    assert float(np.max(np.abs(observed[0]))) > 0.05
+    assert WARMUP_ITERATIONS == 3
+    assert len(observed) == WARMUP_ITERATIONS
+    for chunk in observed:
+        assert chunk.shape == (3200,)
+        assert chunk.dtype == np.float32
+        assert float(np.max(np.abs(chunk))) > 0.05
+    for label, comp in (
+        ("pitch", pipeline.pitch_estimator),
+        ("embedder", pipeline.embedder),
+        ("rvc", pipeline.rvc),
+    ):
+        runner = getattr(comp, "_ort_runner")
+        assert runner is not None
+        assert runner.cached_shape_count == 1
+        entry = next(iter(runner._cache.values()))
+        assert entry.next_slot == 1
+        assert iob_calls[label] == [id(entry.bindings[1]), id(entry.bindings[0])]
     assert bool(np.all(pipeline.audio_buffer == 0.0))
     assert pipeline.is_gate_open is True
     assert pipeline.noise_gate_below_threshold_samples == 0

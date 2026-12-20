@@ -37,6 +37,9 @@ class OrtSingleOutputRunner:
         self._max_cached_shapes = max_cached_shapes
         self._bound_session_id: int | None = None
         self._cache: OrderedDict[_ShapeKey, _DoubleBufferedBinding] = OrderedDict()
+        self._mru_output_name: str | None = None
+        self._mru_specs: tuple[_InputSpec, ...] | None = None
+        self._mru_entry: _DoubleBufferedBinding | None = None
 
     @property
     def cached_shape_count(self) -> int:
@@ -46,6 +49,26 @@ class OrtSingleOutputRunner:
         """Clear cached IOBinding instances and output buffers."""
         self._cache.clear()
         self._bound_session_id = None
+        self._mru_output_name = None
+        self._mru_specs = None
+        self._mru_entry = None
+
+    def _run_cached_entry(
+        self,
+        session: Any,
+        entry: _DoubleBufferedBinding,
+        contiguous_inputs: dict[str, np.ndarray],
+    ) -> np.ndarray:
+        slot = entry.next_slot
+        entry.next_slot = slot ^ 1
+        io = entry.bindings[slot]
+        out_buf = entry.buffers[slot]
+        io.clear_binding_inputs()
+        for name, arr in contiguous_inputs.items():
+            io.bind_cpu_input(name, arr)
+        session.run_with_iobinding(io)
+        io.synchronize_outputs()
+        return out_buf
 
     def run(
         self,
@@ -55,34 +78,39 @@ class OrtSingleOutputRunner:
     ) -> np.ndarray:
         sess_id = id(session)
         if self._bound_session_id != sess_id:
-            self._cache.clear()
+            self.clear()
             self._bound_session_id = sess_id
 
-        if all(arr.flags.c_contiguous for arr in inputs.values()):
-            contiguous_inputs = inputs
-        else:
-            contiguous_inputs = {
-                name: (arr if arr.flags.c_contiguous else np.ascontiguousarray(arr)) for name, arr in inputs.items()
-            }
+        if (
+            self._mru_entry is not None
+            and self._mru_specs is not None
+            and self._mru_output_name == output_name
+            and len(inputs) == len(self._mru_specs)
+        ):
+            for spec_name, spec_shape, spec_dtype in self._mru_specs:
+                arr = inputs.get(spec_name)
+                if arr is None or arr.shape != spec_shape or arr.dtype != spec_dtype or not arr.flags.c_contiguous:
+                    break
+            else:
+                return self._run_cached_entry(session, self._mru_entry, inputs)
 
-        key: _ShapeKey = (
-            output_name,
-            tuple((name, arr.shape, arr.dtype) for name, arr in contiguous_inputs.items()),
-        )
+        contiguous_inputs = inputs
+        for arr in inputs.values():
+            if not arr.flags.c_contiguous:
+                contiguous_inputs = {
+                    name: (val if val.flags.c_contiguous else np.ascontiguousarray(val)) for name, val in inputs.items()
+                }
+                break
 
-        entry = self._cache.get(key)
-        if entry is not None:
+        specs: tuple[_InputSpec, ...] = tuple([(name, arr.shape, arr.dtype) for name, arr in contiguous_inputs.items()])
+        key: _ShapeKey = (output_name, specs)
+
+        if (entry := self._cache.get(key)) is not None:
             self._cache.move_to_end(key)
-            slot = entry.next_slot
-            entry.next_slot = slot ^ 1
-            io = entry.bindings[slot]
-            out_buf = entry.buffers[slot]
-            io.clear_binding_inputs()
-            for name, arr in contiguous_inputs.items():
-                io.bind_cpu_input(name, arr)
-            session.run_with_iobinding(io)
-            io.synchronize_outputs()
-            return out_buf
+            self._mru_output_name = output_name
+            self._mru_specs = specs
+            self._mru_entry = entry
+            return self._run_cached_entry(session, entry, contiguous_inputs)
 
         raw_out = np.asarray(session.run([output_name], contiguous_inputs)[0])
         buf0 = np.empty(raw_out.shape, dtype=raw_out.dtype)
@@ -98,12 +126,16 @@ class OrtSingleOutputRunner:
 
         if len(self._cache) >= self._max_cached_shapes:
             self._cache.popitem(last=False)
-        self._cache[key] = _DoubleBufferedBinding(
+        entry = _DoubleBufferedBinding(
             bindings=(io0, io1),
             ort_values=(ov0, ov1),
             buffers=(buf0, buf1),
             next_slot=1,
         )
+        self._cache[key] = entry
+        self._mru_output_name = output_name
+        self._mru_specs = specs
+        self._mru_entry = entry
         return buf0
 
 

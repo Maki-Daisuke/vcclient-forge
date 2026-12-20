@@ -3,7 +3,7 @@ from pathlib import Path
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
-from ..voice_changer_const import AudioDeviceType, InferencerType, VoiceChangerInputMode, VoiceChangerType
+from ..voice_changer_const import AudioDeviceType, VoiceChangerInputMode
 
 
 class PerformanceData(BaseModel):
@@ -66,9 +66,9 @@ class VoiceChangerConfiguration(BaseModel):
     pass_through: bool = False
     recording_started: bool = False
     enable_performance_monitor: bool = True
-    enable_high_pass_filter: bool = True
+    enable_high_pass_filter: bool = False
     high_pass_filter_cutoff: float = 100
-    enable_low_pass_filter: bool = True
+    enable_low_pass_filter: bool = False
     low_pass_filter_cutoff: float = 12000
     audio_input_device_index: int = -1
     audio_input_device_channel: int = Field(default=1, ge=1)
@@ -91,12 +91,14 @@ class VoiceChangerConfiguration(BaseModel):
     realtime_process_status_enabled: bool = True
     realtime_output_status_enabled: bool = True
     enable_noise_suppression: bool = True
-    noise_gate: float = -35
+    noise_gate: float = -60
     extra_frame_sec: float = 0.5
+    default_chunk_sec: float | None = None
     gpu_device_id_int: int = Field(
         default=0,
         validation_alias=AliasChoices("gpu_device_id_int", "compute_device_id"),
     )
+    compute_device_key: str | None = None
     input_sample_rate: int = 48000
     output_sample_rate: int = 48000
     monitor_sample_rate: int = 48000
@@ -115,7 +117,7 @@ class GPUInfo(BaseModel):
 class ModuleInfo(BaseModel):
     id: str
     display_name: str
-    url: str
+    urls: list[str] = Field(min_length=1)
     save_to: Path
     hash: str
 
@@ -124,22 +126,3 @@ class ModuleStatus(BaseModel):
     info: ModuleInfo
     downloaded: bool
     valid: bool
-
-
-class SampleInfo(BaseModel):
-    model_config = ConfigDict(protected_namespaces=())
-
-    id: str
-    voice_changer_type: VoiceChangerType
-    lang: str
-    tag: list[str]
-    name: str
-    icon_url: str | None = None
-
-
-class RVCSampleInfo(SampleInfo):
-    model_url: str
-    index_url: str | None = None
-    inferencer_type: InferencerType
-    f0: bool
-    sample_rate: int

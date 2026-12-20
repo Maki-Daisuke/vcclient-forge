@@ -4,19 +4,12 @@
   import CheckField from './CheckField.svelte';
   import { useUi } from '../lib/ui.svelte';
   import { useSession } from '../lib/session.svelte';
+  import { openExternal } from '../lib/external-link';
   import lucideLicense from '../../public/lucide-LICENSE.txt?raw';
   const ui = useUi();
   const session = useSession();
   let advancedOpen = $state(false);
 
-  function openExternal(event: MouseEvent) {
-    const href = (event.currentTarget as HTMLAnchorElement).href;
-    const desktop = window as Window & { vcclientForge?: unknown; wails?: { Browser?: { OpenURL?: (url: string) => void } } };
-    if (desktop.wails?.Browser?.OpenURL || desktop.vcclientForge) {
-      event.preventDefault();
-      window.open(href, '_blank', 'noopener,noreferrer');
-    }
-  }
 </script>
 
 <nav class="advanced-actions" aria-label={ui.t('common.advanced_area.advanced_settings')}>

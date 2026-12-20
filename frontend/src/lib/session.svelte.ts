@@ -15,7 +15,7 @@ import {
 } from './api';
 import { ClientAudio } from './client-audio.svelte';
 import { ApiError } from './api-error';
-import { importModel } from './model-upload';
+import { importModel, type ModelUploadOptions } from './model-upload';
 import type { ModelCatalogState } from './catalog.svelte';
 import type {
   ConfigurationEdits,
@@ -51,6 +51,7 @@ const stagedKeys: (keyof ConfigurationEdits)[] = [
   'outputDeviceExclusive',
   'monitorDeviceExclusive',
   'gpuDevice',
+  'defaultChunkSeconds',
   'extraSeconds',
 ];
 
@@ -223,7 +224,7 @@ export class NativeSession {
     if (!persisted) return null;
     const sessionSnap = this.sessionState?.status !== 'stopped' ? this.sessionState?.snapshot : null;
     const base: ConfigurationSnapshot = sessionSnap
-      ? { ...persisted, ...sessionSnap }
+      ? { ...persisted, ...sessionSnap, defaultChunkSeconds: persisted.defaultChunkSeconds }
       : { ...persisted, passThrough: false, recording: false };
     return {
       ...base,
@@ -500,21 +501,23 @@ export class NativeSession {
     }
   }
 
-  async uploadModel(model: File, index: File | null) {
+  async uploadModel(model: File, index: File | null, options: ModelUploadOptions = {}) {
     if (!this.canManageModels) return;
     this.uploadStatus = 'uploading';
     this.uploadError = null;
     this.uploadBytes = 0;
-    this.uploadTotal = model.size + (index?.size ?? 0);
+    this.uploadTotal = model.size + (index?.size ?? 0) + (options.icon?.size ?? 0);
     const phase = { registering: false };
     try {
-      await this.request(signal => importModel(model, index, signal,
+      const id = await this.request(signal => importModel(model, index, signal,
         bytes => { this.uploadBytes = Math.min(bytes, this.uploadTotal); },
-        () => { phase.registering = true; this.uploadStatus = 'registering'; }), 30 * 60_000);
+        () => { phase.registering = true; this.uploadStatus = 'registering'; }, options), 30 * 60_000);
       if (this.disposed) return;
       await this.catalog.reload();
       await this.refreshActive();
-      if (!this.disposed) this.uploadStatus = this.catalog.state.status === 'ready' ? 'success' : 'refresh_failed';
+      if (this.disposed) return;
+      this.uploadStatus = this.catalog.state.status === 'ready' ? 'success' : 'refresh_failed';
+      if (this.uploadStatus === 'success' && this.currentModelId === null) this.selectModel(id);
     } catch (error) {
       if (!this.disposed) {
         this.uploadError = this.apiError(error);
@@ -694,7 +697,7 @@ export class NativeSession {
     if (!this.canConfigure || !this.settings?.inputMode || this.settings.gpuDevice === null
       || devices.status !== 'ready' || !Number.isSafeInteger(id) || !devices.devices.some(device => device.id === id)
       || id === this.settings.gpuDevice) return;
-    this.edit({ gpuDevice: id }, true);
+    this.edit({ gpuDevice: id, defaultChunkSeconds: null }, true);
   }
 
   async autoSelectComputeDevice() {
@@ -706,7 +709,10 @@ export class NativeSession {
       if (this.disposed) return;
       const state = this.catalog.computeDeviceState;
       if (state.status !== 'ready' || !state.devices.some(item => item.id === device.id)) throw new ApiError('invalid_response');
-      this.edit({ gpuDevice: device.id }, true);
+      this.edit({ gpuDevice: device.id, defaultChunkSeconds: device.recommendedChunkSeconds }, true);
+      if (this.currentModel?.status === 'ready' && this.currentModel.settings) {
+        this.stageModel(this.currentModel.id, { chunkSeconds: device.recommendedChunkSeconds });
+      }
     } catch (error) {
       if (!this.disposed) this.computeSelectError = this.apiError(error);
     } finally {

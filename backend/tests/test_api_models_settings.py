@@ -1,27 +1,33 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Generator
+from collections.abc import Callable, Generator
 from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 from starlette.testclient import TestClient
 
-from vcclient.device import DeviceConfig
+from vcclient.device import DeviceConfig, device_manager
 from vcclient.server.api_common import set_active_model_id_getter
 from vcclient.server.vcserver_rest_api import get_rest_api
 from vcclient.voice_changer import voice_changer_const
 from vcclient.voice_changer.configuration_manager import configuration_manager as configuration_manager_mod
 from vcclient.voice_changer.configuration_manager.configuration_manager import ConfigurationManager
+from vcclient.voice_changer.data_types.data_types import VoiceChangerConfiguration
 from vcclient.voice_changer.data_types.slot_manager_data_types import RVCSlotInfo
 from vcclient.voice_changer.model_catalog import model_catalog_manager, sanitize_model_dirname
-from vcclient.voice_changer.settings_manager import settings_manager
+from vcclient.voice_changer.session_manager.data_types import SessionSnapshot
+from vcclient.voice_changer.settings_manager import UserSettings, settings_manager
 from vcclient.voice_changer.voice_change_manager.voice_changer import VoiceChanger
 
 
 @pytest.fixture
-def domain_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generator[tuple[TestClient, Path, Path]]:
+def domain_env(
+    synthetic_rvc_modules: object,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Generator[tuple[TestClient, Path, Path]]:
     model_dir = tmp_path / "model_dir"
     model_dir.mkdir()
     config_file = tmp_path / "settings" / "vc_conf.json"
@@ -57,14 +63,13 @@ def domain_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generator[tup
 
     monkeypatch.setattr(model_catalog_manager, "estimate_rvc_model", fake_estimate)
     monkeypatch.setattr(model_catalog_manager, "export_pth_to_onnx", fake_export)
-    monkeypatch.setattr(
-        settings_manager,
-        "get_device_catalog",
-        lambda: [
-            DeviceConfig(id=0, canonical_id="cpu", provider="cpu", device_type="CPU", name="CPU"),
-            DeviceConfig(id=1, canonical_id="cuda:0", provider="cuda", device_type="GPU", name="GPU"),
-        ],
-    )
+    test_devices = [
+        DeviceConfig(id=0, canonical_id="cpu", provider="cpu", device_type="CPU", name="CPU"),
+        DeviceConfig(id=1, canonical_id="cuda:0", provider="cuda", device_type="GPU", name="GPU"),
+    ]
+    monkeypatch.setattr(device_manager, "_device_catalog", list(test_devices))
+    monkeypatch.setattr(settings_manager, "get_device_catalog", lambda: test_devices)
+    monkeypatch.setattr("vcclient.device.device_selector.get_device_catalog", lambda: test_devices)
 
     try:
         with TestClient(get_rest_api()) as client:
@@ -593,6 +598,7 @@ def test_voice_changer_uses_model_catalog_nanoid(
     cpu_catalog = [DeviceConfig(id=0, canonical_id="cpu", provider="cpu", device_type="CPU", name="CPU")]
     monkeypatch.setattr(session_manager_mod, "get_device_catalog", lambda: cpu_catalog)
     monkeypatch.setattr(settings_manager, "get_device_catalog", lambda: cpu_catalog)
+    monkeypatch.setattr("vcclient.device.device_selector.get_device_catalog", lambda: cpu_catalog)
 
     captured_model_paths: list[Path] = []
     warmup_calls: list[int] = []
@@ -641,6 +647,8 @@ def test_voice_changer_uses_model_catalog_nanoid(
             )
             assert create_2.status_code == 201, create_2.text
             id2 = create_2.json()["id"]
+            assert len(captured_model_paths) == 1
+            captured_model_paths.clear()
 
             start_1 = client.put("/api/session", json={"model_id": id1, "input_mode": "client", "compute_device_id": 0})
             assert start_1.status_code == 202, start_1.text
@@ -709,26 +717,8 @@ def test_voice_changer_uses_model_catalog_nanoid(
 
 
 def test_user_settings_and_voice_changer_configuration_roundtrip_and_delete_preserves_settings(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    domain_env: tuple[TestClient, Path, Path],
 ) -> None:
-    import json
-    from types import SimpleNamespace
-
-    from fastapi.testclient import TestClient
-    from onnx import TensorProto, helper
-
-    from vcclient.server import api_common
-    from vcclient.voice_changer import voice_changer_const
-    from vcclient.voice_changer.configuration_manager import configuration_manager as configuration_manager_mod
-    from vcclient.voice_changer.configuration_manager.configuration_manager import ConfigurationManager
-    from vcclient.voice_changer.data_types.data_types import VoiceChangerConfiguration
-    from vcclient.voice_changer.model_catalog import model_catalog_manager
-    from vcclient.voice_changer.settings_manager import UserSettings
-    from vcclient.voice_changer.voice_change_manager.local_voice_changer_interface import (
-        LocalVoiceChangerInterface,
-    )
-    from vcclient.voice_changer.voice_change_manager.voice_changer import VoiceChanger
-
     # 1. Bidirectional round-trip conversion between UserSettings and VoiceChangerConfiguration
     user_settings = UserSettings(
         model_id="test_model_id",
@@ -773,49 +763,8 @@ def test_user_settings_and_voice_changer_configuration_roundtrip_and_delete_pres
         assert rt_settings.enable_noise_suppression is False
 
     # 2. Deleting selected model preserves existing VoiceChangerConfiguration fields and keys on reload
-    model_dir = tmp_path / "model_dir"
-    model_dir.mkdir(parents=True, exist_ok=True)
-    config_file = tmp_path / "vc_conf.json"
-
-    monkeypatch.setattr(voice_changer_const, "ModelDir", model_dir)
-    monkeypatch.setattr(voice_changer_const, "ConfigFile", config_file)
-    monkeypatch.setattr(configuration_manager_mod, "ConfigFile", config_file)
-    monkeypatch.setattr(
-        configuration_manager_mod,
-        "get_device",
-        lambda dev_id: SimpleNamespace(id=dev_id if 0 <= dev_id <= 3 else 0),
-    )
-    monkeypatch.setattr(ConfigurationManager, "_instance", None)
-    monkeypatch.setattr(VoiceChanger, "_instance", None)
-    monkeypatch.setattr(LocalVoiceChangerInterface, "_instance", None)
-    monkeypatch.setattr(api_common, "_active_model_id_getter", None)
-    monkeypatch.setattr(model_catalog_manager, "_cached_model_dir", None)
-    monkeypatch.setattr(model_catalog_manager, "_cached_slot_infos", {})
-
-    graph = helper.make_graph(
-        [helper.make_node("Identity", ["x"], ["y"])],
-        "test_rvc",
-        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 1])],
-        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 1])],
-    )
-    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=9)
-    meta = model.metadata_props.add()
-    meta.key = "metadata"
-    meta.value = json.dumps(
-        {
-            "version": "3.0",
-            "f0": 1,
-            "samplingRate": 40000,
-            "embedder": "hubert_base_l9fp",
-        }
-    )
-
-    client = TestClient(get_rest_api())
-    create_res = client.post(
-        "/api/models",
-        data={"name": "Model Preserve"},
-        files={"model_file": ("preserve.onnx", model.SerializeToString(), "application/octet-stream")},
-    )
+    client, _, config_file = domain_env
+    create_res = _upload_model(client, name="Model Preserve", model_name="preserve.onnx")
     assert create_res.status_code == 201, create_res.text
     created_id = create_res.json()["id"]
 
@@ -823,7 +772,7 @@ def test_user_settings_and_voice_changer_configuration_roundtrip_and_delete_pres
         current_slot_index=2,
         model_id=created_id,
         voice_changer_input_mode="server",
-        gpu_device_id_int=3,
+        gpu_device_id_int=1,
         audio_input_device_gain=7.0,
         audio_output_device_gain=1.5,
         audio_input_wasapi_exclusive=True,
@@ -837,7 +786,7 @@ def test_user_settings_and_voice_changer_configuration_roundtrip_and_delete_pres
     assert raw_after["model_id"] is None
     assert raw_after["current_slot_index"] == -1
     assert raw_after["voice_changer_input_mode"] == "server"
-    assert raw_after["gpu_device_id_int"] == 3
+    assert raw_after["gpu_device_id_int"] == 1
     assert raw_after["audio_input_device_gain"] == 7.0
     assert raw_after["audio_output_device_gain"] == 1.5
     assert raw_after["audio_input_wasapi_exclusive"] is True
@@ -846,7 +795,7 @@ def test_user_settings_and_voice_changer_configuration_roundtrip_and_delete_pres
     reloaded = ConfigurationManager.get_instance().get_voice_changer_configuration()
     assert reloaded.model_id is None
     assert reloaded.voice_changer_input_mode == "server"
-    assert reloaded.gpu_device_id_int == 3
+    assert reloaded.gpu_device_id_int == 1
     assert reloaded.audio_input_device_gain == 7.0
     assert reloaded.audio_output_device_gain == 1.5
     assert reloaded.audio_input_wasapi_exclusive is True
@@ -956,6 +905,7 @@ def test_concurrent_model_embedder_update_and_session_start_no_deadlock(
     cpu_catalog = [DeviceConfig(id=0, canonical_id="cpu", provider="cpu", device_type="CPU", name="CPU")]
     monkeypatch.setattr(session_manager_mod, "get_device_catalog", lambda: cpu_catalog)
     monkeypatch.setattr(settings_manager, "get_device_catalog", lambda: cpu_catalog)
+    monkeypatch.setattr("vcclient.device.device_selector.get_device_catalog", lambda: cpu_catalog)
 
     src_onnx = synthetic_rvc_modules.rvc_f0_768
 
@@ -1473,3 +1423,148 @@ def test_unreadable_onnx_keeps_entry_eligible_for_migration_until_file_restored(
     finally:
         model_catalog_manager._cached_model_dir = None
         model_catalog_manager._cached_slot_infos = {}
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        VoiceChangerConfiguration,
+        settings_manager.UserSettings,
+        lambda: SessionSnapshot(model_id="m1"),
+    ],
+    ids=["VoiceChangerConfiguration", "UserSettings", "SessionSnapshot"],
+)
+def test_default_noise_and_filter_settings(
+    factory: Callable[[], VoiceChangerConfiguration | settings_manager.UserSettings | SessionSnapshot],
+) -> None:
+    instance = factory()
+    assert instance.enable_noise_suppression is True
+    assert instance.noise_gate == -60.0
+    assert instance.enable_high_pass_filter is False
+    assert instance.high_pass_filter_cutoff == 100.0
+    assert instance.enable_low_pass_filter is False
+    assert instance.low_pass_filter_cutoff == 12000.0
+
+
+def test_default_settings_allow_low_sample_rate_server_input_without_lpf_nyquist_error(
+    domain_env: tuple[TestClient, Path, Path],
+) -> None:
+    client, _, _ = domain_env
+    initial = client.get("/api/settings").json()
+    assert initial["enable_noise_suppression"] is True
+    assert initial["noise_gate"] == -60.0
+    assert initial["enable_high_pass_filter"] is False
+    assert initial["enable_low_pass_filter"] is False
+
+    res = client.put(
+        "/api/settings",
+        json={**initial, "input_mode": "server", "audio_input_device_sample_rate": 16000},
+    )
+    assert res.status_code == 200
+
+
+def test_create_model_auto_benchmarks_chunk_sec_across_lifecycle_states(
+    domain_env: tuple[TestClient, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vcclient.device import device_selector
+    from vcclient.voice_changer.session_manager import session_manager as session_manager_mod
+
+    client, _, config_file = domain_env
+    gpu_dev = DeviceConfig(id=1, canonical_id="cuda:0", provider="cuda", device_type="GPU", name="GPU")
+
+    recommend_calls: list[float] = []
+    measure_calls: list[tuple[int | DeviceConfig, float]] = []
+
+    def fake_recommend(*, slot: RVCSlotInfo | None = None) -> tuple[DeviceConfig, float]:
+        assert slot is not None
+        recommend_calls.append(slot.chunk_sec)
+        return (gpu_dev, 0.20)
+
+    def fake_measure(device: DeviceConfig | int, slot: RVCSlotInfo | None = None) -> float:
+        assert slot is not None
+        measure_calls.append((device, slot.chunk_sec))
+        return 0.35
+
+    monkeypatch.setattr(device_selector, "recommend_compute_device_and_chunk", fake_recommend)
+    monkeypatch.setattr(device_selector, "measure_recommended_chunk_sec_for_device", fake_measure)
+
+    # 1. Fresh 0-model install (compute_device_key=None, default_chunk_sec=None):
+    #    First upload runs full device auto-select + chunk measurement; second upload reuses persisted default.
+    r1 = _upload_model(client, name="FirstImported")
+    assert r1.status_code == 201
+    assert r1.json()["chunk_sec"] == 0.20
+    assert len(recommend_calls) == 1
+    assert len(measure_calls) == 0
+
+    after_first = client.get("/api/settings").json()
+    assert after_first["compute_device_id"] == 1
+    assert after_first["compute_device_key"] == "cuda:0|GPU"
+    assert after_first["default_chunk_sec"] == 0.20
+
+    r2 = _upload_model(client, name="SecondImported")
+    assert r2.status_code == 201
+    assert r2.json()["chunk_sec"] == 0.20
+    assert len(recommend_calls) == 1
+    assert len(measure_calls) == 0
+
+    # 2. Manual device switch (or <=0.6.0 upgrade): compute_device_key is set, default_chunk_sec is None.
+    #    Next upload measures chunk duration on the user's chosen device without changing compute_device_id.
+    switched = client.put("/api/settings", json={**after_first, "compute_device_id": 0, "default_chunk_sec": None})
+    assert switched.status_code == 200
+    assert switched.json()["compute_device_id"] == 0
+    assert switched.json()["compute_device_key"] == "cpu|CPU"
+    assert switched.json()["default_chunk_sec"] is None
+
+    r3 = _upload_model(client, name="ThirdAfterSwitch")
+    assert r3.status_code == 201
+    assert r3.json()["chunk_sec"] == 0.35
+    assert len(recommend_calls) == 1
+    assert len(measure_calls) == 1
+    assert measure_calls[0][0] == 0
+
+    after_third = client.get("/api/settings").json()
+    assert after_third["compute_device_id"] == 0
+    assert after_third["compute_device_key"] == "cpu|CPU"
+    assert after_third["default_chunk_sec"] == 0.35
+
+    # 3. Active session while default_chunk_sec is None: skips benchmark and preserves 0.5 & default_chunk_sec=None.
+    config_file.write_text(
+        json.dumps({"compute_device_id": 0, "compute_device_key": None, "default_chunk_sec": None}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(session_manager_mod, "_status", "running")
+    r4 = _upload_model(client, name="DuringActiveSession")
+    assert r4.status_code == 201
+    assert r4.json()["chunk_sec"] == 0.5
+    assert len(recommend_calls) == 1
+    assert len(measure_calls) == 1
+    assert client.get("/api/settings").json()["default_chunk_sec"] is None
+
+
+def test_settings_put_validates_default_chunk_sec_and_manages_device_key(
+    domain_env: tuple[TestClient, Path, Path],
+) -> None:
+    client, _, _ = domain_env
+    initial = client.get("/api/settings").json()
+    assert initial["compute_device_key"] is None
+    assert initial["default_chunk_sec"] is None
+
+    # Non-device edits before first model keep compute_device_key as None so first import still auto-selects.
+    edited_noise = client.put("/api/settings", json={**initial, "noise_gate": -55.0})
+    assert edited_noise.status_code == 200
+    assert edited_noise.json()["compute_device_key"] is None
+    assert edited_noise.json()["default_chunk_sec"] is None
+
+    for bad_chunk in (0.04, 5.1):
+        bad_res = client.put("/api/settings", json={**edited_noise.json(), "default_chunk_sec": bad_chunk})
+        assert bad_res.status_code == 422
+        assert bad_res.json()["code"] == "validation_error"
+
+    auto_saved = client.put(
+        "/api/settings",
+        json={**edited_noise.json(), "compute_device_id": 1, "default_chunk_sec": 0.2},
+    )
+    assert auto_saved.status_code == 200
+    assert auto_saved.json()["compute_device_key"] == "cuda:0|GPU"
+    assert auto_saved.json()["default_chunk_sec"] == 0.2

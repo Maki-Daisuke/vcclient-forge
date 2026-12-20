@@ -20,6 +20,7 @@ test('lists compute devices and saves the selection on start', async ({ page }) 
   await page.getByRole('button', { name: '開始', exact: true }).click();
   await expect.poll(() => state.writes.length).toBeGreaterThanOrEqual(1);
   expect(state.writes[0].compute_device_id).toBe(1);
+  expect(state.writes[0].default_chunk_sec).toBeNull();
   await expect.poll(() => state.sessionWrites.length).toBeGreaterThanOrEqual(1);
   expect(state.sessionWrites[0].compute_device_id).toBe(1);
   await expect(select).toHaveValue('1');
@@ -28,16 +29,24 @@ test('lists compute devices and saves the selection on start', async ({ page }) 
   await expect(page.getByRole('button', { name: '自動選択' })).toBeDisabled();
 });
 
-test('auto-selects a device and saves it when starting', async ({ page }) => {
+test('auto-selects a device and recommended chunk duration and saves them when starting', async ({ page }) => {
   const state = await mockSession(page);
   let release!: () => void;
   const pending = new Promise<void>(resolve => { release = resolve; });
   await page.route('**/api/devices/compute/auto-select', async route => {
     expect(route.request().method()).toBe('POST');
     await pending;
-    await route.fulfill({ json: { compute_device_id: 1, device: { id: 1, name: '[CUDA] NVIDIA Test GPU' } } });
+    await route.fulfill({
+      json: {
+        compute_device_id: 1,
+        device: { id: 1, name: '[CUDA] NVIDIA Test GPU' },
+        recommended_chunk_sec: 0.2,
+      },
+    });
   });
   const select = await openInference(page);
+  const chunkSlider = page.getByRole('slider', { name: 'チャンクフレーム（秒）', exact: true });
+  await expect(chunkSlider).toHaveAttribute('aria-valuetext', '0.3 s');
   await page.getByRole('button', { name: '自動選択' }).click();
   await expect(page.getByRole('button', { name: 'デバイスを確認中…' })).toBeDisabled();
   await expect(page.getByRole('button', { name: 'デバイスを確認中…' }).locator('.pending-spinner')).toBeVisible();
@@ -45,13 +54,18 @@ test('auto-selects a device and saves it when starting', async ({ page }) => {
   await expect(page.getByRole('button', { name: '開始', exact: true })).toBeDisabled();
   release();
   await expect(select).toHaveValue('1');
+  await expect(chunkSlider).toHaveAttribute('aria-valuetext', '0.2 s');
   await expect(page.getByRole('button', { name: '自動選択' })).toBeEnabled();
   await expect(page.getByRole('button', { name: '自動選択' }).locator('.pending-spinner')).toHaveCount(0);
   expect(state.writes).toHaveLength(0);
+  expect(state.modelWrites).toHaveLength(0);
   await page.getByRole('button', { name: '開始', exact: true }).click();
   await expect.poll(() => state.sessionWrites.length).toBe(1);
+  expect(state.modelWrites).toEqual([{ id: 'model_b', data: { chunk_sec: 0.2 } }]);
   expect(state.writes[0].compute_device_id).toBe(1);
+  expect(state.writes[0].default_chunk_sec).toBe(0.2);
   expect(state.sessionWrites[0].compute_device_id).toBe(1);
+  expect(state.sessionWrites[0].chunk_sec).toBe(0.2);
 });
 
 test('keeps the previous selection when auto-selection fails', async ({ page }) => {
@@ -65,12 +79,26 @@ test('keeps the previous selection when auto-selection fails', async ({ page }) 
   expect(state.writes).toHaveLength(0);
 });
 
-test('rejects an auto-selection response for an unknown device', async ({ page }) => {
+test('rejects an auto-selection response for an unknown device or out-of-range chunk duration', async ({ page }) => {
   await mockSession(page);
+  let responsePayload: Record<string, unknown> = {
+    compute_device_id: 99,
+    device: { id: 99, name: 'Unknown device' },
+    recommended_chunk_sec: 0.2,
+  };
   await page.route('**/api/devices/compute/auto-select', route => route.fulfill({
-    json: { compute_device_id: 99, device: { id: 99, name: 'Unknown device' } },
+    json: responsePayload,
   }));
   const select = await openInference(page);
+  await page.getByRole('button', { name: '自動選択' }).click();
+  await expect(page.getByRole('alert')).toContainText('自動選択できませんでした');
+  await expect(select).toHaveValue('2');
+
+  responsePayload = {
+    compute_device_id: 1,
+    device: { id: 1, name: '[CUDA] NVIDIA Test GPU' },
+    recommended_chunk_sec: 0.01,
+  };
   await page.getByRole('button', { name: '自動選択' }).click();
   await expect(page.getByRole('alert')).toContainText('自動選択できませんでした');
   await expect(select).toHaveValue('2');

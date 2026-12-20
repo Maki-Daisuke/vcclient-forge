@@ -256,9 +256,11 @@ def test_compute_auto_select_recommends_without_mutating_config(
     monkeypatch.setattr(device_selector, "get_device_catalog", lambda: catalog)
 
     probed_ids: list[int] = []
+    probed_chunk_secs: list[float] = []
 
     def fake_pipeline(_slot: RVCSlotInfo) -> MagicMock:
         probed_ids.append(conf.gpu_device_id_int)  # type: ignore[attr-defined]
+        probed_chunk_secs.append(_slot.chunk_sec)
         return MagicMock()
 
     monkeypatch.setattr(rvc_pipeline, "RVCPipeline", fake_pipeline)
@@ -269,7 +271,9 @@ def test_compute_auto_select_recommends_without_mutating_config(
     body = res.json()
     assert body["compute_device_id"] == 1
     assert body["device"]["canonical_id"] == "cuda:0"
+    assert body["recommended_chunk_sec"] == 0.15
     assert probed_ids == [1]
+    assert probed_chunk_secs == [0.20]
     assert conf.gpu_device_id_int == 0  # type: ignore[attr-defined]
     save_spy.assert_not_called()
 

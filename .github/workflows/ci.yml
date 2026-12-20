@@ -51,15 +51,15 @@ jobs:
       - name: Install dependencies (Standard + Dev)
         run: uv sync --project backend --extra standard --extra dev --python 3.14
 
-      - name: Cache RVC modules and initial sample models
+      - name: Cache RVC modules and full-stack test models
         uses: actions/cache@v5
         with:
           path: |
             modules
             model_dir
-          key: rvc-e2e-assets-v1-${{ hashFiles('backend/vcclient/voice_changer/module_manager/module_manager.py', 'backend/vcclient/voice_changer/sample_manager/sample_manager.py') }}
+          key: rvc-e2e-assets-v2-${{ hashFiles('backend/vcclient/voice_changer/module_manager/module_manager.py', 'frontend/src/lib/sample-models.json') }}
           restore-keys: |
-            rvc-e2e-assets-v1-
+            rvc-e2e-assets-v2-
           enableCrossOsArchive: true
 
       - name: Set up Go

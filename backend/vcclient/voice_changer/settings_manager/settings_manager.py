@@ -8,7 +8,12 @@ from pathlib import Path
 
 from pydantic import AliasChoices, BaseModel, ConfigDict, Field
 
-from vcclient.device import get_device_catalog
+from vcclient.device import (
+    DeviceConfig,
+    format_compute_device_key,
+    get_device_catalog,
+    reconcile_persisted_compute_device,
+)
 from vcclient.server.api_common import DomainApiError, compute_etag, verify_if_match
 
 from .. import voice_changer_const
@@ -30,6 +35,8 @@ class UserSettings(BaseModel):
         default=0,
         validation_alias=AliasChoices("compute_device_id", "gpu_device_id_int"),
     )
+    compute_device_key: str | None = None
+    default_chunk_sec: float | None = None
     extra_frame_sec: float = 0.5
     audio_input_device_index: int = -1
     audio_input_device_channel: int = Field(default=1, ge=1)
@@ -49,12 +56,12 @@ class UserSettings(BaseModel):
         default=1.0,
         validation_alias=AliasChoices("output_gain", "audio_output_device_gain"),
     )
-    enable_high_pass_filter: bool = True
+    enable_high_pass_filter: bool = False
     high_pass_filter_cutoff: float = 100.0
-    enable_low_pass_filter: bool = True
+    enable_low_pass_filter: bool = False
     low_pass_filter_cutoff: float = 12000.0
     enable_noise_suppression: bool = True
-    noise_gate: float = -35.0
+    noise_gate: float = -60.0
     enable_performance_monitor: bool = True
     realtime_process_status_enabled: bool = True
     realtime_output_status_enabled: bool = True
@@ -77,6 +84,8 @@ def validate_user_settings(settings: UserSettings) -> None:
         )
 
     _validate_finite_range("extra_frame_sec", settings.extra_frame_sec, 0.01, 2.0)
+    if settings.default_chunk_sec is not None:
+        _validate_finite_range("default_chunk_sec", settings.default_chunk_sec, 0.05, 5.0)
     if not math.isfinite(settings.input_gain) or settings.input_gain < 0.0:
         raise DomainApiError(422, "validation_error", "input_gain must be non-negative.")
     if not math.isfinite(settings.output_gain) or settings.output_gain < 0.0:
@@ -157,15 +166,50 @@ def _config_path() -> Path:
     return Path(voice_changer_const.ConfigFile)
 
 
+def _sync_configuration_manager(
+    compute_device_id: int,
+    compute_device_key: str | None,
+    default_chunk_sec: float | None,
+) -> None:
+    from ..configuration_manager.configuration_manager import ConfigurationManager
+
+    cm = ConfigurationManager._instance
+    if cm is not None:
+        cm.voice_changer_configuration.gpu_device_id_int = compute_device_id
+        cm.voice_changer_configuration.compute_device_key = compute_device_key
+        cm.voice_changer_configuration.default_chunk_sec = default_chunk_sec
+
+
 def _read_settings_locked() -> UserSettings:
     config_path = _config_path()
     if not config_path.exists():
         return UserSettings()
-    settings = UserSettings.model_validate(load_audio_settings_json(config_path.read_text(encoding="utf-8")))
+    raw = load_audio_settings_json(config_path.read_text(encoding="utf-8"))
+    settings = UserSettings.model_validate(raw)
     catalog = get_device_catalog()
-    if not (0 <= settings.compute_device_id < len(catalog)):
-        settings.compute_device_id = 0
+    next_id, next_key, next_chunk = reconcile_persisted_compute_device(
+        raw,
+        settings.compute_device_id,
+        settings.compute_device_key,
+        settings.default_chunk_sec,
+        catalog=catalog,
+    )
+    settings.compute_device_id = next_id
+    settings.compute_device_key = next_key
+    settings.default_chunk_sec = next_chunk
     return settings
+
+
+def _load_or_init_for_persist_locked() -> UserSettings:
+    config_path = _config_path()
+    if config_path.exists():
+        return _read_settings_locked()
+    from ..configuration_manager.configuration_manager import ConfigurationManager
+
+    cm = ConfigurationManager._instance
+    if cm is not None:
+        return UserSettings.model_validate(cm.voice_changer_configuration.model_dump())
+    return UserSettings()
 
 
 def get_settings() -> tuple[UserSettings, str]:
@@ -185,8 +229,44 @@ def update_settings(
         current = _read_settings_locked()
         verify_if_match(if_match, compute_etag(current.model_dump()))
         validate_user_settings(new_settings)
+        catalog = get_device_catalog()
+        target_key = format_compute_device_key(catalog[new_settings.compute_device_id])
+        if new_settings.compute_device_id != current.compute_device_id or new_settings.default_chunk_sec is not None:
+            new_settings.compute_device_key = target_key
+        elif current.compute_device_key is not None and new_settings.compute_device_key is None:
+            new_settings.compute_device_key = target_key
         _atomic_write_text(_config_path(), new_settings.model_dump_json(indent=4))
+        _sync_configuration_manager(
+            new_settings.compute_device_id,
+            new_settings.compute_device_key,
+            new_settings.default_chunk_sec,
+        )
         return new_settings, compute_etag(new_settings.model_dump())
+
+
+def persist_auto_selected_compute_device(device: DeviceConfig, default_chunk_sec: float) -> None:
+    """Persist auto-selected compute device ID, hardware key, and measured default chunk duration."""
+    _validate_finite_range("default_chunk_sec", default_chunk_sec, 0.05, 5.0)
+    device_key = format_compute_device_key(device)
+    with _lock:
+        settings = _load_or_init_for_persist_locked()
+        settings.compute_device_id = device.id
+        settings.compute_device_key = device_key
+        settings.default_chunk_sec = default_chunk_sec
+        _atomic_write_text(_config_path(), settings.model_dump_json(indent=4))
+        _sync_configuration_manager(settings.compute_device_id, settings.compute_device_key, settings.default_chunk_sec)
+
+
+def persist_measured_default_chunk_sec(device: DeviceConfig, default_chunk_sec: float) -> None:
+    """Persist measured default chunk duration and hardware key without changing compute_device_id."""
+    _validate_finite_range("default_chunk_sec", default_chunk_sec, 0.05, 5.0)
+    device_key = format_compute_device_key(device)
+    with _lock:
+        settings = _load_or_init_for_persist_locked()
+        settings.compute_device_key = device_key
+        settings.default_chunk_sec = default_chunk_sec
+        _atomic_write_text(_config_path(), settings.model_dump_json(indent=4))
+        _sync_configuration_manager(settings.compute_device_id, settings.compute_device_key, settings.default_chunk_sec)
 
 
 def clear_model_id_if_matches(model_id: str) -> None:

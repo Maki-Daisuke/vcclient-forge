@@ -1,27 +1,132 @@
 from __future__ import annotations
 
 import hashlib
+import socket
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Lock, Thread
 
 import pytest
 
 from vcclient.exception import ERROR_CODE_MODULE_NOT_FOUND, VCClientError
 from vcclient.voice_changer.data_types.data_types import ModuleInfo
 from vcclient.voice_changer.data_types.module_manager_data_types import ModuleDownloadStatus
-from vcclient.voice_changer.module_manager import get_module_filepath, get_modules, reload_modules
+from vcclient.voice_changer.module_manager import (
+    REGISTERED_MODULES,
+    RVC_REQUIRED_MODULES,
+    get_module_filepath,
+    get_modules,
+    reload_modules,
+)
 from vcclient.voice_changer.module_manager import module_manager as module_manager_mod
 from vcclient.voice_changer.module_manager.module_manager import _download
 
 
-class _FakeHttpResponse:
-    def __init__(self, chunks: list[bytes]) -> None:
-        self._chunks = chunks
-        total = sum(len(chunk) for chunk in chunks)
-        self.headers = {"content-length": str(total)}
+@dataclass
+class _MirrorServer:
+    base_url: str
+    requested_paths: list[str] = field(default_factory=list)
 
-    def iter_content(self, chunk_size: int = 1048576):
-        del chunk_size
-        yield from self._chunks
+
+@contextmanager
+def _start_mirror_server(
+    *,
+    ok_payload: bytes,
+    chunks: list[bytes] | None = None,
+) -> Iterator[_MirrorServer]:
+    requested_paths: list[str] = []
+    lock = Lock()
+    served_chunks = chunks if chunks is not None else [ok_payload]
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            with lock:
+                requested_paths.append(self.path)
+
+            if self.path == "/fail-503":
+                body = b"mirror unavailable"
+                self.send_response(503)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if self.path == "/corrupt-200":
+                body = b"corrupted_mirror_bytes"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if self.path == "/partial-drop":
+                partial = ok_payload[: max(1, len(ok_payload) // 2)]
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(ok_payload) + 1024))
+                self.end_headers()
+                try:
+                    self.wfile.write(partial)
+                    self.wfile.flush()
+                except OSError:
+                    pass
+                self.close_connection = True
+                return
+
+            if self.path == "/chunks":
+                total = sum(len(chunk) for chunk in served_chunks)
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(total))
+                self.end_headers()
+                for chunk in served_chunks:
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+                return
+
+            if self.path == "/ok":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(ok_payload)))
+                self.end_headers()
+                self.wfile.write(ok_payload)
+                return
+
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    port = server.server_address[1]
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield _MirrorServer(base_url=f"http://127.0.0.1:{port}", requested_paths=requested_paths)
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_registered_modules_have_huggingface_and_modelscope_mirrors() -> None:
+    by_id = {module.id: module for module in REGISTERED_MODULES}
+    for module_id in RVC_REQUIRED_MODULES:
+        assert module_id in by_id
+        module = by_id[module_id]
+        assert len(module.urls) == 2
+        assert module.urls[0].startswith("https://huggingface.co/")
+        assert module.urls[1].startswith(
+            "https://www.modelscope.cn/models/HelloWorldCoder/VCC-Forged-RVC-Models/resolve/master/Runtime/"
+        )
+        assert module.urls[1].endswith(f"/{module.id}")
 
 
 @pytest.mark.parametrize(
@@ -51,32 +156,32 @@ def test_download_verifies_real_sha256_hash_and_manages_file_lifecycle(
         save_path.write_bytes(existing_bytes)
 
     expected_hash = hashlib.sha256(expected_payload).hexdigest()
-    test_module = ModuleInfo(
-        id="test_module.onnx",
-        display_name="Test Module",
-        url="https://example.invalid/test_module.onnx",
-        save_to=save_path,
-        hash=expected_hash,
-    )
-    monkeypatch.setattr(module_manager_mod, "REGISTERED_MODULES", [test_module])
-    monkeypatch.setattr(module_manager_mod, "_status_initialized", False)
+    with _start_mirror_server(ok_payload=expected_payload, chunks=incoming_chunks) as mirror:
+        test_module = ModuleInfo(
+            id="test_module.onnx",
+            display_name="Test Module",
+            urls=[f"{mirror.base_url}/chunks"],
+            save_to=save_path,
+            hash=expected_hash,
+        )
+        monkeypatch.setattr(module_manager_mod, "REGISTERED_MODULES", [test_module])
+        monkeypatch.setattr(module_manager_mod, "_status_initialized", False)
 
-    if existing_bytes is not None:
-        reload_modules()
-        initial_status = get_modules()[0]
-        assert initial_status.downloaded is True
-        assert initial_status.valid is False
+        if existing_bytes is not None:
+            reload_modules()
+            initial_status = get_modules()[0]
+            assert initial_status.downloaded is True
+            assert initial_status.valid is False
 
-    monkeypatch.setattr(module_manager_mod.requests, "get", lambda *_a, **_k: _FakeHttpResponse(incoming_chunks))
+        statuses: list[ModuleDownloadStatus] = []
 
-    statuses: list[ModuleDownloadStatus] = []
+        def callback(status: ModuleDownloadStatus) -> None:
+            statuses.append(status)
+            if fail_done_callback and status.status == "done":
+                raise RuntimeError("Simulated completion notification failure")
 
-    def callback(status: ModuleDownloadStatus) -> None:
-        statuses.append(status)
-        if fail_done_callback and status.status == "done":
-            raise RuntimeError("Simulated completion notification failure")
-
-    _download(target_module=test_module, callback=callback)
+        _download(target_module=test_module, callback=callback)
+        assert mirror.requested_paths == ["/chunks"]
 
     assert any(s.status == "validating" for s in statuses)
     if expect_valid_file:
@@ -91,6 +196,87 @@ def test_download_verifies_real_sha256_hash_and_manages_file_lifecycle(
         assert not save_path.exists()
 
 
+@pytest.mark.parametrize(
+    ("paths", "expected_requested", "expect_success"),
+    [
+        (["/ok", "/fail-503"], ["/ok"], True),
+        (["/corrupt-200", "/ok"], ["/corrupt-200", "/ok"], True),
+        (["/fail-503", "/corrupt-200", "/ok"], ["/fail-503", "/corrupt-200", "/ok"], True),
+        (["/partial-drop", "/ok"], ["/partial-drop", "/ok"], True),
+        (["/fail-503", "/corrupt-200"], ["/fail-503", "/corrupt-200"], False),
+        (["/corrupt-200", "/fail-503"], ["/corrupt-200", "/fail-503"], False),
+    ],
+)
+def test_download_falls_back_sequentially_across_mirrors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    paths: list[str],
+    expected_requested: list[str],
+    expect_success: bool,
+) -> None:
+    expected_payload = b"verified-mirror-module-payload-bytes"
+    save_path = tmp_path / "mirror_module.onnx"
+
+    with _start_mirror_server(ok_payload=expected_payload) as mirror:
+        test_module = ModuleInfo(
+            id="mirror_module.onnx",
+            display_name="Mirror Module",
+            urls=[f"{mirror.base_url}{path}" for path in paths],
+            save_to=save_path,
+            hash=hashlib.sha256(expected_payload).hexdigest(),
+        )
+        monkeypatch.setattr(module_manager_mod, "REGISTERED_MODULES", [test_module])
+        monkeypatch.setattr(module_manager_mod, "_status_initialized", False)
+
+        statuses: list[ModuleDownloadStatus] = []
+        _download(target_module=test_module, callback=statuses.append)
+
+        assert mirror.requested_paths == expected_requested
+
+    retry_resets = [s for s in statuses if s.status == "processing" and s.progress == 0]
+    assert len(retry_resets) == len(expected_requested) - 1
+    if expect_success:
+        assert statuses[-1].status == "done"
+        assert save_path.read_bytes() == expected_payload
+    else:
+        assert statuses[-1].status == "error"
+        assert not any(s.status == "done" for s in statuses)
+        assert not save_path.exists()
+
+
+def test_download_falls_back_after_tcp_connection_refused(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expected_payload = b"verified-mirror-module-payload-bytes"
+    save_path = tmp_path / "refused_fallback_module.onnx"
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        closed_port = probe.getsockname()[1]
+
+    with _start_mirror_server(ok_payload=expected_payload) as mirror:
+        test_module = ModuleInfo(
+            id="refused_fallback_module.onnx",
+            display_name="Refused Fallback Module",
+            urls=[f"http://127.0.0.1:{closed_port}/unreachable", f"{mirror.base_url}/ok"],
+            save_to=save_path,
+            hash=hashlib.sha256(expected_payload).hexdigest(),
+        )
+        monkeypatch.setattr(module_manager_mod, "REGISTERED_MODULES", [test_module])
+        monkeypatch.setattr(module_manager_mod, "_status_initialized", False)
+
+        statuses: list[ModuleDownloadStatus] = []
+        _download(target_module=test_module, callback=statuses.append)
+
+        assert mirror.requested_paths == ["/ok"]
+
+    retry_resets = [s for s in statuses if s.status == "processing" and s.progress == 0]
+    assert len(retry_resets) == 1
+    assert statuses[-1].status == "done"
+    assert save_path.read_bytes() == expected_payload
+
+
 def test_get_module_filepath_returns_registered_path_and_rejects_unknown_id(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -99,7 +285,7 @@ def test_get_module_filepath_returns_registered_path_and_rejects_unknown_id(
     module = ModuleInfo(
         id="registered.onnx",
         display_name="Registered",
-        url="https://example.invalid/registered.onnx",
+        urls=["https://example.invalid/registered.onnx"],
         save_to=save_path,
         hash=hashlib.sha256(b"").hexdigest(),
     )

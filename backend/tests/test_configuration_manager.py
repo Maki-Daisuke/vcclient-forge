@@ -249,3 +249,87 @@ def test_patching_voice_changer_const_config_file_redirects_configuration_manage
     assert redirected_file.is_file()
     assert json.loads(redirected_file.read_text(encoding="utf-8"))["model_id"] == "test-model-xyz"
     assert sentinel_file.read_bytes() == sentinel_bytes
+
+
+@pytest.mark.parametrize(
+    ("raw_config", "expected_id", "expected_key", "expected_chunk"),
+    [
+        (
+            {"gpu_device_id_int": 1, "compute_device_key": "cuda:0|GPU A", "default_chunk_sec": 0.2},
+            1,
+            "cuda:0|GPU A",
+            0.2,
+        ),
+        (
+            {"gpu_device_id_int": 1, "compute_device_key": "dml:0|GPU B", "default_chunk_sec": 0.35},
+            2,
+            "dml:0|GPU B",
+            0.35,
+        ),
+        (
+            {"gpu_device_id_int": 1, "compute_device_key": "tensorrt_rtx:0|Other PC", "default_chunk_sec": 0.15},
+            0,
+            None,
+            None,
+        ),
+        (
+            {"gpu_device_id_int": 1},
+            1,
+            "cuda:0|GPU A",
+            None,
+        ),
+        (
+            {"gpu_device_id_int": 0, "compute_device_key": None, "default_chunk_sec": None},
+            0,
+            None,
+            None,
+        ),
+    ],
+    ids=["exact_match", "index_shifted", "cross_machine_mismatch", "legacy_060_without_key", "fresh_070_unprobed"],
+)
+def test_reconcile_compute_device_key_and_default_chunk_across_managers(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+    raw_config: dict[str, object],
+    expected_id: int,
+    expected_key: str | None,
+    expected_chunk: float | None,
+) -> None:
+    from vcclient.device import DeviceConfig, device_manager
+    from vcclient.voice_changer import voice_changer_const
+    from vcclient.voice_changer.configuration_manager import configuration_manager as cm_mod
+    from vcclient.voice_changer.settings_manager import settings_manager
+
+    catalog = [
+        DeviceConfig(id=0, canonical_id="cpu", provider="cpu", device_type="CPU", name="CPU"),
+        DeviceConfig(id=1, canonical_id="cuda:0", provider="cuda", device_type="GPU", name="GPU A"),
+        DeviceConfig(id=2, canonical_id="dml:0", provider="directml", device_type="GPU", name="GPU B"),
+    ]
+    monkeypatch.setattr(device_manager, "get_device_catalog", lambda: catalog)
+    monkeypatch.setattr(settings_manager, "get_device_catalog", lambda: catalog)
+
+    test_conf_path = tmp_path / "vc_conf.json"
+    monkeypatch.setattr(voice_changer_const, "ConfigFile", test_conf_path)
+    monkeypatch.setattr(cm_mod, "ConfigFile", str(test_conf_path))
+    monkeypatch.setattr(ConfigurationManager, "_instance", None)
+
+    test_conf_path.write_text(json.dumps(raw_config), encoding="utf-8")
+
+    settings, _ = settings_manager.get_settings()
+    assert (settings.compute_device_id, settings.compute_device_key, settings.default_chunk_sec) == (
+        expected_id,
+        expected_key,
+        expected_chunk,
+    )
+
+    cm = ConfigurationManager()
+    conf = cm.get_voice_changer_configuration()
+    assert (conf.gpu_device_id_int, conf.compute_device_key, conf.default_chunk_sec) == (
+        expected_id,
+        expected_key,
+        expected_chunk,
+    )
+    saved_disk = json.loads(test_conf_path.read_text(encoding="utf-8"))
+    assert saved_disk["gpu_device_id_int"] == expected_id
+    assert saved_disk["compute_device_key"] == expected_key
+    assert saved_disk["default_chunk_sec"] == expected_chunk

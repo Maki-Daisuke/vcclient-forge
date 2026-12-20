@@ -2,24 +2,18 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
-from typing import TypeVar
 
 from vcclient.logger import logger
 from vcclient.voice_changer.data_types.module_manager_data_types import ModuleDownloadStatus
-from vcclient.voice_changer.data_types.sample_manager_data_types import SampleDownloadStatus
-from vcclient.voice_changer.model_catalog import list_models
 from vcclient.voice_changer.module_manager import download_rvc_modules, is_rvc_ready
-from vcclient.voice_changer.sample_manager import download_initial_samples
-
-DownloadStatus = TypeVar("DownloadStatus", ModuleDownloadStatus, SampleDownloadStatus)
 
 
-def _download_progress(label_for_id: Callable[[str], str]) -> Callable[[list[DownloadStatus]], None]:
+def _download_progress(label_for_id: Callable[[str], str]) -> Callable[[list[ModuleDownloadStatus]], None]:
     last_update = 0.0
     previous_states: dict[str, str] = {}
     displayed_lines = 0
 
-    def update(status: list[DownloadStatus]) -> None:
+    def update(status: list[ModuleDownloadStatus]) -> None:
         nonlocal last_update, previous_states, displayed_lines
         if not status:
             return
@@ -55,13 +49,3 @@ def _check_and_download_rvc_modules() -> None:
         download_rvc_modules(_download_progress(lambda name: name.replace(".onnx", "").replace("-f", "")))
         logger.info("RVC is not ready. Downloading RVC modules. Done.")
         print("\nRVC is not ready. Downloading RVC modules. Done.\n", flush=True)
-
-
-def _check_and_download_initial_samples() -> None:
-    if len(list_models()) == 0:
-        logger.info("Sample is not ready. Downloading initial samples.")
-        print("Sample is not ready. Downloading initial samples (parallel)...", flush=True)
-
-        download_initial_samples(_download_progress(lambda name: name.replace("_o", "")))
-        logger.info("Sample is not ready. Downloading initial samples. Done.")
-        print("\nSample is not ready. Downloading initial samples. Done.\n", flush=True)

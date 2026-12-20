@@ -33,6 +33,7 @@ Always run commands from the repository root. Backend Python dependencies and to
 | Run desktop tests        | `npm run test:desktop` (or `cd desktop && go test .`)                      |
 
 - **Full-stack E2E (`frontend/tests/fullstack.spec.ts`)**: Always launch unmodified `backend/main.py` against real `modules/` and `model_dir/` (no backend wrappers, monkeypatches, or synthetic ONNX models), and use Chromium's `--use-fake-device-for-media-stream` / `--use-fake-ui-for-media-stream` flags rather than JS-monkeypatching `navigator.mediaDevices`.
+- **Hot-path allocation tests (`tracemalloc`)**: Disable automatic cyclic GC (`gc.disable()`, restored in `finally`) across warmup and single-call `tracemalloc` peak measurements so unrelated finalizers and CPython freelist resets from earlier tests do not inflate peak byte counts.
 
 ### Formatting & Linting
 
@@ -105,3 +106,9 @@ Architectural decisions, specifications, and migration roadmaps are maintained i
 
 - **Keep Docs in Sync with Reality**: Whenever introducing major architectural changes, refactoring core subsystems, or making progress against roadmap milestones, you **MUST** update the corresponding documents under `okf/` so they accurately match the actual codebase.
 - **Distinguish Roadmap from Current State**: Always distinguish implemented features from planned roadmap goals before modifying code based on `okf/` documents.
+
+---
+
+## 6. Git Branching & Merges
+
+- **Merge feature branches with `--no-ff`**: When merging a feature branch into `forge`, use `git merge --no-ff <branch>` even if the branch was rebased and could fast-forward, unless the user explicitly asks for another merge strategy.

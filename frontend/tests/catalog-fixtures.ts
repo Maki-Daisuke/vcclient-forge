@@ -65,6 +65,8 @@ export const configuration = {
   model_id: 'model_b' as string | null,
   input_mode: 'server' as 'server' | 'client',
   compute_device_id: 2,
+  compute_device_key: 'dml:0|[DirectML] Test GPU' as string | null,
+  default_chunk_sec: 0.5 as number | null,
   extra_frame_sec: 0.68,
   audio_input_device_index: 8,
   audio_input_device_channel: 1,

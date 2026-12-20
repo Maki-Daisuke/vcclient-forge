@@ -89,9 +89,11 @@ Pushing a `v*` tag triggers `.github/workflows/release.yml`, which builds, runs 
 
 **While the release workflow runs**, draft the release notes and present them to the user for review and wordsmithing so copy edits happen concurrently with the build:
 
-- Ground the draft in `git log <prev-tag>..v<version>` and verified specs in `README.md` / `docs/README*.txt` (supported hardware, CUDA 13.x / driver R580+ notice, upgrade/migration steps, and known caveats) without unverified claims.
+- Compare net behavior against `<prev-tag>` (not intermediate commits within a feature branch that were later revised or reverted) and verify claims against `<prev-tag>` code and `README.md` / `docs/README*.txt` so unchanged behaviors from `<prev-tag>` are never listed as new changes.
 - Order Highlights by user-visible impact (lead with the headline user-facing feature rather than internal refactors) and group capabilities enabled by the same underlying change together instead of creating fragmented sections.
-- Describe routine bug fixes by user-visible outcome (skip low-level internal implementation details), while explicitly calling out runtime prerequisites (e.g., drivers/system loaders), OS-specific root causes users encounter, and one-way/irreversible data migrations with backup guidance.
+- Write every section from an end-user perspective: omit internal identifiers, config keys, class/function names, low-level DSP/runtime algorithm names, and socket/OS flags (such as `default_chunk_sec`, `WSOLA`, `IOBinding`, `sosfilt`, or `SO_EXCLUSIVEADDRUSE`). Focus on what the user can do or observe, and skip minor UI mechanics (e.g., cancel/Escape revert details, progress bar placement) or minor default-value tweaks unless the user asks to highlight them.
+- Credit community contributors where applicable (for example, thanking contributors who host mirror servers or contribute features/fixes with `@<GitHub-handle>`).
+- Explicitly call out runtime prerequisites (e.g., drivers/system loaders) and one-way/irreversible data migrations with backup guidance when introduced since `<prev-tag>`.
 - Include the final changelog link (`.../compare/<prev-tag>...v<version>`).
 
 ## 6. Post-Build Verification & Finalize Release

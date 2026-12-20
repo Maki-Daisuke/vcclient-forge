@@ -5,7 +5,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from ...device import get_device
+from ...device import get_device, reconcile_persisted_compute_device
 from ...exception import (
     ERROR_CODE_LOCAL_INPUT_DEVICE_CANNOT_BE_NONE,
     ERROR_CODE_LOCAL_INPUT_DEVICE_SAMPLE_RATE_CHECK_FAILED,
@@ -48,14 +48,26 @@ class ConfigurationManager:
         config_path = _resolve_config_file()
         if os.path.exists(config_path):
             with open(config_path, "r", encoding="utf-8") as f:
-                self.voice_changer_configuration = VoiceChangerConfiguration.model_validate(
-                    load_audio_settings_json(f.read())
-                )
-            saved_device = self.voice_changer_configuration.gpu_device_id_int
-            self.voice_changer_configuration.gpu_device_id_int = get_device(saved_device).id
+                raw = load_audio_settings_json(f.read())
+            self.voice_changer_configuration = VoiceChangerConfiguration.model_validate(raw)
+            saved_state = (
+                self.voice_changer_configuration.gpu_device_id_int,
+                self.voice_changer_configuration.compute_device_key,
+                self.voice_changer_configuration.default_chunk_sec,
+            )
+            next_id, next_key, next_chunk = reconcile_persisted_compute_device(
+                raw,
+                saved_state[0],
+                saved_state[1],
+                saved_state[2],
+            )
+            self.voice_changer_configuration.gpu_device_id_int = next_id
+            self.voice_changer_configuration.compute_device_key = next_key
+            self.voice_changer_configuration.default_chunk_sec = next_chunk
             self.voice_changer_configuration.recording_started = False
             self.voice_changer_configuration.pass_through = False
-            if self.voice_changer_configuration.gpu_device_id_int != saved_device:
+            had_device_key = isinstance(raw, dict) and "compute_device_key" in raw
+            if (not had_device_key or (next_id, next_key, next_chunk) != saved_state) and not defer_initial_save:
                 self.save_voice_changer_configuration()
             return None
 

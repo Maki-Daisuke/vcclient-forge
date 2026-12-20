@@ -7,10 +7,21 @@ from unittest.mock import MagicMock
 import pytest
 
 from tests.conftest import MinimalRvcOnnxModels
-from vcclient.device import DeviceConfig, device_selector
+from vcclient.device import (
+    BENCHMARK_ITERATIONS,
+    PROBE_CHUNK_SEC,
+    DeviceConfig,
+    device_selector,
+    format_compute_device_key,
+    resolve_device_by_key,
+    select_recommended_chunk_sec,
+)
+from vcclient.voice_changer import voice_changer_const
+from vcclient.voice_changer.configuration_manager import configuration_manager as configuration_manager_mod
 from vcclient.voice_changer.configuration_manager.configuration_manager import ConfigurationManager
 from vcclient.voice_changer.data_types.data_types import VoiceChangerConfiguration
 from vcclient.voice_changer.data_types.slot_manager_data_types import RVCSlotInfo
+from vcclient.voice_changer.model_catalog import create_model, get_probe_slot_info, set_order
 from vcclient.voice_changer.voice_change_manager.vc_pipelines import rvc_pipeline
 from vcclient.voice_changer.voice_change_manager.vc_pipelines.rvc_pipeline import RVCPipeline
 
@@ -204,3 +215,140 @@ def test_pipeline_verification_provider_checks_and_fallback_disabling(
     else:
         device_selector._verify_device_sessions(pipeline, target_dev)
         assert len(disable_calls) == 3
+
+
+@pytest.mark.parametrize(
+    ("elapsed_sec", "expected_chunk_sec"),
+    [
+        (0.0, 0.15),
+        (0.060, 0.15),
+        (0.0601, 0.20),
+        (0.080, 0.20),
+        (0.0801, 0.35),
+        (0.115, 0.35),
+        (0.1151, 0.50),
+        (0.400, 0.50),
+    ],
+)
+def test_select_recommended_chunk_sec_thresholds(elapsed_sec: float, expected_chunk_sec: float) -> None:
+    assert select_recommended_chunk_sec(elapsed_sec) == expected_chunk_sec
+
+
+@pytest.mark.parametrize(
+    ("saved_id", "saved_key", "expected_id", "expected_matched"),
+    [
+        (1, None, 1, True),
+        (99, None, 0, False),
+        (1, "cuda:0|cuda-0", 1, True),
+        (1, "directml:0|directml-0", 2, True),
+        (2, "tensorrt_rtx:0|RTX 4090", 0, False),
+    ],
+)
+def test_resolve_device_by_key(
+    saved_id: int,
+    saved_key: str | None,
+    expected_id: int,
+    expected_matched: bool,
+) -> None:
+    catalog = [
+        _device(0, "cpu", device_type="CPU"),
+        _device(1, "cuda", 0),
+        _device(2, "directml", 0),
+    ]
+    assert format_compute_device_key(catalog[1]) == "cuda:0|cuda-0"
+    resolved, matched = resolve_device_by_key(saved_id, saved_key, catalog=catalog)
+    assert resolved.id == expected_id
+    assert matched is expected_matched
+
+
+def test_recommend_and_measure_chunk_sec_probe_at_020_and_benchmark(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = VoiceChangerConfiguration()
+    manager = MagicMock()
+    manager.get_voice_changer_configuration.return_value = config
+    monkeypatch.setattr(ConfigurationManager, "get_instance", lambda: manager)
+
+    base_slot = RVCSlotInfo(slot_index=-1, model_id="m1", model_file=Path("model.onnx"), chunk_sec=0.5)
+    monkeypatch.setattr(device_selector, "_get_probe_slot", lambda _preferred=None: base_slot)
+    catalog = [_device(0, "cpu", device_type="CPU"), _device(1, "cuda", 0)]
+    monkeypatch.setattr(device_selector, "get_device_catalog", lambda: catalog)
+    monkeypatch.setattr(device_selector, "get_device", lambda idx: catalog[idx])
+    monkeypatch.setattr(device_selector, "_verify_device_sessions", lambda *_: None)
+
+    clock_values = iter([0.0, 0.095, 1.0, 1.072, 2.0, 2.075])
+    monkeypatch.setattr(device_selector.time, "perf_counter", lambda: next(clock_values))
+
+    probed_chunks: list[float] = []
+    pipelines: list[MagicMock] = []
+
+    def fake_pipeline(slot: RVCSlotInfo, *, device: DeviceConfig | int | None = None) -> MagicMock:
+        probed_chunks.append(slot.chunk_sec)
+        p = MagicMock()
+        p.bound_device = device
+        pipelines.append(p)
+        return p
+
+    monkeypatch.setattr(rvc_pipeline, "RVCPipeline", fake_pipeline)
+
+    selected_dev, rec_chunk = device_selector.recommend_compute_device_and_chunk()
+    assert selected_dev.id == 1
+    assert rec_chunk == 0.20
+    assert probed_chunks == [PROBE_CHUNK_SEC]
+    assert pipelines[0].warmup.call_count == 1
+    assert pipelines[0].run.call_count == BENCHMARK_ITERATIONS
+    assert pipelines[0].reset_buffers.call_count == 1
+    assert config.gpu_device_id_int == 0
+
+    clock_values_2 = iter([0.0, 0.090, 1.0, 1.092, 2.0, 2.110])
+    monkeypatch.setattr(device_selector.time, "perf_counter", lambda: next(clock_values_2))
+    measured = device_selector.measure_recommended_chunk_sec_for_device(0, slot=base_slot)
+    assert measured == 0.35
+    assert probed_chunks == [PROBE_CHUNK_SEC, PROBE_CHUNK_SEC]
+    assert pipelines[1].bound_device == catalog[0]
+    assert pipelines[1].run.call_count == BENCHMARK_ITERATIONS
+
+
+@pytest.mark.parametrize(
+    ("specs", "preferred_index", "expected_index", "expected_is_f0"),
+    [
+        ([], None, None, None),
+        ([("nof0-a", False), ("f0-b", True)], None, 1, True),
+        ([("nof0-a", False), ("f0-b", True)], 0, 1, True),
+        ([("f0-a", True), ("f0-b", True)], 1, 1, True),
+        ([("nof0-a", False), ("nof0-b", False)], None, 0, False),
+        ([("nof0-a", False), ("nof0-b", False)], 1, 1, False),
+    ],
+)
+def test_get_probe_slot_info_prefers_f0_models_with_nof0_fallback(
+    synthetic_rvc_modules: MinimalRvcOnnxModels,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    specs: list[tuple[str, bool]],
+    preferred_index: int | None,
+    expected_index: int | None,
+    expected_is_f0: bool | None,
+) -> None:
+    model_dir = tmp_path / "model_dir"
+    model_dir.mkdir()
+    config_file = tmp_path / "settings" / "vc_conf.json"
+    monkeypatch.setattr(voice_changer_const, "ModelDir", model_dir)
+    monkeypatch.setattr(voice_changer_const, "ConfigFile", config_file)
+    monkeypatch.setattr(configuration_manager_mod, "ConfigFile", config_file)
+    monkeypatch.setattr(ConfigurationManager, "_instance", None)
+
+    created_ids: list[str] = []
+    for name, is_f0 in specs:
+        src = synthetic_rvc_modules.rvc_f0_768 if is_f0 else synthetic_rvc_modules.rvc_nof0_768
+        model, _ = create_model(name=name, model_path=src, auto_benchmark_chunk=False)
+        created_ids.append(model.id)
+
+    if created_ids:
+        set_order(created_ids)
+
+    preferred_id = created_ids[preferred_index] if preferred_index is not None else None
+    slot = get_probe_slot_info(preferred_id)
+    if expected_index is None:
+        assert slot is None
+    else:
+        assert slot is not None
+        assert slot.model_id == created_ids[expected_index]
+        assert slot.is_f0 is expected_is_f0

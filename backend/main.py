@@ -79,17 +79,23 @@ if __name__ == "__main__":
 
 from vcclient.app_status import is_app_stopping, stop_app, wait_for_stop
 from vcclient.const import VERSION
-from vcclient.device import recommend_compute_device, reload_device_catalog
-from vcclient.exception import VCClientError
-from vcclient.initializer import (
-    _check_and_download_initial_samples,
-    _check_and_download_rvc_modules,
+from vcclient.device import (
+    FALLBACK_CHUNK_SEC,
+    get_device,
+    recommend_compute_device_and_chunk,
+    reload_device_catalog,
 )
+from vcclient.exception import VCClientError
+from vcclient.initializer import _check_and_download_rvc_modules
 from vcclient.logger import init_logger, logger
 from vcclient.server.vcserver import VCServer
 from vcclient.voice_changer.audio_device_manager import reload_audio_devices
 from vcclient.voice_changer.configuration_manager.configuration_manager import ConfigurationManager
-from vcclient.voice_changer.model_catalog import list_models
+from vcclient.voice_changer.model_catalog import list_models, set_all_models_chunk_sec
+from vcclient.voice_changer.settings_manager import (
+    persist_auto_selected_compute_device,
+    persist_measured_default_chunk_sec,
+)
 from vcclient.voice_changer.slot_manager.legacy_recovery import recover_legacy_model_order
 from vcclient.voice_changer.sounddevice_loader import is_port_audio_error
 from vcclient.voice_changer.voice_change_manager.local_voice_changer_interface import LocalVoiceChangerInterface
@@ -126,26 +132,31 @@ def start_server(
     if first_start:
         ConfigurationManager.get_instance(defer_initial_save=True)
     _check_and_download_rvc_modules()
-    list_models()
-    _check_and_download_initial_samples()
+    models = list_models()
     if is_app_stopping():
         return
 
     reload_device_catalog()
+    if not first_start:
+        ConfigurationManager.get_instance().reload()
     try:
         reload_audio_devices()
     except VCClientError as e:
         logger.warning("Audio devices are unavailable; local audio I/O is disabled until reloaded: %s", e)
-    if first_start:
+    conf = ConfigurationManager.get_instance().get_voice_changer_configuration()
+    if (first_start or conf.compute_device_key is None) and models:
         try:
-            selected_device = recommend_compute_device()
+            selected_device, recommended_chunk_sec = recommend_compute_device_and_chunk()
         except LookupError:
             logger.warning("Skipping initial device selection: the initial model is unavailable.")
             print("Initial model is unavailable; automatic device selection skipped.", flush=True)
+        except Exception as e:
+            logger.warning("Automatic compute device selection failed: %s", e, exc_info=True)
+            persist_measured_default_chunk_sec(get_device(0), FALLBACK_CHUNK_SEC)
         else:
-            conf = ConfigurationManager.get_instance().get_voice_changer_configuration()
-            conf.gpu_device_id_int = selected_device.id
-            ConfigurationManager.get_instance().save_voice_changer_configuration()
+            persist_auto_selected_compute_device(selected_device, recommended_chunk_sec)
+            if first_start:
+                set_all_models_chunk_sec(recommended_chunk_sec)
 
     vcserver = VCServer(
         host=host,

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import platform
 from typing import Any
 
@@ -141,6 +142,67 @@ def get_device(device_id: int) -> DeviceConfig:
         return catalog[device_id]
     # Negative values (e.g. legacy default -1) or out-of-bounds indices fall back to CPU (Index 0)
     return catalog[0]
+
+
+def format_compute_device_key(device: DeviceConfig) -> str:
+    """Return a portable hardware identity key combining canonical ID and adapter display name."""
+    return f"{device.canonical_id}|{device.name}"
+
+
+def resolve_device_by_key(
+    compute_device_id: int,
+    compute_device_key: str | None,
+    catalog: list[DeviceConfig] | None = None,
+) -> tuple[DeviceConfig, bool]:
+    """Resolve a persisted compute device ID and portable hardware key against the active catalog."""
+    devices = catalog if catalog is not None else get_device_catalog()
+    assert devices, "Device catalog must contain at least CPU at index 0"
+    if compute_device_key is None:
+        if 0 <= compute_device_id < len(devices):
+            return (devices[compute_device_id], True)
+        return (devices[0], False)
+
+    if (
+        0 <= compute_device_id < len(devices)
+        and format_compute_device_key(devices[compute_device_id]) == compute_device_key
+    ):
+        return (devices[compute_device_id], True)
+
+    for dev in devices:
+        if format_compute_device_key(dev) == compute_device_key:
+            return (dev, True)
+
+    return (devices[0], False)
+
+
+def reconcile_persisted_compute_device(
+    raw: object,
+    saved_id: int,
+    saved_key: str | None,
+    saved_default_chunk: float | None,
+    catalog: list[DeviceConfig] | None = None,
+) -> tuple[int, str | None, float | None]:
+    """Reconcile persisted `(compute_device_id, compute_device_key, default_chunk_sec)` across 4 lifecycle states."""
+    devices = catalog if catalog is not None else get_device_catalog()
+    assert devices, "Device catalog must contain at least CPU at index 0"
+    valid_chunk = (
+        saved_default_chunk
+        if saved_default_chunk is not None and math.isfinite(saved_default_chunk) and 0.05 <= saved_default_chunk <= 5.0
+        else None
+    )
+    had_device_key = isinstance(raw, dict) and "compute_device_key" in raw
+    if not had_device_key:
+        dev = devices[saved_id] if 0 <= saved_id < len(devices) else devices[0]
+        return (dev.id, format_compute_device_key(dev), None)
+
+    if saved_key is not None:
+        dev, matched = resolve_device_by_key(saved_id, saved_key, catalog=devices)
+        if matched:
+            return (dev.id, saved_key, valid_chunk)
+        return (0, None, None)
+
+    dev = devices[saved_id] if 0 <= saved_id < len(devices) else devices[0]
+    return (dev.id, None, valid_chunk)
 
 
 def is_cuda_available() -> bool:

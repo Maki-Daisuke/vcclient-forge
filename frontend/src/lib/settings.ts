@@ -56,6 +56,7 @@ export interface ConfigurationSnapshot {
   lowPassCutoff: number | null;
   noiseSuppressionEnabled: boolean | null;
   noiseGate: number | null;
+  defaultChunkSeconds: number | null;
   extraSeconds: number | null;
   ioAnalysisEnabled: boolean | null;
   processAnalysisEnabled: boolean | null;
@@ -98,6 +99,7 @@ export interface ConfigurationEdits {
   outputDeviceRate?: number;
   monitorDeviceRate?: number;
   gpuDevice?: number;
+  defaultChunkSeconds?: number | null;
   inputDeviceExclusive?: boolean;
   outputDeviceExclusive?: boolean;
   monitorDeviceExclusive?: boolean;
