@@ -1,5 +1,8 @@
 import hashlib
 import math
+import os
+import stat
+import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from threading import Lock, Thread
@@ -91,15 +94,12 @@ def _get_target_module(id: str) -> ModuleInfo:
     raise VCClientError(ERROR_CODE_MODULE_NOT_FOUND, f"Module {id} is not registered")
 
 
-def _check_hash(id: str) -> bool:
-    target_module = _get_target_module(id)
-    with open(target_module.save_to, "rb") as f:
-        data = f.read()
-        h = hashlib.sha256(data).hexdigest()
-        if h != target_module.hash:
-            logger.error("hash is not valid: valid:%s, incoming:%s", target_module.hash, h)
-            return False
-        return True
+def _is_module_file_present(path: Path) -> bool:
+    try:
+        st = path.stat()
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and st.st_size > 0
 
 
 def get_module_filepath(id: str) -> Path:
@@ -110,12 +110,8 @@ def reload_modules() -> None:
     global _module_status_list, _status_initialized
     _module_status_list = []
     for module_info in REGISTERED_MODULES:
-        module_status = ModuleStatus(info=module_info, downloaded=False, valid=False)
-        if module_info.save_to.exists():
-            module_status.downloaded = True
-            if _check_hash(module_info.id):
-                module_status.valid = True
-        _module_status_list.append(module_status)
+        present = _is_module_file_present(module_info.save_to)
+        _module_status_list.append(ModuleStatus(info=module_info, downloaded=present, valid=present))
     _status_initialized = True
     logger.info("Module status: %s", _module_status_list)
 
@@ -140,29 +136,49 @@ def is_rvc_ready() -> bool:
 
 
 def _download_from_url(target_module: ModuleInfo, url: str, callback: ModuleDownloadCallback) -> None:
-    with requests.get(url, stream=True, allow_redirects=True, timeout=(10.0, 60.0)) as req:
-        req.raise_for_status()
-        content_length_header = req.headers.get("content-length")
-        content_length = int(content_length_header) if content_length_header is not None else 1073741824
-        chunk_size = 1048576
-        chunk_num = max(1, math.ceil(content_length / chunk_size))
-        progress = 0.0
-        chunk_index = 0
+    tmp_path: Path | None = None
+    try:
+        with requests.get(url, stream=True, allow_redirects=True, timeout=(10.0, 60.0)) as req:
+            req.raise_for_status()
+            content_length_header = req.headers.get("content-length")
+            content_length = int(content_length_header) if content_length_header is not None else 1073741824
+            chunk_size = 1048576
+            chunk_num = max(1, math.ceil(content_length / chunk_size))
+            progress = 0.0
+            chunk_index = 0
+            hasher = hashlib.sha256()
 
-        with open(target_module.save_to, "wb") as f:
-            for chunk in req.iter_content(chunk_size=chunk_size):
-                if not chunk:
-                    continue
-                f.write(chunk)
-                chunk_index += 1
-                progress = min(1, round(chunk_index / chunk_num, 2))
-                callback(ModuleDownloadStatus(id=target_module.id, status="processing", progress=progress))
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=target_module.save_to.parent,
+                prefix=f".{target_module.save_to.name}.",
+                suffix=".part",
+                delete=False,
+            ) as f:
+                tmp_path = Path(f.name)
+                for chunk in req.iter_content(chunk_size=chunk_size):
+                    if not chunk:
+                        continue
+                    f.write(chunk)
+                    hasher.update(chunk)
+                    chunk_index += 1
+                    progress = min(1, round(chunk_index / chunk_num, 2))
+                    callback(ModuleDownloadStatus(id=target_module.id, status="processing", progress=progress))
 
-    callback(ModuleDownloadStatus(id=target_module.id, status="validating", progress=progress))
+        callback(ModuleDownloadStatus(id=target_module.id, status="validating", progress=progress))
 
-    if not _check_hash(target_module.id):
-        target_module.save_to.unlink(missing_ok=True)
-        raise RuntimeError(f"Hash validation failed for module: {target_module.id}")
+        actual_hash = hasher.hexdigest()
+        if actual_hash != target_module.hash:
+            logger.error("hash is not valid: valid:%s, incoming:%s", target_module.hash, actual_hash)
+            raise RuntimeError(f"Hash validation failed for module: {target_module.id}")
+
+        assert tmp_path is not None
+        os.replace(tmp_path, target_module.save_to)
+        tmp_path = None
+    except BaseException:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _download(target_module: ModuleInfo, callback: ModuleDownloadCallback) -> None:
@@ -189,7 +205,6 @@ def _download(target_module: ModuleInfo, callback: ModuleDownloadCallback) -> No
             last_error = None
             break
         except Exception as e:
-            target_module.save_to.unlink(missing_ok=True)
             last_error = e
             if attempt + 1 < len(urls):
                 logger.warning(
