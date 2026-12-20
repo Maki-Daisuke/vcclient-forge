@@ -204,33 +204,42 @@ test.use({
 test.describe.configure({ mode: 'serial' });
 
 test.describe('full-stack UI + real backend/main.py', () => {
-  let backend: StartedBackend;
+  let backend: StartedBackend | undefined;
 
-  test.beforeAll(() => {
+  test.beforeAll(async ({}, testInfo) => {
     const missing = missingBackendDependencies();
     if (missing.length > 0) {
       const reason = `Backend dependencies are not installed (${missing.join(', ')}). Run npm run build:backend -- --edition <edition>.`;
       console.warn(`[full-stack] Skipping tests: ${reason}`);
       test.skip(true, reason);
     }
-  });
-
-  test.beforeEach(async ({}, testInfo) => {
     const coldAssets = isColdAssetState();
-    testInfo.setTimeout(coldAssets ? 660_000 : 120_000);
+    testInfo.setTimeout(coldAssets ? 660_000 : 180_000);
     backend = await startBackend(coldAssets);
   });
 
-  test.afterEach(async ({}, testInfo) => {
+  test.beforeEach(async ({}, testInfo) => {
+    testInfo.setTimeout(120_000);
+  });
+
+  test.afterEach(async ({ request }, testInfo) => {
     if (testInfo.status !== testInfo.expectedStatus && backend) {
       await testInfo.attach('backend-logs', { body: backend.logs(), contentType: 'text/plain' });
     }
     if (backend) {
+      await request.delete(`${backend.baseUrl}/api/session`).catch(() => {});
+    }
+  });
+
+  test.afterAll(async () => {
+    if (backend) {
       await backend.stop();
+      backend = undefined;
     }
   });
 
   test('client mode converts real audio over WebSocket through unmodified main.py', async ({ page, request }) => {
+    const activeBackend = backend!;
     let sentAudioFrames = 0;
     let receivedAudioFrames = 0;
     let receivedAudioBytes = 0;
@@ -250,9 +259,10 @@ test.describe('full-stack UI + real backend/main.py', () => {
 
     await page.addInitScript(() => {
       localStorage.setItem('vcclient-forge.ui-preferences.v1', '{"language":"ja","theme":"light"}');
+      localStorage.setItem('vcclient-forge.control-sections.v1', '{"input":true,"noise":true,"volume":true,"inference":true}');
     });
 
-    await page.goto(backend.baseUrl);
+    await page.goto(activeBackend.baseUrl);
     await ensureModelSelected(page);
     await openControlSections(page);
     await page.getByRole('group', { name: '入出力モード' }).getByText('クライアントモード', { exact: true }).click();
@@ -266,7 +276,7 @@ test.describe('full-stack UI + real backend/main.py', () => {
     await expect(stopButton).toBeVisible({ timeout: 60_000 });
     await expect(page.getByRole('alert')).toHaveCount(0);
 
-    const runningRes = await request.get(`${backend.baseUrl}/api/session`);
+    const runningRes = await request.get(`${activeBackend.baseUrl}/api/session`);
     expect(runningRes.ok()).toBe(true);
     const runningSession = await runningRes.json();
     expect(runningSession.status).toBe('running');
@@ -283,12 +293,13 @@ test.describe('full-stack UI + real backend/main.py', () => {
     await expect(startButton).toBeVisible({ timeout: 15_000 });
     await expect(page.getByRole('alert')).toHaveCount(0);
 
-    const stoppedSession = await (await request.get(`${backend.baseUrl}/api/session`)).json();
+    const stoppedSession = await (await request.get(`${activeBackend.baseUrl}/api/session`)).json();
     expect(stoppedSession.status).toBe('stopped');
   });
 
   test('server mode opens real PortAudio streams via unmodified main.py Start button', async ({ page, request }) => {
-    const devicesRes = await request.get(`${backend.baseUrl}/api/devices/audio`);
+    const activeBackend = backend!;
+    const devicesRes = await request.get(`${activeBackend.baseUrl}/api/devices/audio`);
     if (!devicesRes.ok()) {
       test.skip(true, `Audio device backend is unavailable in this environment (${devicesRes.status()})`);
     }
@@ -304,9 +315,10 @@ test.describe('full-stack UI + real backend/main.py', () => {
 
     await page.addInitScript(() => {
       localStorage.setItem('vcclient-forge.ui-preferences.v1', '{"language":"ja","theme":"light"}');
+      localStorage.setItem('vcclient-forge.control-sections.v1', '{"input":true,"noise":true,"volume":true,"inference":true}');
     });
 
-    await page.goto(backend.baseUrl);
+    await page.goto(activeBackend.baseUrl);
     await ensureModelSelected(page);
     await openControlSections(page);
     await page.getByRole('group', { name: '入出力モード' }).getByText('サーバーモード', { exact: true }).click();
@@ -323,7 +335,7 @@ test.describe('full-stack UI + real backend/main.py', () => {
     await expect(stopButton).toBeVisible({ timeout: 60_000 });
     await expect(page.getByRole('alert')).toHaveCount(0);
 
-    const runningSession = await (await request.get(`${backend.baseUrl}/api/session`)).json();
+    const runningSession = await (await request.get(`${activeBackend.baseUrl}/api/session`)).json();
     expect(runningSession.status).toBe('running');
     expect(runningSession.snapshot?.input_mode).toBe('server');
 
@@ -334,7 +346,7 @@ test.describe('full-stack UI + real backend/main.py', () => {
     await expect(startButton).toBeVisible({ timeout: 15_000 });
     await expect(page.getByRole('alert')).toHaveCount(0);
 
-    const stoppedSession = await (await request.get(`${backend.baseUrl}/api/session`)).json();
+    const stoppedSession = await (await request.get(`${activeBackend.baseUrl}/api/session`)).json();
     expect(stoppedSession.status).toBe('stopped');
   });
 });

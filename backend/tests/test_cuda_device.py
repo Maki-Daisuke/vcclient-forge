@@ -1,10 +1,12 @@
 import onnxruntime as ort
 import pytest
 
+from vcclient.device.data_types import DeviceConfig
 from vcclient.device.providers import cuda as cuda_module
 from vcclient.device.providers.cuda import (
     detect_nvidia_gpus,
     is_cuda_available,
+    resolve_cuda_device_provider,
 )
 
 
@@ -23,12 +25,6 @@ def test_detect_nvidia_gpus_respects_cuda_availability(monkeypatch: pytest.Monke
     # When CUDA EP is unavailable, detect_nvidia_gpus must return [] even if nvidia-smi exists
     monkeypatch.setattr(cuda_module, "is_cuda_available", lambda: False)
     assert detect_nvidia_gpus() == []
-
-    # When CUDA EP is available, detect_nvidia_gpus should detect devices
-    monkeypatch.setattr(cuda_module, "is_cuda_available", lambda: True)
-    # Mocking ort.get_ep_devices or letting it run
-    gpus = detect_nvidia_gpus()
-    assert isinstance(gpus, list)
 
 
 def test_detect_nvidia_gpus_handles_na_vram(monkeypatch: pytest.MonkeyPatch):
@@ -91,3 +87,51 @@ def test_detect_nvidia_gpus_uses_cuda_ordinal_not_dxgi_adapter(
     gpus = detect_nvidia_gpus()
     assert [g.device_id_int for g in gpus] == expected_ids
     assert [g.device_id for g in gpus] == [str(i) for i in expected_ids]
+
+
+@pytest.mark.parametrize(
+    ("available_providers", "device_index", "expected_providers", "expected_option_subset"),
+    [
+        (
+            ["CUDAExecutionProvider", "CPUExecutionProvider"],
+            0,
+            ["CUDAExecutionProvider"],
+            {"device_id": 0, "cudnn_conv1d_pad_to_nc1d": 1},
+        ),
+        (
+            ["CUDAExecutionProvider", "CPUExecutionProvider"],
+            1,
+            ["CUDAExecutionProvider"],
+            {"device_id": 1, "cudnn_conv1d_pad_to_nc1d": 1},
+        ),
+        (
+            ["CPUExecutionProvider"],
+            0,
+            ["CPUExecutionProvider"],
+            None,
+        ),
+    ],
+)
+def test_resolve_cuda_device_provider_options(
+    monkeypatch: pytest.MonkeyPatch,
+    available_providers: list[str],
+    device_index: int,
+    expected_providers: list[str],
+    expected_option_subset: dict[str, int] | None,
+):
+    monkeypatch.setattr(ort, "get_available_providers", lambda: available_providers)
+    dev = DeviceConfig(
+        id=1,
+        canonical_id=f"cuda:{device_index}",
+        provider="cuda",
+        device_index=device_index,
+        device_type="GPU",
+        name="NVIDIA GPU",
+    )
+
+    providers, opts = resolve_cuda_device_provider(dev)
+    assert providers == expected_providers
+    if expected_option_subset is None:
+        assert "intra_op_num_threads" in opts[0]
+    else:
+        assert opts == [expected_option_subset]

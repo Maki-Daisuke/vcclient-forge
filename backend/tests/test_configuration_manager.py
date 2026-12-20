@@ -126,55 +126,6 @@ def test_configuration_ignores_legacy_removed_fields(tmp_path, monkeypatch):
     assert cm.voice_changer_configuration.audio_monitor_wasapi_exclusive is True
 
 
-def test_api_put_settings_accepts_legacy_removed_fields(tmp_path, monkeypatch):
-    """Verify FastAPI PUT /api/settings accepts payloads containing removed fields."""
-    from starlette.testclient import TestClient
-
-    from vcclient.server.vcserver_rest_api import get_rest_api
-    from vcclient.voice_changer import voice_changer_const
-
-    test_conf_path = tmp_path / "vc_conf.json"
-    monkeypatch.setattr(voice_changer_const, "ConfigFile", test_conf_path)
-    monkeypatch.setattr(
-        "vcclient.voice_changer.configuration_manager.configuration_manager.ConfigFile",
-        str(test_conf_path),
-    )
-    monkeypatch.setattr(ConfigurationManager, "_instance", None)
-
-    app = get_rest_api()
-    test_client = TestClient(app)
-
-    get_res = test_client.get("/api/settings")
-    assert get_res.status_code == 200
-    config_dict = get_res.json()
-    assert "crossfade_sec" not in config_dict
-    assert "sio_broadcast" not in config_dict
-    assert "audio_monitor_device_gain" not in config_dict
-    assert "sola_search_frame_sec" not in config_dict
-    assert "volume_tuning_type" not in config_dict
-    assert "server_device_trancate_buffer_ratio" not in config_dict
-    assert "realtime_process_status_send_interval_sec" not in config_dict
-    assert "realtime_output_status_send_interval_sec" not in config_dict
-    assert "wasapi_exclude_emabled" not in config_dict
-    assert "wasapi_exclusive_enabled" not in config_dict
-
-    # Simulate legacy payload sending removed fields and legacy spelling in PUT
-    config_dict["crossfade_sec"] = 0.052
-    config_dict["sio_broadcast"] = True
-    config_dict["audio_monitor_device_gain"] = 0.75
-    config_dict["sola_search_frame_sec"] = 0.012
-    config_dict["volume_tuning_type"] = "linear"
-    config_dict["server_device_trancate_buffer_ratio"] = 2.0
-    config_dict["realtime_process_status_send_interval_sec"] = 0.5
-    config_dict["realtime_output_status_send_interval_sec"] = 0.5
-    config_dict.pop("audio_input_wasapi_exclusive")
-    config_dict["wasapi_exclude_emabled"] = True
-    put_res = test_client.put("/api/settings", json=config_dict)
-    assert put_res.status_code == 200
-    assert "wasapi_exclusive_enabled" not in put_res.json()
-    assert put_res.json()["audio_input_wasapi_exclusive"] is False
-
-
 @pytest.mark.parametrize(
     ("raw_payload", "expected"),
     [
@@ -272,3 +223,29 @@ def test_load_audio_settings_json_does_not_coerce_bool_sample_rate() -> None:
     loaded = load_audio_settings_json(json.dumps({"audio_input_device_sample_rate": False}))
     assert isinstance(loaded, dict)
     assert loaded["audio_input_device_sample_rate"] is False
+
+
+def test_patching_voice_changer_const_config_file_redirects_configuration_manager(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from vcclient.voice_changer import voice_changer_const
+    from vcclient.voice_changer.configuration_manager import configuration_manager as cm_mod
+
+    sentinel_file = tmp_path / "workspace_sentinel" / "vc_conf.json"
+    sentinel_file.parent.mkdir(parents=True, exist_ok=True)
+    sentinel_bytes = b'{"model_id": "keep-me-intact"}\n'
+    sentinel_file.write_bytes(sentinel_bytes)
+
+    # Restore cm_mod.ConfigFile to its initial import-time sentinel while patching only voice_changer_const.ConfigFile.
+    monkeypatch.setattr(cm_mod, "ConfigFile", cm_mod._INITIAL_CONFIG_FILE)
+    redirected_file = tmp_path / "nested_test_dir" / "vc_conf.json"
+    monkeypatch.setattr(voice_changer_const, "ConfigFile", redirected_file)
+    monkeypatch.setattr(ConfigurationManager, "_instance", None)
+
+    cm = ConfigurationManager.get_instance()
+    cm.voice_changer_configuration.model_id = "test-model-xyz"
+    cm.save_voice_changer_configuration()
+
+    assert redirected_file.is_file()
+    assert json.loads(redirected_file.read_text(encoding="utf-8"))["model_id"] == "test-model-xyz"
+    assert sentinel_file.read_bytes() == sentinel_bytes

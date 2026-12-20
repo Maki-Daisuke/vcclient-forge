@@ -1,75 +1,99 @@
-from types import SimpleNamespace
-from unittest.mock import Mock
+from __future__ import annotations
 
 import pytest
 
+from tests.conftest import MinimalRvcOnnxModels
 from vcclient.device.coreml_patch import calculate_target_feats_length
+from vcclient.voice_changer import model_catalog
 from vcclient.voice_changer.configuration_manager.configuration_manager import ConfigurationManager
 from vcclient.voice_changer.data_types.slot_manager_data_types import RVCSlotInfo
-from vcclient.voice_changer.voice_change_manager.vc_pipelines.rvc_pipeline import RVCPipeline
+from vcclient.voice_changer.voice_change_manager.vc_pipelines.pipeline_manager import PipelineManager
 from vcclient.voice_changer.voice_change_manager.voice_changer import VoiceChanger
 
 
 @pytest.fixture
-def shape_update(monkeypatch):
+def configured_shape_vc(
+    voice_changer: VoiceChanger,
+    synthetic_rvc_modules: MinimalRvcOnnxModels,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[VoiceChanger, RVCSlotInfo]:
     slot = RVCSlotInfo(
-        slot_index=-1, model_id="model_1", voice_changer_type="RVC", model_file="model.onnx", chunk_sec=0.5
+        slot_index=-1,
+        model_id="model_1",
+        voice_changer_type="RVC",
+        model_file=synthetic_rvc_modules.rvc_f0_768,
+        is_f0=True,
+        sample_rate=40000,
+        emb_channels=768,
+        chunk_sec=0.5,
     )
-    conf = SimpleNamespace(model_id="model_1", gpu_device_id_int=0, extra_frame_sec=5.0)
-    manager = SimpleNamespace(get_voice_changer_configuration=lambda: conf, set_voice_changer_configuration=Mock())
-    monkeypatch.setattr(ConfigurationManager, "get_instance", lambda: manager)
-
-    pipeline = RVCPipeline.__new__(RVCPipeline)
-    pipeline.slot_index = -1
-    pipeline.model_id = "model_1"
-    pipeline._slot_info = slot
-    pipeline.target_frames = pipeline._calculate_target_feats_length()
-    vc = VoiceChanger.__new__(VoiceChanger)
-    vc.vc_pipeline = pipeline
-    vc.vc_info = SimpleNamespace(model_id="model_1", slot_index=-1, gpu_device_index=0, bulk_process_start_flag=False)
-
-    def rebuild(_model_id):
-        pipeline.target_frames = pipeline._calculate_target_feats_length()
-
-    vc._update_model_by_id = Mock(side_effect=rebuild)
-    vc._set_io_sample_rate = Mock()
-    return vc, slot, conf, manager
+    conf = ConfigurationManager.get_instance().get_voice_changer_configuration()
+    conf.model_id = "model_1"
+    conf.gpu_device_id_int = 0
+    conf.extra_frame_sec = 5.0
+    conf.input_sample_rate = 48000
+    conf.output_sample_rate = 48000
+    monkeypatch.setattr(
+        model_catalog,
+        "get_slot_info_by_model_id",
+        lambda model_id: slot if model_id == "model_1" else None,
+    )
+    monkeypatch.setattr(PipelineManager, "warmup", staticmethod(lambda _pipeline: None))
+    voice_changer._check_reload_model_is_required_and_update()
+    return voice_changer, slot
 
 
-def test_rebuilds_when_inference_frame_count_changes(shape_update):
-    vc, slot, conf, _ = shape_update
-    assert vc.vc_pipeline.target_frames == 110
+def test_rebuilds_when_inference_frame_count_changes(
+    configured_shape_vc: tuple[VoiceChanger, RVCSlotInfo],
+) -> None:
+    vc, slot = configured_shape_vc
+    conf = ConfigurationManager.get_instance().get_voice_changer_configuration()
+    first_pipeline = vc.vc_pipeline
+    assert first_pipeline is not None
+    assert first_pipeline.target_frames == 110
 
     vc._check_reload_model_is_required_and_update()
-    vc._update_model_by_id.assert_not_called()
+    assert vc.vc_pipeline is first_pipeline
 
     slot.chunk_sec = 0.1
     vc._check_reload_model_is_required_and_update()
-    assert vc.vc_pipeline.target_frames == 70
-    assert vc._update_model_by_id.call_count == 1
+    second_pipeline = vc.vc_pipeline
+    assert second_pipeline is not None and second_pipeline is not first_pipeline
+    assert second_pipeline.target_frames == 70
 
     slot.chunk_sec = 0.5
     vc._check_reload_model_is_required_and_update()
-    assert vc.vc_pipeline.target_frames == 110
-    assert vc._update_model_by_id.call_count == 2
+    third_pipeline = vc.vc_pipeline
+    assert third_pipeline is not None and third_pipeline is not second_pipeline
+    assert third_pipeline.target_frames == 110
 
     conf.extra_frame_sec = 0.34
     vc._check_reload_model_is_required_and_update()
-    assert vc.vc_pipeline.target_frames == 69
+    fourth_pipeline = vc.vc_pipeline
+    assert fourth_pipeline is not None and fourth_pipeline is not third_pipeline
+    assert fourth_pipeline.target_frames == 69
     assert calculate_target_feats_length(0.5, 0.34, max_formant_shift=0.0) == 58
-    assert vc._update_model_by_id.call_count == 3
 
     vc._check_reload_model_is_required_and_update()
-    assert vc._update_model_by_id.call_count == 3
+    assert vc.vc_pipeline is fourth_pipeline
 
 
-def test_failed_shape_rebuild_does_not_silently_use_old_pipeline(shape_update):
-    vc, slot, _, manager = shape_update
+def test_failed_shape_rebuild_does_not_silently_use_old_pipeline(
+    configured_shape_vc: tuple[VoiceChanger, RVCSlotInfo],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    vc, slot = configured_shape_vc
+    conf = ConfigurationManager.get_instance().get_voice_changer_configuration()
     slot.chunk_sec = 0.1
-    vc._update_model_by_id.side_effect = RuntimeError("model load failed")
+    monkeypatch.setattr(
+        PipelineManager,
+        "get_pipeline",
+        staticmethod(lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("model load failed"))),
+    )
 
-    with pytest.raises(RuntimeError, match="model load failed"):
+    with pytest.raises(Exception, match="model load failed"):
         vc._check_reload_model_is_required_and_update()
 
+    assert vc.vc_pipeline is not None
     assert vc.vc_pipeline.target_frames == 110
-    manager.set_voice_changer_configuration.assert_not_called()
+    assert conf.model_id == "model_1"

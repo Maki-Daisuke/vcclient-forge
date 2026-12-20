@@ -7,7 +7,6 @@ import onnx
 import pytest
 from onnx import TensorProto, helper
 
-from vcclient.device import DeviceConfig
 from vcclient.exception import ERROR_CODE_RVC_INVALID_ONNX_MODEL, VCClientError
 from vcclient.logger import logger
 from vcclient.voice_changer.slot_manager.embedder_metadata import (
@@ -19,7 +18,6 @@ from vcclient.voice_changer.slot_manager.embedder_metadata import (
 from vcclient.voice_changer.slot_manager.model_importer.rvc_model_estimator.rvc_model_estimator import (
     estimate_rvc_model,
 )
-from vcclient.voice_changer.voice_change_manager.embedders.contentvec_onnx import ContentvecOnnx
 from vcclient.voice_changer.voice_changer_const import EmbedderType
 
 
@@ -99,27 +97,6 @@ def test_estimate_rvc_model_onnx_v2_x_invalid_embedder_reports_metadata_embedder
 
     assert exc_info.value.info.code == ERROR_CODE_RVC_INVALID_ONNX_MODEL
     assert "custom_embedder" in exc_info.value.args[0]
-
-
-def test_contentvec_onnx_load_model_logs_filename_and_type(
-    tmp_path: Path,
-    caplog: pytest.LogCaptureFixture,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    model_path = _write_minimal_onnx(tmp_path / "rinna_hubert_base-f.onnx", {})
-    cpu_device = DeviceConfig(id=0, canonical_id="cpu", provider="cpu", device_type="CPU", name="CPU")
-    monkeypatch.setattr(logger, "propagate", True)
-    caplog.set_level(logging.INFO)
-
-    ContentvecOnnx().load_model(model_path, cpu_device, 12, embedder_type="japanese-hubert-base")
-
-    messages = [
-        record.getMessage() for record in caplog.records if "Embedder ONNX model loaded:" in record.getMessage()
-    ]
-    assert len(messages) == 1
-    assert "rinna_hubert_base-f.onnx" in messages[0]
-    assert "japanese-hubert-base" in messages[0]
-    assert "layer=12" in messages[0]
 
 
 @pytest.mark.parametrize(

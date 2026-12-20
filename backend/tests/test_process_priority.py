@@ -1,8 +1,10 @@
+from __future__ import annotations
+
 import ctypes
 import logging
 import sys
-from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 from vcclient import process_priority
@@ -12,6 +14,7 @@ from vcclient.process_priority import (
     realtime_audio_thread,
     set_above_normal_priority,
 )
+from vcclient.voice_changer.session_manager.data_types import SessionSnapshot
 from vcclient.voice_changer.voice_change_manager.voice_changer import VoiceChanger
 
 
@@ -24,54 +27,76 @@ def capture_vcclient_warnings(
     return caplog
 
 
-def test_disable_power_throttling_matches_platform(capture_vcclient_warnings: pytest.LogCaptureFixture) -> None:
-    result = disable_power_throttling()
+@pytest.mark.parametrize("simulated_platform", [None, "linux"])
+def test_disable_power_throttling_and_realtime_thread_by_platform(
+    capture_vcclient_warnings: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    simulated_platform: str | None,
+) -> None:
+    if simulated_platform is not None:
+        monkeypatch.setattr(process_priority.sys, "platform", simulated_platform)
+    expected_win = (simulated_platform or sys.platform) == "win32"
 
-    assert result is (sys.platform == "win32")
-    assert capture_vcclient_warnings.records == []
-
-
-def test_disable_power_throttling_non_windows(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(process_priority.sys, "platform", "linux")
-
-    assert disable_power_throttling() is False
-
-
-def test_realtime_audio_thread_context(capture_vcclient_warnings: pytest.LogCaptureFixture) -> None:
+    assert disable_power_throttling() is expected_win
     entered = False
     with realtime_audio_thread():
         entered = True
-
     assert entered is True
     assert capture_vcclient_warnings.records == []
-
-
-def test_realtime_audio_thread_non_windows(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(process_priority.sys, "platform", "linux")
-    entered = False
-    with realtime_audio_thread():
-        entered = True
-
-    assert entered is True
 
 
 def test_convert_chunk_bulk_internal_runs_inside_realtime_audio_thread(
+    voice_changer: VoiceChanger,
     capture_vcclient_warnings: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    voice_changer = VoiceChanger.__new__(VoiceChanger)
-    voice_changer.vc_info = SimpleNamespace(bulk_process_start_flag=False)
-    voice_changer.vc_pipeline = None
+    entered: list[bool] = []
+    orig_ctx = process_priority.realtime_audio_thread
 
-    voice_changer.convert_chunk_bulk_internal()
+    def tracked_ctx():
+        entered.append(True)
+        return orig_ctx()
 
+    monkeypatch.setattr(
+        "vcclient.voice_changer.voice_change_manager.voice_changer.realtime_audio_thread",
+        tracked_ctx,
+    )
+    voice_changer._active_snapshot = SessionSnapshot(
+        model_id="priority-test",
+        pass_through=True,
+        enable_noise_suppression=False,
+        enable_high_pass_filter=False,
+        enable_low_pass_filter=False,
+        enable_performance_monitor=False,
+        realtime_process_status_enabled=False,
+    )
+    voice_changer.input_sample_rate = 48000
+    voice_changer.vc_info.resample_ratio_pass_through_in_out = 1.0
+    out_q = voice_changer.convert_chunk_bulk_queue_out
+    voice_changer.convert_chunk_bulk_queue_in.put(np.full(480, 0.1, dtype=np.float32))
+
+    voice_changer.start_convert_chunk_bulk()
+    converted = out_q.get(timeout=2)
+    voice_changer.stop_convert_chunk_bulk()
+
+    assert entered == [True]
+    assert converted.shape == (480,)
     assert voice_changer.convert_chunk_bulk_queue_in.empty()
     assert voice_changer.convert_chunk_bulk_queue_out.empty()
     assert voice_changer.convert_chunk_bulk_queue_monitor.empty()
-    assert capture_vcclient_warnings.records == []
+    assert [record.getMessage() for record in capture_vcclient_warnings.records] == ["start_convert_chunk_bulk called"]
 
 
-def test_set_above_normal_priority_matches_platform(capture_vcclient_warnings: pytest.LogCaptureFixture) -> None:
-    if sys.platform != "win32":
+@pytest.mark.parametrize("simulated_platform", [None, "linux"])
+def test_set_above_normal_priority_matches_platform(
+    capture_vcclient_warnings: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    simulated_platform: str | None,
+) -> None:
+    if simulated_platform is not None:
+        monkeypatch.setattr(process_priority.sys, "platform", simulated_platform)
+
+    if (simulated_platform or sys.platform) != "win32":
         assert set_above_normal_priority() is False
         assert capture_vcclient_warnings.records == []
         return
@@ -88,20 +113,10 @@ def test_set_above_normal_priority_matches_platform(capture_vcclient_warnings: p
     original_priority = kernel32.GetPriorityClass(handle)
     assert original_priority != 0
     try:
-        assert kernel32.SetPriorityClass(handle, 0x00000020)
-        assert set_above_normal_priority() is True
-        assert kernel32.GetPriorityClass(handle) == 0x00008000
-        assert capture_vcclient_warnings.records == []
-
-        assert kernel32.SetPriorityClass(handle, 0x00000080)
-        assert set_above_normal_priority() is True
-        assert kernel32.GetPriorityClass(handle) == 0x00000080
-        assert capture_vcclient_warnings.records == []
+        for initial, expected in ((0x00000020, 0x00008000), (0x00000080, 0x00000080)):
+            assert kernel32.SetPriorityClass(handle, initial)
+            assert set_above_normal_priority() is True
+            assert kernel32.GetPriorityClass(handle) == expected
+            assert capture_vcclient_warnings.records == []
     finally:
         kernel32.SetPriorityClass(handle, original_priority)
-
-
-def test_set_above_normal_priority_non_windows(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(process_priority.sys, "platform", "linux")
-
-    assert set_above_normal_priority() is False

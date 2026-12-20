@@ -7,7 +7,7 @@ const extra = 'Extraフレーム（秒）';
 const saved = 'main > .configuration-status';
 
 test('shows the selected compute device when inference settings are collapsed', async ({ page }) => {
-  const state = await mockSession(page);
+  const state = await mockSession(page, { expandSections: false });
   await page.goto('/');
   const section = page.locator('details.inference-section');
   const badge = section.locator('.control-group-summary-value');
@@ -42,30 +42,6 @@ test('explains inference controls are unavailable during conversion', async ({ p
   }
 });
 
-test('stages inference settings while client audio is stopped', async ({ page }) => {
-  const state = await mockSession(page);
-  state.config.input_mode = 'client';
-  await page.goto('/');
-  await openControlSections(page);
-  const device = page.getByLabel('優先デバイス');
-  await expect(device).toBeEnabled();
-  await expect(page.getByRole('group', { name: '優先デバイス', exact: true })).toHaveCount(0);
-  await device.selectOption('1');
-  await expect(device).toHaveValue('1');
-  await expect(device).toBeEnabled();
-  const chunkSlider = page.getByRole('slider', { name: chunk });
-  await expect(chunkSlider).toBeEnabled();
-  await chunkSlider.press('End');
-  await expect(chunkSlider).toHaveAttribute('aria-valuetext', '1 s');
-  await expect(chunkSlider).toBeEnabled();
-  const extra = page.getByRole('slider', { name: 'Extraフレーム（秒）' });
-  await extra.press('End');
-  await expect(extra).toHaveAttribute('aria-valuetext', '2 s');
-  await expect(extra).toBeEnabled();
-  expect(state.writes).toHaveLength(0);
-  expect(state.modelWrites).toHaveLength(0);
-});
-
 test('saves chunk in the selected model and retains other slot fields', async ({ page }) => {
   const state = await mockSession(page);
   const other = structuredClone(state.models.find(model => model.id === 'model_a')!);
@@ -89,18 +65,110 @@ test('saves chunk in the selected model and retains other slot fields', async ({
   await expect(slider).toHaveAttribute('aria-valuetext', '1 s');
 });
 
-for (const [label, kind] of [[chunk, 'model'], [extra, 'configuration']] as const) {
-  test(`${kind} setting stays disabled during audio and rechecks before write`, async ({ page }) => {
-    const state = await mockSession(page);
-    await page.goto('/');
-    await openControlSections(page);
-    const slider = page.getByRole('slider', { name: label });
-    await expect(slider).toBeEnabled();
-    state.active = true;
-    await slider.press('End');
-    await page.getByRole('button', { name: '開始', exact: true }).click();
-    await expect(page.locator(saved).getByRole('alert')).toContainText('音声を停止');
-    expect(state.writes).toHaveLength(0);
-    expect(state.modelWrites).toHaveLength(0);
-  });
-}
+test('rechecks stopped audio before writing staged inference settings on start', async ({ page }) => {
+  const state = await mockSession(page);
+  await page.goto('/');
+  await openControlSections(page);
+  const slider = page.getByRole('slider', { name: chunk });
+  await expect(slider).toBeEnabled();
+  state.active = true;
+  await slider.press('End');
+  await page.getByRole('button', { name: '開始', exact: true }).click();
+  await expect(page.locator(saved).getByRole('alert')).toContainText('音声を停止');
+  expect(state.writes).toHaveLength(0);
+  expect(state.modelWrites).toHaveLength(0);
+});
+
+test('keeps stopped-only settings in the UI while saving live gains, then applies them on start', async ({ page }) => {
+  const state = await mockSession(page);
+  let release!: () => void;
+  state.modelGate = new Promise<void>(resolve => { release = resolve; });
+  await page.goto('/');
+  await openControlSections(page);
+  await page.getByLabel('優先デバイス').selectOption('1');
+  await page.getByRole('slider', { name: chunk }).press('End');
+  await page.getByRole('slider', { name: extra }).press('End');
+  expect(state.writes).toHaveLength(0);
+  expect(state.modelWrites).toHaveLength(0);
+  await page.getByRole('slider', { name: '入力音量', exact: true }).press('ArrowRight');
+  await expect.poll(() => state.writes.length).toBe(1);
+  expect(state.config.compute_device_id).toBe(2);
+  expect(state.config.extra_frame_sec).toBe(0.68);
+  expect(state.models.find(model => model.id === 'model_b')!.chunk_sec).toBe(0.3);
+  const start = page.getByRole('button', { name: '開始', exact: true });
+  await expect(start).toBeEnabled();
+  await start.click();
+  await expect.poll(() => state.modelWrites.length).toBe(1);
+  await expect(page.getByRole('status').filter({ hasText: 'ウォームアップ中' })).toBeVisible();
+  await expect(page.getByRole('tooltip', { name: 'ウォームアップ中……' })).toBeVisible();
+  state.modelGate = null;
+  release();
+  await expect(page.getByRole('button', { name: '停止', exact: true })).toBeVisible();
+  expect(state.models.find(model => model.id === 'model_b')!.chunk_sec).toBe(1);
+  expect(state.config.compute_device_id).toBe(1);
+  expect(state.config.extra_frame_sec).toBe(2);
+  expect(state.config.input_gain).toBe(2.71);
+});
+
+test('keeps staged model edits when saving at start fails', async ({ page }) => {
+  const state = await mockSession(page);
+  state.modelStatus = 503;
+  await page.goto('/');
+  await openControlSections(page);
+  const slider = page.getByRole('slider', { name: chunk });
+  await slider.press('End');
+  await page.getByRole('button', { name: '開始', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('HTTP 503');
+  expect(state.active).toBe(false);
+  await expect(slider).toHaveAttribute('aria-valuetext', '1 s');
+  state.modelStatus = 200;
+  await page.getByRole('button', { name: '開始', exact: true }).click();
+  await expect(page.getByRole('button', { name: '停止', exact: true })).toBeVisible();
+  expect(state.models.find(model => model.id === 'model_b')!.chunk_sec).toBe(1);
+});
+
+test('retains staged configuration after a failed start and applies it on retry', async ({ page }) => {
+  const state = await mockSession(page);
+  state.putStatus = 503;
+  await page.goto('/');
+  await openControlSections(page);
+  const device = page.getByLabel('優先デバイス');
+  const extraSlider = page.getByRole('slider', { name: extra });
+  await device.selectOption('1');
+  await extraSlider.press('End');
+  expect(state.writes).toHaveLength(0);
+
+  await page.getByRole('button', { name: '開始', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('HTTP 503');
+  expect(state.active).toBe(false);
+  expect(state.operations).not.toContain('start');
+  expect(state.config.compute_device_id).toBe(2);
+  expect(state.config.extra_frame_sec).toBe(0.68);
+  await expect(device).toHaveValue('1');
+  await expect(extraSlider).toHaveAttribute('aria-valuetext', '2 s');
+
+  state.putStatus = 200;
+  await page.getByRole('button', { name: '開始', exact: true }).click();
+  await expect(page.getByRole('button', { name: '停止', exact: true })).toBeVisible();
+  expect(state.config.compute_device_id).toBe(1);
+  expect(state.config.extra_frame_sec).toBe(2);
+});
+
+test('applies staged settings for multiple models without losing the selected model', async ({ page }) => {
+  const state = await mockSession(page);
+  await page.goto('/');
+  await openControlSections(page);
+  const chunkSlider = page.getByRole('slider', { name: chunk });
+  await chunkSlider.press('End');
+  await page.getByRole('button', { name: 'Test model A', exact: true }).click();
+  await expect(chunkSlider).toHaveAttribute('aria-valuetext', '0.5 s');
+  await chunkSlider.press('End');
+  await page.getByRole('radio', { name: 'RMVPE' }).check();
+  expect(state.modelWrites).toHaveLength(0);
+  await page.getByRole('button', { name: '開始', exact: true }).click();
+  await expect(page.getByRole('button', { name: '停止', exact: true })).toBeVisible();
+  expect(state.config.model_id).toBe('model_a');
+  expect(state.modelWrites.map(write => write.id)).toEqual(['model_a', 'model_b']);
+  expect(state.models.find(model => model.id === 'model_a')).toMatchObject({ chunk_sec: 1, pitch_estimator: 'rmvpe' });
+  expect(state.models.find(model => model.id === 'model_b')).toMatchObject({ chunk_sec: 1 });
+});

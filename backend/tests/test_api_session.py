@@ -1177,29 +1177,6 @@ def test_session_rebuilds_pipeline_when_model_changes_or_pipeline_cleared(
     assert len(created_pipelines) == 4
 
 
-def test_rvc_pipeline_reset_buffers_clears_streaming_state() -> None:
-    from vcclient.voice_changer.voice_change_manager.vc_pipelines.rvc_pipeline import RVCPipeline
-
-    pipeline = RVCPipeline.__new__(RVCPipeline)
-    pipeline._slot_info = RVCSlotInfo(slot_index=0, model_id="m1", name="m1", embedder="auto", emb_channels=768)
-    pipeline._snapshot_getter = None
-    pipeline.model_id = "m1"
-    pipeline.audio_buffer = np.ones(16384, dtype=float)
-    pipeline.pitchf_buffer = np.ones((1, 8), dtype=np.float64)
-    pipeline.feature_buffer = np.ones((1, 8, 768), dtype=np.float64)
-    pipeline.is_gate_open = False
-    pipeline.noise_gate_below_threshold_samples = 3200
-
-    pipeline.reset_buffers()
-
-    assert np.all(pipeline.audio_buffer == 0.0)
-    assert pipeline.pitchf_buffer is not None
-    assert np.all(pipeline.pitchf_buffer == 0.0)
-    assert np.all(pipeline.feature_buffer == 0.0)
-    assert pipeline.is_gate_open is True
-    assert pipeline.noise_gate_below_threshold_samples == 0
-
-
 def test_session_releases_webgpu_pipeline_before_rebuilding(
     session_env: tuple[TestClient, str, str],
     monkeypatch: pytest.MonkeyPatch,
@@ -1248,9 +1225,20 @@ def test_session_releases_webgpu_pipeline_before_rebuilding(
     assert seen_old_pipeline_during_build == [None, None]
 
 
-def test_session_updates_and_validates_live_input_pitch_shift_without_mutating_model_params(
+@pytest.mark.parametrize(
+    ("field", "initial_value", "live_value", "invalid_values"),
+    [
+        ("input_pitch_shift", 0, 6, (-13, 13)),
+        ("formant_shift", 0.0, 1.8, (-3.1, 3.1)),
+    ],
+)
+def test_session_updates_and_validates_live_voice_parameters_without_mutating_model_params(
     session_env: tuple[TestClient, str, str],
     monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    initial_value: int | float,
+    live_value: int | float,
+    invalid_values: tuple[int | float, int | float],
 ) -> None:
     client, id1, _id2 = session_env
 
@@ -1259,55 +1247,23 @@ def test_session_updates_and_validates_live_input_pitch_shift_without_mutating_m
 
     monkeypatch.setattr(PipelineManager, "get_pipeline", classmethod(fake_get_pipeline))
 
-    base_snapshot = {"model_id": id1, "input_mode": "client", "input_pitch_shift": 0, "pitch_shift": 0}
+    base_snapshot = {"model_id": id1, "input_mode": "client", "pitch_shift": 0, field: initial_value}
     assert client.put("/api/session", json=base_snapshot).status_code == 202
     _wait_for_status(client, "running")
 
-    live_res = client.put("/api/session", json={**base_snapshot, "input_pitch_shift": 6})
+    live_res = client.put("/api/session", json={**base_snapshot, field: live_value})
     assert live_res.status_code == 200
-    assert live_res.json()["snapshot"]["input_pitch_shift"] == 6
+    assert live_res.json()["snapshot"][field] == live_value
 
     vc = VoiceChanger.peek_instance()
     assert vc is not None
     assert vc._active_snapshot is not None
-    assert vc._active_snapshot.input_pitch_shift == 6
+    assert getattr(vc._active_snapshot, field) == live_value
 
     # Persisted model default remains untouched by session preview updates.
-    assert client.get(f"/api/models/{id1}").json()["input_pitch_shift"] == 0
+    assert client.get(f"/api/models/{id1}").json()[field] == initial_value
 
-    for invalid_value in (-13, 13):
-        bad_res = client.put("/api/session", json={**base_snapshot, "input_pitch_shift": invalid_value})
-        assert bad_res.status_code == 422
-        assert bad_res.json()["code"] == "validation_error"
-
-
-def test_session_updates_and_validates_live_formant_shift_without_mutating_model_params(
-    session_env: tuple[TestClient, str, str],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    client, id1, _id2 = session_env
-
-    def fake_get_pipeline(cls, slot_info, *, device=None, extra_frame_sec=None, snapshot_getter=None):
-        return _DummyPipeline(slot_info, snapshot_getter=snapshot_getter, extra_frame_sec=extra_frame_sec)
-
-    monkeypatch.setattr(PipelineManager, "get_pipeline", classmethod(fake_get_pipeline))
-
-    base_snapshot = {"model_id": id1, "input_mode": "client", "pitch_shift": 0, "formant_shift": 0.0}
-    assert client.put("/api/session", json=base_snapshot).status_code == 202
-    _wait_for_status(client, "running")
-
-    live_res = client.put("/api/session", json={**base_snapshot, "formant_shift": 1.8})
-    assert live_res.status_code == 200
-    assert live_res.json()["snapshot"]["formant_shift"] == 1.8
-
-    vc = VoiceChanger.peek_instance()
-    assert vc is not None
-    assert vc._active_snapshot is not None
-    assert vc._active_snapshot.formant_shift == 1.8
-
-    assert client.get(f"/api/models/{id1}").json()["formant_shift"] == 0.0
-
-    for invalid_value in (-3.1, 3.1):
-        bad_res = client.put("/api/session", json={**base_snapshot, "formant_shift": invalid_value})
+    for invalid_value in invalid_values:
+        bad_res = client.put("/api/session", json={**base_snapshot, field: invalid_value})
         assert bad_res.status_code == 422
         assert bad_res.json()["code"] == "validation_error"

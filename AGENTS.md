@@ -29,7 +29,7 @@ Always run commands from the repository root. Backend Python dependencies and to
 | Run frontend typecheck   | `npm run check:frontend`                                                   |
 | Run frontend browser tests | `npm run test:frontend` (explicit; requires Chromium or `PLAYWRIGHT_CHANNEL`) |
 | Run backend pytest suite | `npm run test:backend`                                                     |
-| Run single test file     | `uv run --project backend pytest backend/tests/test_pipeline_slot_sync.py` |
+| Run single test file     | `uv run --project backend pytest backend/tests/test_rvc_pipeline.py` |
 | Run desktop tests        | `npm run test:desktop` (or `cd desktop && go test .`)                      |
 
 - **Full-stack E2E (`frontend/tests/fullstack.spec.ts`)**: Always launch unmodified `backend/main.py` against real `modules/` and `model_dir/` (no backend wrappers, monkeypatches, or synthetic ONNX models), and use Chromium's `--use-fake-device-for-media-stream` / `--use-fake-ui-for-media-stream` flags rather than JS-monkeypatching `navigator.mediaDevices`.

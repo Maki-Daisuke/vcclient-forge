@@ -55,6 +55,15 @@ class LocalVoiceChangerInterface(EventEmitter):
     input_extra_settings: sd_types.WasapiSettings | None
     output_extra_settings: sd_types.WasapiSettings | None
     monitor_extra_settings: sd_types.WasapiSettings | None
+    _input_cb_bufs: tuple[np.ndarray, np.ndarray] | None = None
+    _input_cb_slot: int = 0
+    _output_scale_buf: np.ndarray | None = None
+    _monitor_scale_buf: np.ndarray | None = None
+    _preroll_zero_block: np.ndarray | None = None
+    _input_energy_sum: float = 0.0
+    _input_energy_count: int = 0
+    _output_energy_sum: float = 0.0
+    _output_energy_count: int = 0
 
     @classmethod
     def get_instance(cls) -> LocalVoiceChangerInterface:
@@ -80,6 +89,10 @@ class LocalVoiceChangerInterface(EventEmitter):
         self.input_volume_calculation_buffer: list[np.ndarray] = []
         self.output_volume: float = 0.0
         self.output_volume_calculation_buffer: list[np.ndarray] = []
+        self._input_energy_sum = 0.0
+        self._input_energy_count = 0
+        self._output_energy_sum = 0.0
+        self._output_energy_count = 0
         self.process_call_counter: int = 0
 
     def _get_preroll_block_count(self) -> int:
@@ -100,8 +113,15 @@ class LocalVoiceChangerInterface(EventEmitter):
     def _enqueue_preroll(self, queue: Queue[np.ndarray], block_size: int, dtype: np.dtype[Any]) -> None:
         """Pad the front of an output queue up to the target preroll block count with silence."""
         missing_blocks = max(0, self._get_preroll_block_count() - queue.qsize())
+        if missing_blocks <= 0:
+            return
+        zero_block = self._preroll_zero_block
+        if zero_block is None or zero_block.shape[0] != block_size or zero_block.dtype != dtype:
+            zero_block = np.zeros(block_size, dtype=dtype)
+            zero_block.flags.writeable = False
+            self._preroll_zero_block = zero_block
         for _ in range(missing_blocks):
-            queue.put(np.zeros(block_size, dtype=dtype))
+            queue.put(zero_block)
 
     def _enqueue_stream_blocks(
         self,
@@ -113,40 +133,57 @@ class LocalVoiceChangerInterface(EventEmitter):
     ) -> None:
         """Split a converted chunk into callback blocks and replenish preroll after silence."""
         rest: np.ndarray = getattr(self, rest_attr)
-        if rest.dtype != waveform.dtype:
-            rest = np.array([], dtype=waveform.dtype)
-        combined = np.concatenate([rest, waveform])
-        splitted_waveforms = [combined[i : i + block_size] for i in range(0, len(combined), block_size)]
-        self.split_length = len(splitted_waveforms)
-        if splitted_waveforms and len(splitted_waveforms[-1]) < block_size:
-            setattr(self, rest_attr, splitted_waveforms.pop())
+        if rest.dtype != waveform.dtype or rest.size == 0:
+            combined = waveform
         else:
-            setattr(self, rest_attr, np.array([], dtype=waveform.dtype))
-        if splitted_waveforms:
-            if getattr(self, preroll_attr) and any(np.any(block) for block in splitted_waveforms):
+            combined = np.concatenate([rest, waveform])
+
+        total_len = len(combined)
+        full_blocks = total_len // block_size
+        full_end = full_blocks * block_size
+        has_tail = full_end < total_len
+        self.split_length = full_blocks + (1 if has_tail else 0)
+        if has_tail:
+            setattr(self, rest_attr, combined[full_end:].copy())
+        elif rest.size > 0:
+            setattr(self, rest_attr, np.empty(0, dtype=waveform.dtype))
+
+        if full_blocks > 0:
+            if getattr(self, preroll_attr) and bool(np.any(combined[:full_end])):
                 self._enqueue_preroll(queue, block_size, waveform.dtype)
-            setattr(self, preroll_attr, not bool(np.any(splitted_waveforms[-1])))
-            for block in splitted_waveforms:
-                queue.put(block)
+            last_block = combined[full_end - block_size : full_end]
+            setattr(self, preroll_attr, not bool(np.any(last_block)))
+            for i in range(0, full_end, block_size):
+                queue.put(combined[i : i + block_size])
         elif not np.any(waveform):
             setattr(self, preroll_attr, True)
 
     def calc_vol(self, data: np.ndarray, prev_vol: float) -> float:
         if len(data) == 0:
             return prev_vol
-        sum_val = float(np.sum(data * data))
+        sum_val = float(np.dot(data, data))
         rms = float(np.sqrt(sum_val / len(data)))
         return max(rms, prev_vol * 0.5)
 
     def calculate_and_send_realtime_output_status(self) -> None:
-        if len(self.input_volume_calculation_buffer) == 0 or len(self.output_volume_calculation_buffer) == 0:
+        if self._input_energy_count > 0 and self._output_energy_count > 0:
+            in_rms = float(np.sqrt(self._input_energy_sum / self._input_energy_count))
+            out_rms = float(np.sqrt(self._output_energy_sum / self._output_energy_count))
+            self.input_volume = max(in_rms, self.input_volume * 0.5)
+            self.output_volume = max(out_rms, self.output_volume * 0.5)
+            self._input_energy_sum = 0.0
+            self._input_energy_count = 0
+            self._output_energy_sum = 0.0
+            self._output_energy_count = 0
+        elif len(self.input_volume_calculation_buffer) > 0 and len(self.output_volume_calculation_buffer) > 0:
+            input_combined_data = np.concatenate(self.input_volume_calculation_buffer)
+            output_combined_data = np.concatenate(self.output_volume_calculation_buffer)
+            self.input_volume = self.calc_vol(input_combined_data, self.input_volume)
+            self.output_volume = self.calc_vol(output_combined_data, self.output_volume)
+            self.input_volume_calculation_buffer = []
+            self.output_volume_calculation_buffer = []
+        else:
             return
-
-        input_combined_data = np.concatenate(self.input_volume_calculation_buffer)
-        output_combined_data = np.concatenate(self.output_volume_calculation_buffer)
-
-        self.input_volume = self.calc_vol(input_combined_data, self.input_volume)
-        self.output_volume = self.calc_vol(output_combined_data, self.output_volume)
 
         realtime_output_status_data = {
             "realtimeOutputStatusSendIntervalSec": REALTIME_OUTPUT_STATUS_SEND_INTERVAL_SEC,
@@ -155,9 +192,6 @@ class LocalVoiceChangerInterface(EventEmitter):
             "outputRms": float(self.output_volume),
         }
         self.emit("status", "realtime_output_status", realtime_output_status_data)
-
-        self.input_volume_calculation_buffer = []
-        self.output_volume_calculation_buffer = []
 
     def _get_active_config(self) -> tuple[Any, bool]:
         vc = getattr(self, "vc", None) or VoiceChanger.peek_instance()
@@ -393,15 +427,52 @@ class LocalVoiceChangerInterface(EventEmitter):
                             )
         logger.info("Local Voice Changer main thread stopped")
 
+    @staticmethod
+    def _write_scaled_mono_to_outdata(
+        out_wav: np.ndarray,
+        outdata: np.ndarray,
+        gain: float,
+        scale_buf: np.ndarray | None,
+    ) -> np.ndarray | None:
+        min_len = min(out_wav.shape[0], outdata.shape[0])
+        channels = outdata.shape[1]
+        if min_len > 0 and channels > 0:
+            gain_scalar = np.float32(gain) if outdata.dtype == np.float32 else gain
+            if channels == 1:
+                np.multiply(out_wav[:min_len], gain_scalar, out=outdata[:min_len, 0])
+            else:
+                if scale_buf is None or scale_buf.shape[0] < min_len or scale_buf.dtype != outdata.dtype:
+                    scale_buf = np.empty(max(min_len, outdata.shape[0]), dtype=outdata.dtype)
+                scaled = scale_buf[:min_len]
+                np.multiply(out_wav[:min_len], gain_scalar, out=scaled)
+                for ch in range(channels):
+                    outdata[:min_len, ch] = scaled
+        if min_len < outdata.shape[0]:
+            outdata[min_len:, :].fill(0)
+        return scale_buf
+
     def audio_input_callback(self, indata: np.ndarray, frames: int, times: Any, status: sd_types.CallbackFlags) -> None:
         cfg, is_session = self._get_active_config()
         gain = cfg.input_gain if is_session else cfg.audio_input_device_gain
         try:
-            indata = indata[:, cfg.audio_input_device_channel - 1].copy()
-            indata = indata * gain
-            if cfg.realtime_output_status_enabled:
-                self.input_volume_calculation_buffer.append(indata)
-            converted, converted_for_monitor = self.vc.convert_chunk_bulk(indata)
+            n = indata.shape[0]
+            if (
+                self._input_cb_bufs is None
+                or self._input_cb_bufs[0].shape[0] != n
+                or self._input_cb_bufs[0].dtype != indata.dtype
+            ):
+                self._input_cb_bufs = (
+                    np.empty(n, dtype=indata.dtype),
+                    np.empty(n, dtype=indata.dtype),
+                )
+            slot = self._input_cb_slot
+            self._input_cb_slot = slot ^ 1
+            mono = self._input_cb_bufs[slot]
+            np.multiply(indata[:, cfg.audio_input_device_channel - 1], gain, out=mono)
+            if cfg.realtime_output_status_enabled and n > 0:
+                self._input_energy_sum += float(np.dot(mono, mono))
+                self._input_energy_count += n
+            converted, converted_for_monitor = self.vc.convert_chunk_bulk(mono)
 
             if converted is not None:
                 self._enqueue_stream_blocks(
@@ -442,16 +513,7 @@ class LocalVoiceChangerInterface(EventEmitter):
             else:
                 out_wav = self.out_queue.get_nowait()
 
-            out_wav = out_wav.reshape(-1, 1)
-            out_wav = np.repeat(out_wav, outdata.shape[1]).reshape(-1, outdata.shape[1])
-            out_wav = out_wav * gain
-            if out_wav.shape[0] == outdata.shape[0]:
-                outdata[:, :] = out_wav[:, :]
-            else:
-                min_len = min(out_wav.shape[0], outdata.shape[0])
-                outdata[:min_len, :] = out_wav[:min_len, :]
-                if min_len < outdata.shape[0]:
-                    outdata[min_len:, :].fill(0)
+            self._output_scale_buf = self._write_scaled_mono_to_outdata(out_wav, outdata, gain, self._output_scale_buf)
         except Empty:
             outdata.fill(0)
         except Exception as e:
@@ -459,7 +521,9 @@ class LocalVoiceChangerInterface(EventEmitter):
             logger.error("audio output callback ex: %s", e, exc_info=True)
         finally:
             if cfg.realtime_output_status_enabled and outdata.shape[0] > 0 and outdata.shape[1] > 0:
-                self.output_volume_calculation_buffer.append(outdata[:, 0].copy())
+                ch0 = outdata[:, 0]
+                self._output_energy_sum += float(np.dot(ch0, ch0))
+                self._output_energy_count += ch0.shape[0]
                 self.process_call_counter += 1
                 if self.process_call_counter >= (
                     REALTIME_OUTPUT_STATUS_SEND_INTERVAL_SEC / local_voice_changer_callback_chunk_sec
@@ -489,16 +553,9 @@ class LocalVoiceChangerInterface(EventEmitter):
             else:
                 out_wav = self.monitor_queue.get_nowait()
 
-            out_wav = out_wav.reshape(-1, 1)
-            out_wav = np.repeat(out_wav, outdata.shape[1]).reshape(-1, outdata.shape[1])
-            out_wav = out_wav * gain
-            if out_wav.shape[0] == outdata.shape[0]:
-                outdata[:, :] = out_wav[:, :]
-            else:
-                min_len = min(out_wav.shape[0], outdata.shape[0])
-                outdata[:min_len, :] = out_wav[:min_len, :]
-                if min_len < outdata.shape[0]:
-                    outdata[min_len:, :].fill(0)
+            self._monitor_scale_buf = self._write_scaled_mono_to_outdata(
+                out_wav, outdata, gain, self._monitor_scale_buf
+            )
         except Empty:
             outdata.fill(0)
         except Exception as e:

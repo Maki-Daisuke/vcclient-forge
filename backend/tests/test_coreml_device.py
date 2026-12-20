@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import onnxruntime as ort
 import pytest
 
@@ -178,69 +180,83 @@ def test_device_config_create_session_coreml_two_tier(monkeypatch: pytest.Monkey
     assert "dynamic" in opts2[0]["ModelCacheDirectory"]
 
 
-def test_rvc_inferencer_static_shape_padding_and_slicing():
+def test_rvc_inferencer_static_shape_padding_and_slicing(tmp_path: Path) -> None:
+    # Run against real ORT static-shape graphs on CPUExecutionProvider (portable across Windows/Linux/macOS;
+    # ORT strictly enforces static input dimensions `[1, target_frames, 768]` identically to CoreML static graphs).
     import numpy as np
+    import onnx
+    from onnx import TensorProto, helper
 
     from vcclient.voice_changer.voice_change_manager.inferencer.rvc_inferencer_onnx_f0 import RVCInferencerOnnxF0
     from vcclient.voice_changer.voice_change_manager.inferencer.rvc_inferencer_onnx_nof0 import RVCInferencerOnnxNoF0
 
-    class MockSession:
-        def __init__(self):
-            self.last_inputs = {}
+    def build_static_rvc_onnx(path: Path, *, target_frames: int, is_f0: bool) -> Path:
+        feats = helper.make_tensor_value_info("feats", TensorProto.FLOAT, [1, target_frames, 768])
+        p_len = helper.make_tensor_value_info("p_len", TensorProto.INT64, [1])
+        sid = helper.make_tensor_value_info("sid", TensorProto.INT64, [1])
+        audio = helper.make_tensor_value_info("audio", TensorProto.FLOAT, [1, 1, target_frames])
+        ax2 = helper.make_tensor("ax2", TensorProto.INT64, [1], [2])
+        zero = helper.make_tensor("zero", TensorProto.FLOAT, [1], [0.0])
 
-        def run(self, output_names, input_feed, run_options=None):
-            self.last_inputs = input_feed
-            return [np.zeros(100, dtype=np.float32)]
+        nodes = [
+            helper.make_node("ReduceMean", ["feats", "ax2"], ["f_mean"], keepdims=1),
+            helper.make_node("Cast", ["p_len"], ["pl_f"], to=TensorProto.FLOAT),
+            helper.make_node("Cast", ["sid"], ["sid_f"], to=TensorProto.FLOAT),
+            helper.make_node("Add", ["pl_f", "sid_f"], ["m1"]),
+            helper.make_node("Mul", ["m1", "zero"], ["mz"]),
+        ]
+        if is_f0:
+            pitch = helper.make_tensor_value_info("pitch", TensorProto.INT64, [1, target_frames])
+            pitchf = helper.make_tensor_value_info("pitchf", TensorProto.FLOAT, [1, target_frames])
+            inputs = [feats, p_len, pitch, pitchf, sid]
+            nodes.extend(
+                [
+                    helper.make_node("Cast", ["pitch"], ["p_f"], to=TensorProto.FLOAT),
+                    helper.make_node("Add", ["p_f", "pitchf"], ["p_sum"]),
+                    helper.make_node("Mul", ["p_sum", "zero"], ["pz"]),
+                    helper.make_node("Unsqueeze", ["pz", "ax2"], ["pz_3d"]),
+                    helper.make_node("Add", ["f_mean", "pz_3d"], ["fm1"]),
+                    helper.make_node("Add", ["fm1", "mz"], ["fm2"]),
+                    helper.make_node("Transpose", ["fm2"], ["audio"], perm=[0, 2, 1]),
+                ]
+            )
+        else:
+            inputs = [feats, p_len, sid]
+            nodes.extend(
+                [
+                    helper.make_node("Add", ["f_mean", "mz"], ["fm2"]),
+                    helper.make_node("Transpose", ["fm2"], ["audio"], perm=[0, 2, 1]),
+                ]
+            )
+        graph = helper.make_graph(nodes, "static_rvc", inputs, [audio], initializer=[ax2, zero])
+        model = helper.make_model(graph, ir_version=9, opset_imports=[helper.make_opsetid("", 18)])
+        onnx.save(model, path)
+        return path
 
-    # Test F0 inferencer
-    inf_f0 = RVCInferencerOnnxF0()
-    inf_f0.onnx_session = MockSession()
-    inf_f0.isHalf = False
-    inf_f0.target_frames = 30
-    inf_f0.inferencer_type_version = "v2.2"
+    f0_path = build_static_rvc_onnx(tmp_path / "static_f0_30.onnx", target_frames=30, is_f0=True)
+    inf_f0 = RVCInferencerOnnxF0().load_model(
+        f0_path, device=0, inferencer_type_version="v2.2", target_frames=30, sample_rate=40000
+    )
 
-    # Case 1: feats shorter than target_frames (e.g. 25 frames) -> zero padding to 30
-    feats_short = np.ones((1, 25, 768), dtype=np.float32)
+    feats_short = np.full((1, 25, 768), 0.5, dtype=np.float32)
     pitch_short = np.ones((1, 25), dtype=np.int64)
     pitchf_short = np.ones((1, 25), dtype=np.float32)
-    inf_f0.infer(
-        feats_short,
-        np.array([25]),
-        pitch_short,
-        pitchf_short,
-        np.array([0]),
-    )
-    assert inf_f0.onnx_session.last_inputs["feats"].shape == (1, 30, 768)
-    assert inf_f0.onnx_session.last_inputs["pitch"].shape == (1, 30)
-    assert inf_f0.onnx_session.last_inputs["pitchf"].shape == (1, 30)
+    out_short = inf_f0.infer(feats_short, np.array([25]), pitch_short, pitchf_short, np.array([0]))
+    assert out_short.shape == (30,)
+    np.testing.assert_allclose(out_short[:25], 0.5)
+    np.testing.assert_allclose(out_short[25:], 0.0)
 
-    # Case 2: feats longer than target_frames (e.g. 35 frames) -> slice to 30
-    feats_long = np.ones((1, 35, 768), dtype=np.float32)
+    feats_long = np.linspace(0.1, 0.8, 35, dtype=np.float32)[None, :, None].repeat(768, axis=2)
     pitch_long = np.ones((1, 35), dtype=np.int64)
     pitchf_long = np.ones((1, 35), dtype=np.float32)
-    inf_f0.infer(
-        feats_long,
-        np.array([35]),
-        pitch_long,
-        pitchf_long,
-        np.array([0]),
-    )
-    assert inf_f0.onnx_session.last_inputs["feats"].shape == (1, 30, 768)
-    assert inf_f0.onnx_session.last_inputs["pitch"].shape == (1, 30)
-    assert inf_f0.onnx_session.last_inputs["pitchf"].shape == (1, 30)
+    out_long = inf_f0.infer(feats_long, np.array([35]), pitch_long, pitchf_long, np.array([0]))
+    assert out_long.shape == (30,)
+    np.testing.assert_allclose(out_long, feats_long[0, :30, 0], atol=1e-5)
 
-    # Test NoF0 inferencer
-    inf_nof0 = RVCInferencerOnnxNoF0()
-    inf_nof0.onnx_session = MockSession()
-    inf_nof0.isHalf = False
-    inf_nof0.target_frames = 20
-    inf_nof0.inferencer_type_version = "v2.2"
-
-    inf_nof0.infer(
-        feats_short,
-        np.array([25]),
-        pitch_short,
-        pitchf_short,
-        np.array([0]),
+    nof0_path = build_static_rvc_onnx(tmp_path / "static_nof0_20.onnx", target_frames=20, is_f0=False)
+    inf_nof0 = RVCInferencerOnnxNoF0().load_model(
+        nof0_path, device=0, inferencer_type_version="v2.2", target_frames=20, sample_rate=40000
     )
-    assert inf_nof0.onnx_session.last_inputs["feats"].shape == (1, 20, 768)
+    out_nof0 = inf_nof0.infer(feats_short, np.array([25]), pitch_short, pitchf_short, np.array([0]))
+    assert out_nof0.shape == (20,)
+    np.testing.assert_allclose(out_nof0, 0.5)

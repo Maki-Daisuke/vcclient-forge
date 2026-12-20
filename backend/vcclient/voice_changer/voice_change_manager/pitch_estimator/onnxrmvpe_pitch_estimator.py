@@ -4,14 +4,22 @@ from pathlib import Path
 
 import numpy as np
 
-from vcclient.device import DeviceConfig, get_device
+from vcclient.device import DeviceConfig, OrtSingleOutputRunner, get_device
 
 from ...data_types.voice_changer_data_types import PitchEstimatorInfo
 from ...voice_changer_const import PitchEstimatorType
-from .pitch_estimator import PitchEstimator
+from .pitch_estimator import PitchEstimator, quantize_f0_mel_inplace
 
 
 class RMVPEOnnxPitchEstimator(PitchEstimator):
+    _THRESHOLD: np.ndarray = np.array([0.3], dtype=np.float32)
+    _waveform_buf: np.ndarray | None = None
+    _pitch_bufs: tuple[np.ndarray, np.ndarray] | None = None
+    _coarse_bufs: tuple[np.ndarray, np.ndarray] | None = None
+    _mel_scratch: np.ndarray | None = None
+    _buf_slot: int = 0
+    _ort_runner: OrtSingleOutputRunner | None = None
+
     def __init__(
         self,
         pitch_estimator_type: PitchEstimatorType,
@@ -36,6 +44,26 @@ class RMVPEOnnxPitchEstimator(PitchEstimator):
             self.device.create_session(self.file, patch_type="rmvpe")
         )
 
+    def _acquire_output_buffers(self, pitch_length: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        if (
+            self._pitch_bufs is None
+            or self._coarse_bufs is None
+            or self._mel_scratch is None
+            or self._pitch_bufs[0].shape[1] != pitch_length
+        ):
+            self._pitch_bufs = (
+                np.empty((1, pitch_length), dtype=np.float32),
+                np.empty((1, pitch_length), dtype=np.float32),
+            )
+            self._coarse_bufs = (
+                np.empty((1, pitch_length), dtype=np.int64),
+                np.empty((1, pitch_length), dtype=np.int64),
+            )
+            self._mel_scratch = np.empty((1, pitch_length), dtype=np.float64)
+        slot = self._buf_slot
+        self._buf_slot = slot ^ 1
+        return self._coarse_bufs[slot], self._pitch_bufs[slot], self._mel_scratch
+
     def estimate(
         self,
         audio: np.ndarray,
@@ -48,16 +76,14 @@ class RMVPEOnnxPitchEstimator(PitchEstimator):
         try:
             if not isinstance(audio, np.ndarray):
                 raise TypeError(f"audio should be np.ndarray, got {type(audio)}")
-            if prev_pitch is None:
-                prev_pitch = np.zeros([1, 1], dtype=np.float32)
-            elif not isinstance(prev_pitch, np.ndarray):
+            if prev_pitch is not None and not isinstance(prev_pitch, np.ndarray):
                 raise TypeError(f"prev_pitch should be np.ndarray, got {type(prev_pitch)}")
 
             if audio.ndim != 1:
                 raise RuntimeError(
                     f"Exception in {self.__class__.__name__} audio.ndim is not 1 (size: {audio.ndim}, {audio.shape})"
                 )
-            if prev_pitch.ndim != 2:
+            if prev_pitch is not None and prev_pitch.ndim != 2:
                 raise RuntimeError(
                     f"Exception in {self.__class__.__name__} prev_pitch.ndim is not 2 (size: {prev_pitch.ndim}, {prev_pitch.shape})"
                 )
@@ -77,40 +103,56 @@ class RMVPEOnnxPitchEstimator(PitchEstimator):
             extra_samples = max(0, int(silence_front_sec * sample_rate))
             required_samples = max(0, audio.shape[0] - extra_samples)
             if aligned_samples >= max(minimum_samples, required_samples):
-                audio = audio[-aligned_samples:]
+                tail = audio[audio.shape[0] - aligned_samples :]
+                if tail.dtype == np.float32 and tail.flags.c_contiguous:
+                    waveform_2d = tail.reshape(1, aligned_samples)
+                else:
+                    if self._waveform_buf is None or self._waveform_buf.shape[1] != aligned_samples:
+                        self._waveform_buf = np.empty((1, aligned_samples), dtype=np.float32)
+                    np.copyto(self._waveform_buf[0], tail, casting="unsafe")
+                    waveform_2d = self._waveform_buf
             else:
                 padded_samples = (
                     (audio.shape[0] + hop_samples + block_samples - 1) // block_samples
                 ) * block_samples - hop_samples
-                audio = np.pad(audio, (padded_samples - audio.shape[0], 0), mode="constant")
+                if self._waveform_buf is None or self._waveform_buf.shape[1] != padded_samples:
+                    self._waveform_buf = np.empty((1, padded_samples), dtype=np.float32)
+                pad_len = padded_samples - audio.shape[0]
+                self._waveform_buf[0, :pad_len].fill(0.0)
+                np.copyto(self._waveform_buf[0, pad_len:], audio, casting="unsafe")
+                waveform_2d = self._waveform_buf
 
-            audio = np.expand_dims(audio, axis=0)
-
-            output = self.onnx_session.run(
-                ["pitchf"],
+            runner = self._ort_runner
+            if runner is None:
+                runner = OrtSingleOutputRunner()
+                self._ort_runner = runner
+            raw_pitch = runner.run(
+                self.onnx_session,
+                "pitchf",
                 {
-                    "waveform": audio.astype(np.float32),
-                    "threshold": np.array([0.3]).astype(np.float32),
+                    "waveform": waveform_2d,
+                    "threshold": self._THRESHOLD,
                 },
             )
-            f0 = np.atleast_1d(output[0].squeeze())
-            f0 *= pow(2, up_key / 12)
-
+            f0 = np.asarray(raw_pitch).reshape(-1)
+            f0_coarse, pitch, mel_scratch = self._acquire_output_buffers(pitch_length)
+            pitch_row = pitch[0]
             if f0.shape[0] < pitch_length:
-                pitch = np.pad(f0, (pitch_length - f0.shape[0], 0), mode="constant")
-            else:
-                pitch = f0[-pitch_length:]
+                pad = pitch_length - f0.shape[0]
+                pitch_row[:pad].fill(0.0)
+                np.copyto(pitch_row[pad:], f0, casting="unsafe")
+            elif pitch_length > 0:
+                np.copyto(pitch_row, f0[f0.shape[0] - pitch_length :], casting="unsafe")
 
-            f0_mel = 1127 * np.log(1 + pitch / 700)
-            f0_mel[f0_mel > 0] = (f0_mel[f0_mel > 0] - self.f0_mel_min) * 254 / (self.f0_mel_max - self.f0_mel_min) + 1
-            f0_mel[f0_mel <= 1] = 1
-            f0_mel[f0_mel > 255] = 255
-            f0_coarse = np.rint(f0_mel).astype(int)
+            if up_key != 0:
+                pitch *= pow(2.0, up_key / 12.0)
+
+            quantize_f0_mel_inplace(pitch, mel_scratch, f0_coarse)
 
         except Exception as e:
             raise RuntimeError(f"Exception in {self.__class__.__name__}: {e}") from e
 
-        return f0_coarse.reshape(1, -1), pitch.reshape(1, -1)
+        return f0_coarse, pitch
 
     def get_info(self) -> PitchEstimatorInfo:
         return PitchEstimatorInfo(

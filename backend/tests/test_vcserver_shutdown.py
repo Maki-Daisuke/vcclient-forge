@@ -187,3 +187,82 @@ async def test_stop_disconnects_active_websocket_clients(
             server.server.should_exit = True
             server.server.force_exit = True
             await asyncio.to_thread(server.server_thread.join, 2)
+
+
+def _wait_until_started(server: VCServer, timeout: float = 10.0) -> int:
+    deadline = time.monotonic() + timeout
+    while not server.server.started and server.server_thread is not None and server.server_thread.is_alive():
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.01)
+    assert server.server.started, f"Primary VCServer failed to start: {server.startup_error}"
+    return int(server.server.servers[0].sockets[0].getsockname()[1])
+
+
+@pytest.mark.parametrize(
+    ("first_host", "second_host"),
+    [
+        ("127.0.0.1", "0.0.0.0"),
+        ("0.0.0.0", "127.0.0.1"),
+        ("127.0.0.1", "127.0.0.1"),
+        ("0.0.0.0", "0.0.0.0"),
+    ],
+    ids=[
+        "loopback_then_wildcard",
+        "wildcard_then_loopback",
+        "loopback_then_loopback",
+        "wildcard_then_wildcard",
+    ],
+)
+def test_vcserver_rejects_duplicate_port_binding_across_loopback_and_wildcard(
+    first_host: str,
+    second_host: str,
+) -> None:
+    primary = VCServer(host=first_host, port=0)
+    primary.start()
+    try:
+        bound_port = _wait_until_started(primary)
+
+        duplicate = VCServer(host=second_host, port=bound_port)
+        duplicate.start()
+        try:
+            assert duplicate.server_thread is not None
+            duplicate.server_thread.join(timeout=5.0)
+            assert not duplicate.server_thread.is_alive()
+            assert not duplicate.server.started
+            assert isinstance(duplicate.startup_error, OSError)
+        finally:
+            if duplicate.server_thread is not None and duplicate.server_thread.is_alive():
+                duplicate.stop()
+    finally:
+        primary.stop()
+
+
+@pytest.mark.parametrize("foreign_reuseaddr", [False, True])
+def test_vcserver_detects_unguarded_foreign_loopback_listener_and_releases_port_on_stop(
+    foreign_reuseaddr: bool,
+) -> None:
+    foreign = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        if foreign_reuseaddr:
+            foreign.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        foreign.bind(("127.0.0.1", 0))
+        foreign.listen(1)
+        occupied_port = int(foreign.getsockname()[1])
+
+        blocked = VCServer(host="0.0.0.0", port=occupied_port)
+        blocked.start()
+        assert blocked.server_thread is not None
+        blocked.server_thread.join(timeout=5.0)
+        assert not blocked.server_thread.is_alive()
+        assert not blocked.server.started
+        assert isinstance(blocked.startup_error, OSError)
+    finally:
+        foreign.close()
+
+    rebound = VCServer(host="0.0.0.0", port=occupied_port)
+    rebound.start()
+    try:
+        assert _wait_until_started(rebound) == occupied_port
+    finally:
+        assert rebound.stop() is True

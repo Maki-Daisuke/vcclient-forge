@@ -3,7 +3,7 @@ import { openControlSections } from './catalog-fixtures';
 import { mockSession } from './session-fixtures';
 
 test('shows the audio mode when device settings are collapsed', async ({ page }) => {
-  const state = await mockSession(page);
+  const state = await mockSession(page, { expandSections: false });
   await page.goto('/');
   const section = page.locator('details.input-section');
   const badge = section.locator('.control-group-summary-value');
@@ -72,54 +72,6 @@ test('switches to client mode and reports a denied microphone without starting a
   await expect(page.getByRole('alert')).toContainText('マイクの許可');
   await expect(page.getByRole('button', { name: '開始', exact: true })).toBeVisible();
   expect(state.operations).not.toContain('start');
-});
-
-test('applies client gains before capture and playback and updates them while running', async ({ page }) => {
-  const state = await mockSession(page);
-  state.config.audio_input_device_sample_rate = 44_100;
-  state.config.audio_output_device_sample_rate = 96_000;
-  state.outputSampleRate = 48000;
-  await page.routeWebSocket(/\/api\/ws\/audio$/, () => {});
-  await page.addInitScript(() => {
-    const original = AudioContext.prototype.createGain;
-    AudioContext.prototype.createGain = function () {
-      const node = original.call(this);
-      const state = window as unknown as { gainNodes: GainNode[] };
-      (state.gainNodes ??= []).push(node);
-      return node;
-    };
-    const audio = new AudioContext();
-    const destination = audio.createMediaStreamDestination();
-    Object.defineProperty(navigator.mediaDevices, 'getUserMedia', { value: async () => destination.stream });
-  });
-  await page.goto('/');
-  await openControlSections(page);
-  await page.getByText('クライアントモード', { exact: true }).click();
-  const input = page.getByRole('slider', { name: '入力音量' });
-  const output = page.getByRole('slider', { name: '出力音量' });
-  await input.press('ArrowRight');
-  await output.press('ArrowLeft');
-  await page.getByRole('button', { name: '開始', exact: true }).click();
-  await expect(page.getByRole('button', { name: '停止', exact: true })).toBeVisible();
-  await expect(page.getByRole('combobox', { name: '優先デバイス' })).toBeDisabled();
-  for (const name of ['優先デバイス', 'チャンクフレーム（秒）', 'Extraフレーム（秒）']) {
-    const group = page.getByRole('group', { name, exact: true });
-    await group.hover();
-    await expect(group.getByRole('tooltip')).toHaveText('音声の停止中に変更できます。');
-    if (name !== '優先デバイス') await expect(page.getByRole('slider', { name })).toBeDisabled();
-  }
-  const gains = () => page.evaluate(() => (window as unknown as { gainNodes: GainNode[] }).gainNodes.map(node => node.gain.value));
-  const contextRate = await page.evaluate(() =>
-    (window as unknown as { gainNodes: GainNode[] }).gainNodes[0].context.sampleRate);
-  expect(contextRate).toBe(48_000);
-  expect(state.config.audio_input_device_sample_rate).toBe(44_100);
-  expect(state.config.audio_output_device_sample_rate).toBe(96_000);
-  expect((await gains())[0]).toBeCloseTo(1.01);
-  expect((await gains())[1]).toBeCloseTo(0.99);
-  await input.press('ArrowRight');
-  await output.press('ArrowLeft');
-  await expect.poll(async () => (await gains())[0]).toBeCloseTo(1.02);
-  await expect.poll(async () => (await gains())[1]).toBeCloseTo(0.98);
 });
 
 test('streams microphone samples over WebSocket and releases the microphone on stop', async ({ page }) => {
@@ -216,19 +168,6 @@ test('streams microphone samples over WebSocket and releases the microphone on s
   await expect.poll(() => state.config.realtime_process_status_enabled).toBe(true);
   await page.keyboard.press('Escape');
   await expect.poll(async () => Number.parseFloat(await bars.nth(0).evaluate(element => element.style.getPropertyValue('--empty')))).toBeLessThan(100);
-  await page.getByRole('slider', { name: 'ノイズゲートのしきい値' }).press('ArrowRight');
-  await expect.poll(() => state.config.noise_gate).toBe(-54);
-  await page.getByRole('slider', { name: 'ハイパスのカットオフ' }).press('ArrowRight');
-  await expect.poll(() => state.config.high_pass_filter_cutoff).toBe(141);
-  await page.getByRole('checkbox', { name: 'ローパスフィルタを有効にする' }).check();
-  await expect.poll(() => state.config.enable_low_pass_filter).toBe(true);
-  await page.getByRole('slider', { name: 'ローパスのカットオフ' }).press('ArrowLeft');
-  await expect.poll(() => state.config.low_pass_filter_cutoff).toBe(9499);
-  const passthrough = page.getByRole('button', { name: 'パススルー' });
-  await passthrough.click();
-  await page.getByRole('dialog', { name: 'パススルーを有効にしますか？' }).getByRole('button', { name: '有効化' }).click();
-  await expect.poll(() => state.passThrough).toBe(true);
-  await expect(passthrough).toHaveAttribute('aria-pressed', 'true');
   await expect.poll(() => Boolean(statusSocket)).toBe(true);
   statusSocket!.send(JSON.stringify({ type: 'realtime_process_status', data: { inputBufferSize: 4800, elapsedTime: 0.05 } }));
   const metrics = page.locator('.performance dl > div');
@@ -252,11 +191,6 @@ test('streams microphone samples over WebSocket and releases the microphone on s
   await expect(bars.nth(0)).toHaveAttribute('style', /--empty:\s*100%/);
   await expect(bars.nth(1)).toHaveAttribute('style', /--empty:\s*100%/);
   expect(await page.evaluate(() => (window as unknown as { testStream: MediaStream }).testStream.getTracks()[0].readyState)).toBe('ended');
-  await page.reload();
-  await openControlSections(page);
-  await expect(echo).toBeChecked();
-  await expect(noise).toBeChecked();
-  await expect(autoGain).toBeChecked();
 });
 
 test('disables processing options that the browser does not support', async ({ page }) => {
@@ -667,4 +601,79 @@ test('closes both audio contexts without starting backend session if monitor set
   const closed = await page.evaluate(() => (window as unknown as { failureTracker: { closed: number[] } }).failureTracker.closed);
   expect(closed).toContain(0);
   expect(closed).toContain(1);
+});
+
+test('recycles transferred AudioWorklet capture buffers across frames without dropping samples', async ({ page }) => {
+  const state = await mockSession(page);
+  state.config.input_mode = 'client';
+  state.outputSampleRate = 48000;
+  const frameSamples: number[] = [];
+  let packetSizesValid = true;
+  await page.routeWebSocket(/\/api\/ws\/audio$/, socket => {
+    socket.onMessage(message => {
+      if (!(message instanceof Buffer)) return;
+      if (message.byteLength !== 2048 * Float32Array.BYTES_PER_ELEMENT) {
+        packetSizesValid = false;
+        return;
+      }
+      const floats = new Float32Array(message.buffer, message.byteOffset, 2048);
+      frameSamples.push(floats[0]);
+    });
+  });
+  await page.addInitScript(() => {
+    const stats = { recycledCount: 0, detachedAfterRecycle: true };
+    (window as unknown as { recycleStats: typeof stats }).recycleStats = stats;
+
+    const OriginalWorkletNode = window.AudioWorkletNode;
+    window.AudioWorkletNode = class extends OriginalWorkletNode {
+      constructor(context: BaseAudioContext, name: string, options?: AudioWorkletNodeOptions) {
+        super(context, name, options);
+        const originalPostMessage = this.port.postMessage.bind(this.port);
+        this.port.postMessage = ((message: unknown, transferOrOptions?: Transferable[] | StructuredSerializeOptions) => {
+          const trackedBuffer = message instanceof Float32Array
+            ? message.buffer
+            : message instanceof ArrayBuffer
+              ? message
+              : null;
+          if (Array.isArray(transferOrOptions)) {
+            originalPostMessage(message, transferOrOptions);
+          } else {
+            originalPostMessage(message, transferOrOptions);
+          }
+          stats.recycledCount++;
+          if (!trackedBuffer || trackedBuffer.byteLength !== 0) {
+            stats.detachedAfterRecycle = false;
+          }
+        }) as typeof this.port.postMessage;
+      }
+    };
+
+    const helperAudio = new AudioContext({ sampleRate: 48000 });
+    document.addEventListener('click', () => { void helperAudio.resume(); }, { once: true });
+    const constantSource = helperAudio.createConstantSource();
+    constantSource.offset.value = 0.375;
+    const destination = helperAudio.createMediaStreamDestination();
+    constantSource.connect(destination);
+    constantSource.start();
+    Object.defineProperty(navigator.mediaDevices, 'getUserMedia', { value: async () => destination.stream });
+  });
+
+  await page.goto('/');
+  await page.getByRole('button', { name: '開始', exact: true }).click();
+  await expect(page.getByRole('button', { name: '停止', exact: true })).toBeVisible();
+
+  // Wait past INITIAL_POOL_SIZE (4) and MAX_POOL_SIZE (8) frames to exercise full buffer recycling
+  await expect.poll(() => frameSamples.length, { timeout: 10_000 }).toBeGreaterThanOrEqual(12);
+  expect(packetSizesValid).toBe(true);
+  const nonSilentFrames = frameSamples.filter(v => Math.abs(v - 0.375) < 0.05);
+  expect(nonSilentFrames.length).toBeGreaterThanOrEqual(8);
+
+  const recycleStats = await page.evaluate(
+    () => (window as unknown as { recycleStats: { recycledCount: number; detachedAfterRecycle: boolean } }).recycleStats,
+  );
+  expect(recycleStats.recycledCount).toBeGreaterThanOrEqual(12);
+  expect(recycleStats.detachedAfterRecycle).toBe(true);
+
+  await page.getByRole('button', { name: '停止', exact: true }).click();
+  await expect(page.getByRole('button', { name: '開始', exact: true })).toBeVisible();
 });

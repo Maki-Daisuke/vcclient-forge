@@ -56,36 +56,20 @@ func startLocalBackend(
 	cleanupMu.Unlock()
 
 	// Stream stdout & monitor readiness
-	go func() {
-		buf := make([]byte, STDIO_BUF_LEN)
-		slideBuf := make([]byte, STDIO_BUF_LEN*2)
-		slideLen := 0
-		for {
-			n, err := stdout.Read(buf)
-			if n > 0 {
-				text := string(buf[:n])
-				app.Event.Emit("backend-log", text)
-				copy(slideBuf[slideLen:cap(slideBuf)], buf[:n])
-				slideLen += n
-				if bytes.Contains(slideBuf[:slideLen], []byte(READY_SENTINEL)) {
-					app.Event.Emit("backend-log", "\r\n\x1b[32m>>> Backend is ready! Navigating...\x1b[0m\r\n")
-					app.Event.Emit("backend-ready", true)
-					window.SetURL(backendPageURL)
-					return
-				}
-				if slideLen > STDIO_BUF_LEN {
-					copy(slideBuf, slideBuf[slideLen-STDIO_BUF_LEN:slideLen])
-					slideLen -= STDIO_BUF_LEN
-				}
-			}
-			if err != nil {
-				if err == io.EOF {
-					app.Event.Emit("backend-log", "\r\n\x1b[31m>>> Backend process exited\x1b[0m\r\n")
-				}
-				return
-			}
-		}
-	}()
+	go streamBackendStdout(
+		stdout,
+		func(text string) {
+			app.Event.Emit("backend-log", text)
+		},
+		func() {
+			app.Event.Emit("backend-log", "\r\n\x1b[32m>>> Backend is ready! Navigating...\x1b[0m\r\n")
+			app.Event.Emit("backend-ready", true)
+			window.SetURL(backendPageURL)
+		},
+		func() {
+			app.Event.Emit("backend-log", "\r\n\x1b[31m>>> Backend process exited\x1b[0m\r\n")
+		},
+	)
 
 	// Stream stderr
 	go func() {
@@ -100,6 +84,37 @@ func startLocalBackend(
 			}
 		}
 	}()
+}
+
+func streamBackendStdout(stdout io.Reader, emitLog func(string), onReady func(), onEOF func()) {
+	buf := make([]byte, STDIO_BUF_LEN)
+	keep := len(READY_SENTINEL) - 1
+	slideBuf := make([]byte, keep+STDIO_BUF_LEN)
+	slideLen := 0
+	ready := false
+	for {
+		n, err := stdout.Read(buf)
+		if n > 0 {
+			emitLog(string(buf[:n]))
+			if !ready {
+				copy(slideBuf[slideLen:], buf[:n])
+				slideLen += n
+				if bytes.Contains(slideBuf[:slideLen], []byte(READY_SENTINEL)) {
+					ready = true
+					onReady()
+				} else if slideLen > keep {
+					copy(slideBuf, slideBuf[slideLen-keep:slideLen])
+					slideLen = keep
+				}
+			}
+		}
+		if err != nil {
+			if err == io.EOF {
+				onEOF()
+			}
+			return
+		}
+	}
 }
 
 // resolveBackendCommand returns the path to the executable and its initial arguments.

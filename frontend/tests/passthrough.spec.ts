@@ -112,26 +112,3 @@ test('retains a failed toggle for explicit retry', async ({ page }) => {
   await expect(page.locator('main > .configuration-status')).toHaveAttribute('data-state', 'saved');
   expect(state.passThrough).toBe(true);
 });
-
-test('leaves passthrough disabled while session is stopped', async ({ page }) => {
-  const state = await mockSession(page);
-  await page.goto('/');
-  const button = page.getByRole('button', { name: 'パススルー' });
-  await expect(button).toBeDisabled();
-  expect(state.sessionWrites).toHaveLength(0);
-});
-
-test('switches passthrough in client mode without changing native gain controls', async ({ page }) => {
-  const state = await mockSession(page);
-  state.config.input_mode = 'client';
-  state.active = true;
-  await page.goto('/');
-  const button = page.getByRole('button', { name: 'パススルー' });
-  await expect(button).toBeEnabled();
-  await button.click();
-  await confirmPassthrough(page);
-  await expect.poll(() => state.passThrough).toBe(true);
-  await expect(button).toHaveAttribute('aria-pressed', 'true');
-  await button.click();
-  await expect.poll(() => state.passThrough).toBe(false);
-});

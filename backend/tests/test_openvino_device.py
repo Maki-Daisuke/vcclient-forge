@@ -166,6 +166,13 @@ def test_device_config_configure_session_options():
 
 
 def test_device_catalog_openvino_device(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(dm_module, "_device_catalog", list(dm_module._device_catalog))
+    monkeypatch.setattr(dm_module, "is_tensorrt_rtx_available", lambda: False)
+    monkeypatch.setattr(dm_module, "is_cuda_available", lambda: False)
+    monkeypatch.setattr(dm_module, "is_webgpu_available", lambda: False, raising=False)
+    monkeypatch.setattr(dm_module.providers.directml, "detect_windows_gpus", lambda: [])
+    monkeypatch.setattr(dm_module.providers.coreml, "detect_macos_gpus", lambda: [])
+
     # When OpenVINO is available
     mock_ov = [
         DeviceConfig(

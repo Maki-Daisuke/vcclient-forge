@@ -20,21 +20,12 @@ test('lists compute devices and saves the selection on start', async ({ page }) 
   await page.getByRole('button', { name: '開始', exact: true }).click();
   await expect.poll(() => state.writes.length).toBeGreaterThanOrEqual(1);
   expect(state.writes[0].compute_device_id).toBe(1);
-  expect(state.writes[0].future_setting).toEqual({ keep: [1, 2] });
   await expect.poll(() => state.sessionWrites.length).toBeGreaterThanOrEqual(1);
   expect(state.sessionWrites[0].compute_device_id).toBe(1);
   await expect(select).toHaveValue('1');
   await expect(page.getByRole('button', { name: '停止', exact: true })).toBeVisible();
-});
-
-test('cannot change compute device while audio is active', async ({ page }) => {
-  const state = await mockSession(page);
-  state.active = true;
-  const select = await openInference(page);
-  await expect(select).toHaveValue('2');
   await expect(select).toBeDisabled();
   await expect(page.getByRole('button', { name: '自動選択' })).toBeDisabled();
-  expect(state.writes).toHaveLength(0);
 });
 
 test('auto-selects a device and saves it when starting', async ({ page }) => {
@@ -101,17 +92,6 @@ test('does not label an unknown selected ID as CPU or another device', async ({ 
   await expect(select.locator('option:checked')).toContainText('デバイス #99');
   await expect(select.locator('option:checked')).toHaveAttribute('disabled', '');
   await expect(select).toBeEnabled();
-});
-
-test('reports a device change that the backend rolled back', async ({ page }) => {
-  const state = await mockSession(page);
-  state.rollback = true;
-  const select = await openInference(page);
-  await expect(select).toBeEnabled();
-  await select.selectOption('1');
-  await page.getByRole('button', { name: '開始', exact: true }).click();
-  await expect(page.getByRole('alert')).toContainText('反映');
-  expect(state.config.compute_device_id).toBe(2);
 });
 
 test('reports an invalid compute device rejected by the session endpoint', async ({ page }) => {

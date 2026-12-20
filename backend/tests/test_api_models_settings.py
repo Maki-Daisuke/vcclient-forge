@@ -12,6 +12,8 @@ from vcclient.device import DeviceConfig
 from vcclient.server.api_common import set_active_model_id_getter
 from vcclient.server.vcserver_rest_api import get_rest_api
 from vcclient.voice_changer import voice_changer_const
+from vcclient.voice_changer.configuration_manager import configuration_manager as configuration_manager_mod
+from vcclient.voice_changer.configuration_manager.configuration_manager import ConfigurationManager
 from vcclient.voice_changer.data_types.slot_manager_data_types import RVCSlotInfo
 from vcclient.voice_changer.model_catalog import model_catalog_manager, sanitize_model_dirname
 from vcclient.voice_changer.settings_manager import settings_manager
@@ -26,6 +28,8 @@ def domain_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Generator[tup
 
     monkeypatch.setattr(voice_changer_const, "ModelDir", model_dir)
     monkeypatch.setattr(voice_changer_const, "ConfigFile", config_file)
+    monkeypatch.setattr(configuration_manager_mod, "ConfigFile", config_file)
+    monkeypatch.setattr(ConfigurationManager, "_instance", None)
     set_active_model_id_getter(None)
 
     def fake_estimate(model_path: Path) -> RVCSlotInfo:
@@ -547,36 +551,29 @@ def test_settings_normalizes_legacy_nonpositive_sample_rates_on_read(
     assert persisted["audio_output_device_sample_rate"] == -1
 
 
-def test_voice_changer_uses_model_catalog_nanoid(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import json
+def test_voice_changer_uses_model_catalog_nanoid(
+    synthetic_rvc_modules,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     import time
 
     from fastapi.testclient import TestClient
-    from onnx import TensorProto, helper
 
+    from tests.conftest import build_synthetic_rvc_onnx
     from vcclient.server import api_common
     from vcclient.voice_changer import voice_changer_const
     from vcclient.voice_changer.configuration_manager import configuration_manager as configuration_manager_mod
     from vcclient.voice_changer.configuration_manager.configuration_manager import ConfigurationManager
-    from vcclient.voice_changer.data_types.voice_changer_data_types import (
-        EmbedderInfo,
-        PitchEstimatorInfo,
-        RVCInferencerInfo,
-    )
     from vcclient.voice_changer.model_catalog import model_catalog_manager
     from vcclient.voice_changer.session_manager import reset_session_state
     from vcclient.voice_changer.session_manager import session_manager as session_manager_mod
-    from vcclient.voice_changer.voice_change_manager.embedders.embedder_manager import EmbedderManager
     from vcclient.voice_changer.voice_change_manager.inferencer.inferencer_manager import InferencerManager
     from vcclient.voice_changer.voice_change_manager.local_voice_changer_interface import (
         LocalVoiceChangerInterface,
     )
-    from vcclient.voice_changer.voice_change_manager.pitch_estimator.pitch_estimator_manager import (
-        PitchEstimatorManager,
-    )
     from vcclient.voice_changer.voice_change_manager.vc_pipelines import rvc_pipeline as rvc_pipeline_mod
     from vcclient.voice_changer.voice_change_manager.voice_changer import VoiceChanger
-    from vcclient.voice_changer.voice_changer_const import PitchEstimatorType
 
     model_dir = tmp_path / "model_dir"
     model_dir.mkdir(parents=True, exist_ok=True)
@@ -599,44 +596,19 @@ def test_voice_changer_uses_model_catalog_nanoid(tmp_path: Path, monkeypatch: py
 
     captured_model_paths: list[Path] = []
     warmup_calls: list[int] = []
+    orig_get_inferencer = InferencerManager.get_inferencer
+    orig_warmup = rvc_pipeline_mod.RVCPipeline.warmup
 
-    class _FakeEmbedder:
-        def get_info(self) -> EmbedderInfo:
-            return EmbedderInfo(embedder_type="contentvec", model_file=Path("contentvec-f.onnx"), device_id=0)
-
-    class _FakePitchEstimator:
-        def __init__(self, pitch_estimator_type: PitchEstimatorType) -> None:
-            self._type: PitchEstimatorType = pitch_estimator_type
-
-        def get_info(self) -> PitchEstimatorInfo:
-            return PitchEstimatorInfo(pitch_estimator_type=self._type, model_file=None, device_id=0)
-
-    class _FakeInferencer:
-        def __init__(self, model_path: Path) -> None:
-            self._model_path = model_path
-
-        def get_info(self) -> RVCInferencerInfo:
-            return RVCInferencerInfo(inferencer_type="onnxRVC", model_file=self._model_path, device_id=0)
-
-    monkeypatch.setattr(EmbedderManager, "get_embedder", classmethod(lambda cls, *args, **kwargs: _FakeEmbedder()))
-    monkeypatch.setattr(
-        PitchEstimatorManager,
-        "get_pitch_estimator",
-        classmethod(lambda cls, pitch_estimator_type, *args, **kwargs: _FakePitchEstimator(pitch_estimator_type)),
-    )
-
-    def _fake_get_inferencer(
-        cls: type[InferencerManager],
-        inferencer_type: str,
-        model_path: Path,
-        *args: object,
-        **kwargs: object,
-    ) -> _FakeInferencer:
+    def _spy_get_inferencer(cls, inferencer_type: str, model_path: Path, *args: object, **kwargs: object):
         captured_model_paths.append(model_path)
-        return _FakeInferencer(model_path)
+        return orig_get_inferencer(inferencer_type, model_path, *args, **kwargs)  # type: ignore[arg-type]
 
-    monkeypatch.setattr(InferencerManager, "get_inferencer", classmethod(_fake_get_inferencer))
-    monkeypatch.setattr(rvc_pipeline_mod.RVCPipeline, "warmup", lambda self: warmup_calls.append(1))
+    def _spy_warmup(self) -> None:
+        warmup_calls.append(1)
+        orig_warmup(self)
+
+    monkeypatch.setattr(InferencerManager, "get_inferencer", classmethod(_spy_get_inferencer))
+    monkeypatch.setattr(rvc_pipeline_mod.RVCPipeline, "warmup", _spy_warmup)
 
     def _wait_session_running(client: TestClient) -> dict[str, object]:
         deadline = time.monotonic() + 5.0
@@ -648,29 +620,11 @@ def test_voice_changer_uses_model_catalog_nanoid(tmp_path: Path, monkeypatch: py
             time.sleep(0.01)
         raise AssertionError("Timed out waiting for session to reach running")
 
-    def _make_rvc_onnx_bytes() -> bytes:
-        graph = helper.make_graph(
-            [helper.make_node("Identity", ["x"], ["y"])],
-            "test_rvc",
-            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 1])],
-            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 1])],
-        )
-        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=9)
-        meta = model.metadata_props.add()
-        meta.key = "metadata"
-        meta.value = json.dumps(
-            {
-                "version": "3.0",
-                "f0": 1,
-                "samplingRate": 40000,
-                "embedder": "hubert_base_l9fp",
-            }
-        )
-        return model.SerializeToString()
+    src_rvc = build_synthetic_rvc_onnx(tmp_path / "seed_256.onnx", is_f0=True, emb_channels=256)
 
     reset_session_state()
     try:
-        onnx_bytes = _make_rvc_onnx_bytes()
+        onnx_bytes = src_rvc.read_bytes()
         with TestClient(get_rest_api()) as client:
             create_1 = client.post(
                 "/api/models",
@@ -958,23 +912,18 @@ def test_model_embedder_update_validation_persistence_and_active_guard(
 
 
 def test_concurrent_model_embedder_update_and_session_start_no_deadlock(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    synthetic_rvc_modules,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import threading
     import time
-
-    from onnx import TensorProto, helper
 
     from vcclient.server import api_common
     from vcclient.server.api_common import DomainApiError
     from vcclient.voice_changer import voice_changer_const
     from vcclient.voice_changer.configuration_manager import configuration_manager as configuration_manager_mod
     from vcclient.voice_changer.configuration_manager.configuration_manager import ConfigurationManager
-    from vcclient.voice_changer.data_types.voice_changer_data_types import (
-        EmbedderInfo,
-        PitchEstimatorInfo,
-        RVCInferencerInfo,
-    )
     from vcclient.voice_changer.model_catalog import create_model, model_catalog_manager, update_model
     from vcclient.voice_changer.model_catalog.data_types import ModelUpdate
     from vcclient.voice_changer.session_manager import (
@@ -985,17 +934,11 @@ def test_concurrent_model_embedder_update_and_session_start_no_deadlock(
         reset_session_state,
     )
     from vcclient.voice_changer.session_manager import session_manager as session_manager_mod
-    from vcclient.voice_changer.voice_change_manager.embedders.embedder_manager import EmbedderManager
-    from vcclient.voice_changer.voice_change_manager.inferencer.inferencer_manager import InferencerManager
     from vcclient.voice_changer.voice_change_manager.local_voice_changer_interface import (
         LocalVoiceChangerInterface,
     )
-    from vcclient.voice_changer.voice_change_manager.pitch_estimator.pitch_estimator_manager import (
-        PitchEstimatorManager,
-    )
-    from vcclient.voice_changer.voice_change_manager.vc_pipelines import rvc_pipeline as rvc_pipeline_mod
     from vcclient.voice_changer.voice_change_manager.voice_changer import VoiceChanger
-    from vcclient.voice_changer.voice_changer_const import EmbedderSelection, PitchEstimatorType
+    from vcclient.voice_changer.voice_changer_const import EmbedderSelection
 
     model_dir = tmp_path / "model_dir"
     model_dir.mkdir(parents=True, exist_ok=True)
@@ -1014,51 +957,7 @@ def test_concurrent_model_embedder_update_and_session_start_no_deadlock(
     monkeypatch.setattr(session_manager_mod, "get_device_catalog", lambda: cpu_catalog)
     monkeypatch.setattr(settings_manager, "get_device_catalog", lambda: cpu_catalog)
 
-    class _FakeEmbedder:
-        def get_info(self) -> EmbedderInfo:
-            return EmbedderInfo(embedder_type="contentvec", model_file=Path("contentvec-f.onnx"), device_id=0)
-
-    class _FakePitchEstimator:
-        def __init__(self, pitch_estimator_type: PitchEstimatorType) -> None:
-            self._type: PitchEstimatorType = pitch_estimator_type
-
-        def get_info(self) -> PitchEstimatorInfo:
-            return PitchEstimatorInfo(pitch_estimator_type=self._type, model_file=None, device_id=0)
-
-    class _FakeInferencer:
-        def __init__(self, model_path: Path) -> None:
-            self._model_path = model_path
-
-        def get_info(self) -> RVCInferencerInfo:
-            return RVCInferencerInfo(inferencer_type="onnxRVC", model_file=self._model_path, device_id=0)
-
-    monkeypatch.setattr(EmbedderManager, "get_embedder", classmethod(lambda cls, *args, **kwargs: _FakeEmbedder()))
-    monkeypatch.setattr(
-        PitchEstimatorManager,
-        "get_pitch_estimator",
-        classmethod(lambda cls, pitch_estimator_type, *args, **kwargs: _FakePitchEstimator(pitch_estimator_type)),
-    )
-    monkeypatch.setattr(
-        InferencerManager,
-        "get_inferencer",
-        classmethod(lambda cls, inferencer_type, model_path, *args, **kwargs: _FakeInferencer(model_path)),
-    )
-    monkeypatch.setattr(rvc_pipeline_mod.RVCPipeline, "warmup", lambda self: None)
-
-    graph = helper.make_graph(
-        [helper.make_node("Identity", ["feats"], ["out"])],
-        "rvc_768",
-        [helper.make_tensor_value_info("feats", TensorProto.FLOAT, [1, 16, 768])],
-        [helper.make_tensor_value_info("out", TensorProto.FLOAT, [1, 16, 768])],
-    )
-    model_proto = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=9)
-    meta = model_proto.metadata_props.add()
-    meta.key = "metadata"
-    meta.value = json.dumps(
-        {"application": "VC_CLIENT", "version": "3.0", "f0": 1, "samplingRate": 40000, "embedder": "contentvec"}
-    )
-    src_onnx = tmp_path / "source.onnx"
-    src_onnx.write_bytes(model_proto.SerializeToString())
+    src_onnx = synthetic_rvc_modules.rvc_f0_768
 
     reset_session_state()
     try:
@@ -1150,6 +1049,8 @@ def test_model_channel_validation_uses_model_onnx_body_on_create_and_update(
     config_file = tmp_path / "settings" / "vc_conf.json"
     monkeypatch.setattr(voice_changer_const, "ModelDir", model_dir)
     monkeypatch.setattr(voice_changer_const, "ConfigFile", config_file)
+    monkeypatch.setattr(configuration_manager_mod, "ConfigFile", config_file)
+    monkeypatch.setattr(ConfigurationManager, "_instance", None)
     monkeypatch.setattr(api_common, "_active_model_id_getter", None)
     monkeypatch.setattr(model_catalog_manager, "_cached_model_dir", None)
     monkeypatch.setattr(model_catalog_manager, "_cached_slot_infos", {})
@@ -1240,26 +1141,20 @@ def test_model_channel_validation_uses_model_onnx_body_on_create_and_update(
 
 
 def test_unsupported_embedder_preserved_in_metadata_with_auto_reset_runtime_fallback_and_migration(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    synthetic_rvc_modules,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     import logging
 
-    from onnx import TensorProto, helper
+    import onnx
 
+    from tests.conftest import build_synthetic_rvc_onnx
     from vcclient.logger import logger
     from vcclient.server import api_common
     from vcclient.voice_changer import voice_changer_const
-    from vcclient.voice_changer.data_types.voice_changer_data_types import (
-        EmbedderInfo,
-        PitchEstimatorInfo,
-        RVCInferencerInfo,
-    )
     from vcclient.voice_changer.model_catalog import get_slot_info_by_model_id, model_catalog_manager
-    from vcclient.voice_changer.voice_change_manager.embedders.embedder_manager import EmbedderManager
-    from vcclient.voice_changer.voice_change_manager.inferencer.inferencer_manager import InferencerManager
-    from vcclient.voice_changer.voice_change_manager.pitch_estimator.pitch_estimator_manager import (
-        PitchEstimatorManager,
-    )
     from vcclient.voice_changer.voice_change_manager.vc_pipelines.rvc_pipeline import RVCPipeline
 
     model_dir = tmp_path / "model_dir"
@@ -1267,20 +1162,15 @@ def test_unsupported_embedder_preserved_in_metadata_with_auto_reset_runtime_fall
     config_file = tmp_path / "settings" / "vc_conf.json"
     monkeypatch.setattr(voice_changer_const, "ModelDir", model_dir)
     monkeypatch.setattr(voice_changer_const, "ConfigFile", config_file)
+    monkeypatch.setattr(configuration_manager_mod, "ConfigFile", config_file)
+    monkeypatch.setattr(ConfigurationManager, "_instance", None)
     monkeypatch.setattr(api_common, "_active_model_id_getter", None)
     monkeypatch.setattr(model_catalog_manager, "_cached_model_dir", None)
     monkeypatch.setattr(model_catalog_manager, "_cached_slot_infos", {})
 
-    graph = helper.make_graph(
-        [helper.make_node("Identity", ["feats"], ["out"])],
-        "rvc_spin_768",
-        [helper.make_tensor_value_info("feats", TensorProto.FLOAT, [1, 16, 768])],
-        [helper.make_tensor_value_info("out", TensorProto.FLOAT, [1, 16, 768])],
-    )
-    model_proto = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)], ir_version=9)
-    meta = model_proto.metadata_props.add()
-    meta.key = "metadata"
-    meta.value = json.dumps(
+    spin_onnx_path = build_synthetic_rvc_onnx(tmp_path / "spin_seed.onnx", is_f0=True, emb_channels=768)
+    model_proto = onnx.load(str(spin_onnx_path))
+    model_proto.metadata_props[0].value = json.dumps(
         {
             "application": "VC_CLIENT",
             "version": "3.0",
@@ -1322,48 +1212,14 @@ def test_unsupported_embedder_preserved_in_metadata_with_auto_reset_runtime_fall
             assert restored["metadata_embedder"] == "spin-v2"
 
             # 2. Constructing RVCPipeline resolves runtime fallback (contentvec, 768ch) + warns.
-            requested_embedders: list[tuple[str, int]] = []
-
-            class _FakeEmbedder:
-                def get_info(self) -> EmbedderInfo:
-                    return EmbedderInfo(embedder_type="contentvec", model_file=Path("contentvec-f.onnx"), device_id=0)
-
-            class _FakePitch:
-                def get_info(self) -> PitchEstimatorInfo:
-                    return PitchEstimatorInfo(pitch_estimator_type="rmvpe", model_file=None, device_id=0)
-
-            class _FakeInferencer:
-                def get_info(self) -> RVCInferencerInfo:
-                    return RVCInferencerInfo(inferencer_type="onnxRVC", model_file=Path("spin.onnx"), device_id=0)
-
-            def _fake_get_embedder(
-                cls: type[EmbedderManager],
-                embedder_type: str,
-                *args: object,
-                emb_channels: int = 768,
-                **kwargs: object,
-            ):
-                requested_embedders.append((embedder_type, emb_channels))
-                return _FakeEmbedder()
-
-            monkeypatch.setattr(EmbedderManager, "get_embedder", classmethod(_fake_get_embedder))
-            monkeypatch.setattr(
-                PitchEstimatorManager,
-                "get_pitch_estimator",
-                classmethod(lambda cls, *args, **kwargs: _FakePitch()),
-            )
-            monkeypatch.setattr(
-                InferencerManager,
-                "get_inferencer",
-                classmethod(lambda cls, *args, **kwargs: _FakeInferencer()),
-            )
             monkeypatch.setattr(logger, "propagate", True)
             caplog.set_level(logging.WARNING)
 
             slot_info = get_slot_info_by_model_id(preserved["id"])
             assert slot_info is not None
             pipeline = RVCPipeline(slot_info, device=0)
-            assert requested_embedders == [("contentvec", 768)]
+            assert pipeline.embedder.get_info().embedder_type == "contentvec"
+            assert pipeline.emb_channels == 768
             assert pipeline.feature_buffer.shape == (1, 1, 768)
             assert any(
                 record.levelno == logging.WARNING
@@ -1443,6 +1299,8 @@ def test_create_model_rejects_fixed_512ch_v3_onnx_and_cleans_up(
     config_file = tmp_path / "settings" / "vc_conf.json"
     monkeypatch.setattr(voice_changer_const, "ModelDir", model_dir)
     monkeypatch.setattr(voice_changer_const, "ConfigFile", config_file)
+    monkeypatch.setattr(configuration_manager_mod, "ConfigFile", config_file)
+    monkeypatch.setattr(ConfigurationManager, "_instance", None)
     monkeypatch.setattr(api_common, "_active_model_id_getter", None)
     monkeypatch.setattr(model_catalog_manager, "_cached_model_dir", None)
     monkeypatch.setattr(model_catalog_manager, "_cached_slot_infos", {})
@@ -1497,6 +1355,8 @@ def test_unreadable_onnx_keeps_entry_eligible_for_migration_until_file_restored(
     config_file = tmp_path / "settings" / "vc_conf.json"
     monkeypatch.setattr(voice_changer_const, "ModelDir", model_dir)
     monkeypatch.setattr(voice_changer_const, "ConfigFile", config_file)
+    monkeypatch.setattr(configuration_manager_mod, "ConfigFile", config_file)
+    monkeypatch.setattr(ConfigurationManager, "_instance", None)
     monkeypatch.setattr(api_common, "_active_model_id_getter", None)
     monkeypatch.setattr(model_catalog_manager, "_cached_model_dir", None)
     monkeypatch.setattr(model_catalog_manager, "_cached_slot_infos", {})
