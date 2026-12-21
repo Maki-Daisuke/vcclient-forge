@@ -95,11 +95,21 @@ models dialog. To open it later, choose Sample models in the Model Upload header
 You can also upload a model you already have.
 
 ----------------------------------------------------------------------
-4. Resetting Settings
+4. Documentation & Troubleshooting
 ----------------------------------------------------------------------
 
-For troubleshooting, see:
-https://github.com/Maki-Daisuke/vcclient-forge/blob/forge/docs/en/troubleshooting.md
+- Getting Started:
+  https://github.com/Maki-Daisuke/vcclient-forge/blob/forge/docs/en/getting-started.md
+- Audio Routing (Discord / OBS / VRChat):
+  https://github.com/Maki-Daisuke/vcclient-forge/blob/forge/docs/en/audio-routing.md
+- Tips (Quality, Low Latency, Noise Reduction):
+  https://github.com/Maki-Daisuke/vcclient-forge/blob/forge/docs/en/tips.md
+- Remote Setup (--remote):
+  https://github.com/Maki-Daisuke/vcclient-forge/blob/forge/docs/en/remote-setup.md
+- User Guide (UI & Settings Reference):
+  https://github.com/Maki-Daisuke/vcclient-forge/blob/forge/docs/en/user-guide.md
+- Troubleshooting:
+  https://github.com/Maki-Daisuke/vcclient-forge/blob/forge/docs/en/troubleshooting.md
 
 ----------------------------------------------------------------------
 5. Support & Links

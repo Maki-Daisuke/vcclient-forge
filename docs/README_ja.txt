@@ -96,11 +96,23 @@ NanoID 形式に移行されます。旧版では移行後の形式を読み込�
 手持ちのモデルをアップロードすることもできます。
 
 ----------------------------------------------------------------------
-4. 設定の復旧
+4. ドキュメント・トラブルシューティング
 ----------------------------------------------------------------------
 
-トラブルシューティング（英語）はこちらをご覧ください:
-https://github.com/Maki-Daisuke/vcclient-forge/blob/forge/docs/en/troubleshooting.md
+各ガイドは英語です。日本語で読む場合はブラウザの翻訳機能をご利用ください。
+
+- はじめに（Getting Started）:
+  https://github.com/Maki-Daisuke/vcclient-forge/blob/forge/docs/en/getting-started.md
+- オーディオ設定・Discord / OBS 連携（Audio Routing）:
+  https://github.com/Maki-Daisuke/vcclient-forge/blob/forge/docs/en/audio-routing.md
+- 使い方のコツ：音質・低遅延・ノイズ対策（Tips）:
+  https://github.com/Maki-Daisuke/vcclient-forge/blob/forge/docs/en/tips.md
+- リモート接続（Remote Setup）:
+  https://github.com/Maki-Daisuke/vcclient-forge/blob/forge/docs/en/remote-setup.md
+- UI・設定リファレンス（User Guide）:
+  https://github.com/Maki-Daisuke/vcclient-forge/blob/forge/docs/en/user-guide.md
+- トラブルシューティング（Troubleshooting）:
+  https://github.com/Maki-Daisuke/vcclient-forge/blob/forge/docs/en/troubleshooting.md
 
 ----------------------------------------------------------------------
 5. サポート・リンク

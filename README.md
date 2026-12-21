@@ -56,6 +56,17 @@ For **launch steps** (Windows / macOS / Ubuntu Linux, Desktop App or Web Browser
 
 ---
 
+## Documentation
+
+- **[Getting Started](docs/en/getting-started.md)** — Launch Forge, add your first voice model, pick devices, and hear converted audio.
+- **[Audio Routing](docs/en/audio-routing.md)** — Choose Server vs. Client Mode, route audio to Discord / OBS / VRChat, and configure WASAPI / sample rate options.
+- **[Tips](docs/en/tips.md)** — Tune pitch, formants, latency, pitch estimator, and noise suppression.
+- **[Remote Setup](docs/en/remote-setup.md)** — Run conversion on a separate GPU PC or server with `--remote`.
+- **[User Guide](docs/en/user-guide.md)** — Reference for every UI section, control, and setting range.
+- **[Troubleshooting](docs/en/troubleshooting.md)** — Diagnose missing audio, crackling, driver/WebGPU issues, remote connection errors, and reset settings.
+
+---
+
 ## Project Goals
 
 - **Build on w-okada VC v2.0.78.** Carry its RVC workflows and model ecosystem forward as a community project.
