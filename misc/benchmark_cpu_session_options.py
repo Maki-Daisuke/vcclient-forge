@@ -453,17 +453,26 @@ def make_session_options(
     intra: int,
     *,
     exec_mode: str = "sequential",
+    inter: int = 0,
     allow_spinning: str | None = None,
     spin_duration_us: str | None = None,
+    denormal_as_zero: bool = False,
 ) -> ort.SessionOptions:
     so = ort.SessionOptions()
     so.log_severity_level = 3
     so.intra_op_num_threads = intra
-    so.execution_mode = ort.ExecutionMode.ORT_PARALLEL if exec_mode == "parallel" else ort.ExecutionMode.ORT_SEQUENTIAL
+    if exec_mode == "parallel":
+        so.execution_mode = ort.ExecutionMode.ORT_PARALLEL
+        if inter > 0:
+            so.inter_op_num_threads = inter
+    else:
+        so.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
     if allow_spinning is not None:
         so.add_session_config_entry("session.intra_op.allow_spinning", allow_spinning)
     if spin_duration_us is not None:
         so.add_session_config_entry("session.intra_op.spin_duration_us", spin_duration_us)
+    if denormal_as_zero:
+        so.add_session_config_entry("session.set_denormal_as_zero", "1")
     return so
 
 
@@ -500,8 +509,11 @@ def run_pipeline_bench(
     rvc_meta: dict[str, Any],
     chunk_ms: int,
     intra: int,
+    exec_mode: str = "sequential",
+    inter: int = 0,
     allow_spinning: str | None,
     spin_duration_us: str | None,
+    denormal_as_zero: bool = False,
     paced: bool,
     warmup: int,
     count: int,
@@ -518,9 +530,11 @@ def run_pipeline_bench(
     def build_session(path: Path) -> ort.InferenceSession:
         so = make_session_options(
             intra,
-            exec_mode="sequential",
+            exec_mode=exec_mode,
+            inter=inter,
             allow_spinning=allow_spinning,
             spin_duration_us=spin_duration_us,
+            denormal_as_zero=denormal_as_zero,
         )
         return ort.InferenceSession(str(path), sess_options=so, providers=["CPUExecutionProvider"])
 
@@ -631,8 +645,11 @@ def run_pipeline_bench(
             "chunk_ms": chunk_ms,
             "paced": paced,
             "intra": intra,
+            "exec_mode": exec_mode,
+            "inter": inter,
             "allow_spinning": allow_spinning,
             "spin_duration_us": spin_duration_us,
+            "denormal_as_zero": denormal_as_zero,
             "target_frames": target_frames,
             "cpu_cores_equiv": round(delta_cpu / delta_wall, 2),
             "total": summarize(total_times),
@@ -643,19 +660,47 @@ def run_pipeline_bench(
         gc.collect()
 
 
+def _spin_key(row: dict[str, Any]) -> str:
+    if row["spin_duration_us"] is not None:
+        return f"u{row['spin_duration_us']}"
+    if row["allow_spinning"] is not None:
+        return f"s{row['allow_spinning']}"
+    return "-"
+
+
+def print_matrix_table(candidates: list[int], rows: list[dict[str, Any]]) -> None:
+    cols = ("s1", "s0", "u100")
+    lookup = {(int(r["intra"]), _spin_key(r)): r for r in rows}
+    print("\n### 80 ms Paced Matrix (`p50 / p99 ms (CPU cores)`)")
+    print("| intra | `s1` (`allow_spinning=1`) | `s0` (`allow_spinning=0`) | `u100` (`spin_duration_us=100`) |")
+    print("| :---: | :---: | :---: | :---: |")
+    for intra in candidates:
+        cells: list[str] = []
+        for col in cols:
+            r = lookup.get((intra, col))
+            if r is None:
+                cells.append("-")
+            else:
+                t = r["total"]
+                cells.append(f"{t['p50_ms']:.2f} / {t['p99_ms']:.2f} ({r['cpu_cores_equiv']:.2f})")
+        print(f"| {intra} | {cells[0]} | {cells[1]} | {cells[2]} |")
+
+
 def print_table(title: str, rows: list[dict[str, Any]]) -> None:
     print(f"\n### {title}")
     print(
-        "| Label | intra | spin | spin_us | paced | p50 (ms) | p95 (ms) | p99 (ms) | max (ms) | CPU cores | emb/pitch/rvc |"
+        "| Label | chunk | intra | mode | spin | daz | p50 (ms) | p95 (ms) | p99 (ms) | max (ms) | CPU cores | emb/pitch/rvc |"
     )
-    print("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+    print("| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
     for r in rows:
         t = r["total"]
         s = r["stages_p50_ms"]
+        mode = f"par({r['inter']})" if r["exec_mode"] == "parallel" else "seq"
+        daz = "1" if r["denormal_as_zero"] else "0"
         print(
-            f"| `{r['label']}` | {r['intra']} | {r['allow_spinning'] or '-'} | {r['spin_duration_us'] or '-'} | "
-            f"{'yes' if r['paced'] else 'no'} | {t['p50_ms']:.2f} | {t['p95_ms']:.2f} | {t['p99_ms']:.2f} | "
-            f"{t['max_ms']:.2f} | {r['cpu_cores_equiv']:.2f} | {s['embedder']:.1f}/{s['pitch']:.1f}/{s['rvc']:.1f} |"
+            f"| `{r['label']}` | {r['chunk_ms']} | {r['intra']} | {mode} | {_spin_key(r)} | {daz} | "
+            f"{t['p50_ms']:.2f} | {t['p95_ms']:.2f} | {t['p99_ms']:.2f} | {t['max_ms']:.2f} | "
+            f"{r['cpu_cores_equiv']:.2f} | {s['embedder']:.1f}/{s['pitch']:.1f}/{s['rvc']:.1f} |"
         )
 
 
@@ -681,9 +726,8 @@ def main() -> None:
     )
     print(f"THREAD CANDIDATES: {candidates}", flush=True)
 
-    w1, c1 = (3, 10) if args.quick else (8, 35)
-    w2, c2 = (3, 10) if args.quick else (6, 30)
-    w3, c3 = (2, 8) if args.quick else (5, 20)
+    wm, cm = (2, 8) if args.quick else (5, 25)
+    wf, cf = (2, 6) if args.quick else (4, 16)
 
     def run(**kwargs: Any) -> dict[str, Any]:
         res = run_pipeline_bench(
@@ -694,110 +738,111 @@ def main() -> None:
             **kwargs,
         )
         print(
-            f"  done {res['label']:20s} -> p50={res['total']['p50_ms']:6.2f} ms, "
+            f"  done {res['label']:22s} -> p50={res['total']['p50_ms']:6.2f} ms, "
             f"p99={res['total']['p99_ms']:6.2f} ms, cpu={res['cpu_cores_equiv']:5.2f} cores",
             flush=True,
         )
         return res
 
-    # Phase 1: 80 ms unpaced thread sweep (with spin_duration_us=100 to isolate thread scaling)
-    print("\nPhase 1: 80 ms unpaced thread sweep", flush=True)
-    phase1: list[dict[str, Any]] = [
-        run(
-            label="p1_base_i0_s1",
-            chunk_ms=80,
-            intra=0,
-            allow_spinning="1",
-            spin_duration_us=None,
-            paced=False,
-            warmup=w1,
-            count=c1,
-        )
-    ]
-    sweep_rows: list[dict[str, Any]] = []
+    spin_specs: tuple[tuple[str | None, str | None, str], ...] = (
+        ("1", None, "s1"),
+        ("0", None, "s0"),
+        (None, "100", "u100"),
+    )
+
+    # Full 80 ms paced intra x spin matrix (ORT_SEQUENTIAL)
+    print(f"\nMatrix: 80 ms paced ({len(candidates)} intra x {len(spin_specs)} spin)", flush=True)
+    matrix_80ms: list[dict[str, Any]] = []
     for intra in candidates:
-        row = run(
-            label=f"p1_i{intra}_u100",
-            chunk_ms=80,
-            intra=intra,
-            allow_spinning=None,
-            spin_duration_us="100",
-            paced=False,
-            warmup=w1,
-            count=c1,
-        )
-        phase1.append(row)
-        sweep_rows.append(row)
-
-    best_row = min(sweep_rows, key=lambda r: float(r["total"]["p50_ms"]))
-    best_intra = int(best_row["intra"])
-    print(f"  => best_intra from Phase 1: {best_intra} (p50={best_row['total']['p50_ms']:.2f} ms)", flush=True)
-
-    # Phase 2: 80 ms spinning comparison at best_intra (and p_cores if distinct)
-    spin_intras = [best_intra]
-    p_cores = topo.get("p_cores")
-    if isinstance(p_cores, int) and p_cores not in spin_intras:
-        spin_intras.append(p_cores)
-    print(f"\nPhase 2: 80 ms spinning comparison (intra={spin_intras})", flush=True)
-    phase2: list[dict[str, Any]] = []
-    for intra in spin_intras:
-        for paced in (False, True):
-            tag = "pac" if paced else "unp"
-            for allow_spin, spin_us, suffix in (
-                ("1", None, "s1"),
-                ("0", None, "s0"),
-                (None, "50", "u50"),
-                (None, "100", "u100"),
-                (None, "200", "u200"),
-            ):
-                phase2.append(
-                    run(
-                        label=f"p2_{tag}_i{intra}_{suffix}",
-                        chunk_ms=80,
-                        intra=intra,
-                        allow_spinning=allow_spin,
-                        spin_duration_us=spin_us,
-                        paced=paced,
-                        warmup=w2,
-                        count=c2,
-                    )
+        for allow_spin, spin_us, suffix in spin_specs:
+            matrix_80ms.append(
+                run(
+                    label=f"m80_i{intra}_{suffix}",
+                    chunk_ms=80,
+                    intra=intra,
+                    allow_spinning=allow_spin,
+                    spin_duration_us=spin_us,
+                    paced=True,
+                    warmup=wm,
+                    count=cm,
                 )
+            )
 
-    # Phase 3: 200 ms paced check
-    print(f"\nPhase 3: 200 ms paced check (baseline vs intra={best_intra})", flush=True)
-    phase3: list[dict[str, Any]] = [
+    best_overall = min(matrix_80ms, key=lambda r: float(r["total"]["p50_ms"]))
+    best_s0 = min(
+        (r for r in matrix_80ms if r["allow_spinning"] == "0"),
+        key=lambda r: float(r["total"]["p50_ms"]),
+    )
+    best_intra = int(best_overall["intra"])
+    print(
+        f"  => best_overall: {best_overall['label']} (p50={best_overall['total']['p50_ms']:.2f} ms, "
+        f"cpu={best_overall['cpu_cores_equiv']:.2f} cores)",
+        flush=True,
+    )
+    print(
+        f"  => best_s0:      {best_s0['label']} (p50={best_s0['total']['p50_ms']:.2f} ms, "
+        f"cpu={best_s0['cpu_cores_equiv']:.2f} cores)",
+        flush=True,
+    )
+
+    # Compact follow-up checks (200 ms paced + ORT_PARALLEL / denormal_as_zero spot checks)
+    print(f"\nFollow-up: 200 ms paced & spot checks on best_overall ({best_overall['label']})", flush=True)
+    followup: list[dict[str, Any]] = [
         run(
-            label="p3_base_i0_s1",
+            label="f200_base_i0_s1",
             chunk_ms=200,
             intra=0,
             allow_spinning="1",
             spin_duration_us=None,
             paced=True,
-            warmup=w3,
-            count=c3,
+            warmup=wf,
+            count=cf,
         )
     ]
-    for allow_spin, spin_us, suffix in (
-        ("1", None, "s1"),
-        ("0", None, "s0"),
-        (None, "100", "u100"),
-    ):
-        phase3.append(
+    for allow_spin, spin_us, suffix in spin_specs:
+        followup.append(
             run(
-                label=f"p3_i{best_intra}_{suffix}",
+                label=f"f200_i{best_intra}_{suffix}",
                 chunk_ms=200,
                 intra=best_intra,
                 allow_spinning=allow_spin,
                 spin_duration_us=spin_us,
                 paced=True,
-                warmup=w3,
-                count=c3,
+                warmup=wf,
+                count=cf,
             )
         )
+    followup.append(
+        run(
+            label="f80_best_par_e2",
+            chunk_ms=80,
+            intra=best_intra,
+            exec_mode="parallel",
+            inter=2,
+            allow_spinning=best_overall["allow_spinning"],
+            spin_duration_us=best_overall["spin_duration_us"],
+            paced=True,
+            warmup=wm,
+            count=cm,
+        )
+    )
+    followup.append(
+        run(
+            label="f80_best_denormal0",
+            chunk_ms=80,
+            intra=best_intra,
+            allow_spinning=best_overall["allow_spinning"],
+            spin_duration_us=best_overall["spin_duration_us"],
+            denormal_as_zero=True,
+            paced=True,
+            warmup=wm,
+            count=cm,
+        )
+    )
 
-    print_table("Phase 1: 80 ms Unpaced Thread Sweep", phase1)
-    print_table("Phase 2: 80 ms Spinning Comparison", phase2)
-    print_table("Phase 3: 200 ms Paced Check", phase3)
+    print_matrix_table(candidates, matrix_80ms)
+    print_table("80 ms Paced Matrix Details", matrix_80ms)
+    print_table("Follow-up Checks (200 ms paced & spot checks)", followup)
 
     if args.output:
         out_path = Path(args.output)
@@ -815,11 +860,11 @@ def main() -> None:
             "rvc_meta": rvc_meta,
         },
         "thread_candidates": candidates,
-        "best_intra": best_intra,
+        "best_overall": best_overall,
+        "best_s0": best_s0,
         "quick": args.quick,
-        "phase1": phase1,
-        "phase2": phase2,
-        "phase3": phase3,
+        "matrix_80ms": matrix_80ms,
+        "followup": followup,
     }
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf8")
