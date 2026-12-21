@@ -59,7 +59,7 @@ class DeviceConfig(BaseModel):
     )
 
     def is_cpu(self) -> bool:
-        return self.id == 0 or self.provider == "cpu" or self.device_type == "CPU"
+        return self.provider == "cpu" or self.device_type == "CPU"
 
     def _fallback_to_cpu(self, requested_ep: str) -> tuple[list[str], list[dict[str, Any]]]:
         from vcclient.logger import logger
@@ -143,6 +143,7 @@ class DeviceConfig(BaseModel):
         so: onnxruntime.SessionOptions | None = None,
         *,
         patch_type: str | None = None,
+        providers_list: list[str] | None = None,
     ) -> onnxruntime.SessionOptions:
         """Configure SessionOptions with hardware/EP-specific performance and stability flags."""
         import onnxruntime as ort
@@ -150,6 +151,12 @@ class DeviceConfig(BaseModel):
         if so is None:
             so = ort.SessionOptions()
             so.log_severity_level = 3
+
+        if self.is_cpu() or providers_list == ["CPUExecutionProvider"]:
+            from .providers.cpu import configure_cpu_session_options
+
+            configure_cpu_session_options(so)
+            return so
 
         if self.provider == "directml":
             from .providers.directml import configure_directml_session_options
@@ -210,7 +217,7 @@ class DeviceConfig(BaseModel):
 
         # 2. Resolve provider options and configure session options
         providers_list, provider_options = target_device._resolve_provider(**extra_resolve_kwargs)
-        so = target_device._configure_session_options(so, patch_type=patch_type)
+        so = target_device._configure_session_options(so, patch_type=patch_type, providers_list=providers_list)
 
         # 3. Instantiate InferenceSession
         path_or_bytes = str(model_payload) if isinstance(model_payload, Path) else model_payload

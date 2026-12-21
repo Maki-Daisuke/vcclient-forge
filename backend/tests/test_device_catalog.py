@@ -128,7 +128,7 @@ def test_catalog_enumeration_with_mock_hardware(monkeypatch: pytest.MonkeyPatch)
             ["CPUExecutionProvider"],
             False,
             ["CPUExecutionProvider"],
-            "intra_op_num_threads",
+            {},
         ),
         (
             DeviceConfig(
@@ -180,7 +180,7 @@ def test_device_config_resolve_provider(
     available_providers: list[str],
     ov_available: bool,
     expected_providers: list[str],
-    expected_first_opt: str | dict[str, Any],
+    expected_first_opt: dict[str, Any],
 ) -> None:
     """Verify execution provider options resolved by DeviceConfig._resolve_provider()."""
     with (
@@ -189,8 +189,8 @@ def test_device_config_resolve_provider(
     ):
         providers, opts = dev._resolve_provider()
         assert providers == expected_providers
-        if isinstance(expected_first_opt, str):
-            assert expected_first_opt in opts[0]
+        if expected_first_opt == {}:
+            assert opts == [{}]
         else:
             for k, v in expected_first_opt.items():
                 assert opts[0][k] == v

@@ -132,6 +132,6 @@ def test_resolve_cuda_device_provider_options(
     providers, opts = resolve_cuda_device_provider(dev)
     assert providers == expected_providers
     if expected_option_subset is None:
-        assert "intra_op_num_threads" in opts[0]
+        assert opts == [{}]
     else:
         assert opts == [expected_option_subset]

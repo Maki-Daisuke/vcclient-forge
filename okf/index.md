@@ -29,6 +29,7 @@ entries:
   - per-device-onnx-optimization-and-cache-architecture.md
   - rvc-embedder-compatibility-and-selection.md
   - optional-sample-model-import.md
+  - cpu-session-options-and-threading-rationale.md
 ---
 
 # VCClient Forge Knowledge Base
@@ -110,3 +111,6 @@ For recommended implementation order, dependencies, and conditional experiments,
 
 23. **[Optional Sample Model Import](./optional-sample-model-import.md)**
     Explains why sample downloads are optional, how users add samples from the UI, and which download restrictions apply.
+
+24. **[CPU Execution Provider SessionOptions & Threading Rationale](./cpu-session-options-and-threading-rationale.md)**
+    Documents the empirical five-architecture rationale for moving CPU threading out of ignored `provider_options` into `SessionOptions` (`ORT_SEQUENTIAL`, `session.intra_op.allow_spinning="0"`, and `max(1, (os.cpu_count() or 2) // 2)` intra-op threads) and why `spin_duration_us`, `ORT_PARALLEL`, and OS-specific core probing were rejected.

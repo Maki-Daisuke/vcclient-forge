@@ -3,7 +3,7 @@ type: index
 title: "VCClient Forge Architectural & Design Rationales"
 description: "Consolidated reference of why VCClient Forge made its core architectural and product decisions, with links to supporting OKF documents."
 tags: [rationales, architecture, decisions, tradeoffs, okf]
-timestamp: 2026-11-16T00:00:00Z
+timestamp: 2026-12-22T00:00:00Z
 ---
 
 # VCClient Forge Architectural & Design Rationales
@@ -124,3 +124,10 @@ Unlike upstream `w-okada/voice-changer`—which allowed changing GPU devices and
 - Details:
   - [Frontend API Integration](./frontend-architecture-and-roadmap.md#frontend-api-integration)
   - [Why Fixed-Length Chunks Are the Design Choice](./server-first-architecture-and-static-pipeline-roadmap.md#22-why-fixed-length-inference-chunks-are-the-design-choice)
+
+### Why Forge configures CPU `SessionOptions` with `ORT_SEQUENTIAL`, `allow_spinning="0"`, and `logical // 2`
+
+ONNX Runtime ignores threading keys inside `CPUExecutionProvider` `provider_options`, leaving Forge's three sequential sessions (`ContentVec` -> `RMVPE` -> `RVC`) at `intra_op_num_threads=0` and `allow_spinning="1"`. Because each session keeps its own thread pool, spinning workers from finished stages contend for cores during subsequent stages. Moving settings into `SessionOptions` with `ORT_SEQUENTIAL`, `allow_spinning="0"` (which also works on Windows `standard`'s `onnxruntime-directml 1.24.4`, where `spin_duration_us` is absent), and `max(1, (os.cpu_count() or 2) // 2)` intra-op threads avoided spin contention and hybrid-core tail spikes across five measured CPU architectures without adding OS-specific topology code or a manual UI knob.
+
+- Details:
+  - [CPU Execution Provider SessionOptions & Threading Rationale](./cpu-session-options-and-threading-rationale.md)
