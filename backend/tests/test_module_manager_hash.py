@@ -17,6 +17,7 @@ from vcclient.voice_changer.data_types.module_manager_data_types import ModuleDo
 from vcclient.voice_changer.module_manager import (
     REGISTERED_MODULES,
     RVC_REQUIRED_MODULES,
+    download_rvc_modules,
     get_module_filepath,
     get_modules,
     reload_modules,
@@ -336,6 +337,48 @@ def test_download_falls_back_after_tcp_connection_refused(
     assert statuses[-1].status == "done"
     assert save_path.read_bytes() == expected_payload
     assert list(tmp_path.glob("*.part")) == []
+
+
+def test_download_rvc_modules_cleans_up_stale_part_files(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    expected_payload = b"fresh-verified-module-payload"
+    save_path = tmp_path / "sub_a" / "target_module.onnx"
+    stale_part_a = tmp_path / "sub_a" / ".target_module.onnx.stale123.part"
+    stale_part_legacy = tmp_path / "legacy_sub" / ".old_module.onnx.stale456.part"
+    keep_file = tmp_path / "other" / "keep.onnx"
+
+    stale_part_a.parent.mkdir(parents=True, exist_ok=True)
+    stale_part_legacy.parent.mkdir(parents=True, exist_ok=True)
+    keep_file.parent.mkdir(parents=True, exist_ok=True)
+    stale_part_a.write_bytes(b"abandoned-partial-download-a")
+    stale_part_legacy.write_bytes(b"abandoned-partial-download-legacy")
+    keep_file.write_bytes(b"keep-me")
+
+    with _start_mirror_server(ok_payload=expected_payload) as mirror:
+        test_module = ModuleInfo(
+            id="target_module.onnx",
+            display_name="Target Module",
+            urls=[f"{mirror.base_url}/ok"],
+            save_to=save_path,
+            hash=hashlib.sha256(expected_payload).hexdigest(),
+        )
+        monkeypatch.setattr(module_manager_mod, "ModuleDir", tmp_path)
+        monkeypatch.setattr(module_manager_mod, "REGISTERED_MODULES", [test_module])
+        monkeypatch.setattr(module_manager_mod, "RVC_REQUIRED_MODULES", [test_module.id])
+        monkeypatch.setattr(module_manager_mod, "_status_initialized", False)
+        monkeypatch.setattr(module_manager_mod, "_download_threads", {})
+
+        snapshots: list[list[ModuleDownloadStatus]] = []
+        download_rvc_modules(snapshots.append)
+
+        assert mirror.requested_paths == ["/ok"]
+
+    assert save_path.read_bytes() == expected_payload
+    assert list(tmp_path.rglob("*.part")) == []
+    assert keep_file.read_bytes() == b"keep-me"
+    assert get_modules()[0].valid is True
 
 
 def test_get_module_filepath_returns_registered_path_and_rejects_unknown_id(

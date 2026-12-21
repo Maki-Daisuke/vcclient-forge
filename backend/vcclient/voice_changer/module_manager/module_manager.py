@@ -263,6 +263,11 @@ def download_rvc_modules(callback: ModuleDownloadListCallback) -> None:
             status_dict[status.id] = status
             callback(list(status_dict.values()))
 
+    if ModuleDir.is_dir():
+        for stale_part in ModuleDir.rglob("*.part"):
+            if stale_part.is_file():
+                stale_part.unlink(missing_ok=True)
+
     for module in rvc_modules:
         download_module(module.info.id, download_callback)
 
