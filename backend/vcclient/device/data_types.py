@@ -151,7 +151,11 @@ class DeviceConfig(BaseModel):
             so = ort.SessionOptions()
             so.log_severity_level = 3
 
-        if self.provider == "openvino":
+        if self.provider == "directml":
+            from .providers.directml import configure_directml_session_options
+
+            configure_directml_session_options(so)
+        elif self.provider == "openvino":
             from .providers.openvino import configure_openvino_session_options
 
             configure_openvino_session_options(so, device=self)

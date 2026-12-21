@@ -4,8 +4,10 @@ from types import SimpleNamespace
 import onnxruntime as ort
 import pytest
 
+from vcclient.device.data_types import DeviceConfig
 from vcclient.device.providers.directml import (
     _filter_directml_devices,
+    configure_directml_session_options,
     detect_windows_gpus,
     is_directml_available,
 )
@@ -198,3 +200,32 @@ def test_detect_windows_gpus_uses_native_ep_devices_when_dml_available(monkeypat
         ("[DirectML] NVIDIA GeForce RTX 4090", 0, 24138 * 1024 * 1024, True),
         ("[DirectML] AMD Radeon(TM) Graphics", 2, 512 * 1024 * 1024, False),
     ]
+
+
+def test_configure_directml_session_options() -> None:
+    so = ort.SessionOptions()
+    so.enable_mem_pattern = True
+    so.execution_mode = ort.ExecutionMode.ORT_PARALLEL
+
+    configure_directml_session_options(so)
+
+    assert so.enable_mem_pattern is False
+    assert so.execution_mode == ort.ExecutionMode.ORT_SEQUENTIAL
+
+
+def test_device_config_configure_session_options_directml() -> None:
+    dev_dml = DeviceConfig(
+        id=1,
+        canonical_id="dml:0",
+        provider="directml",
+        device_index=0,
+        device_type="GPU",
+        name="[DirectML] Test GPU",
+    )
+    so_dml = dev_dml._configure_session_options()
+    assert so_dml.enable_mem_pattern is False
+    assert so_dml.execution_mode == ort.ExecutionMode.ORT_SEQUENTIAL
+
+    dev_cpu = DeviceConfig(id=0, canonical_id="cpu", provider="cpu", device_type="CPU", name="CPU")
+    so_cpu = dev_cpu._configure_session_options()
+    assert so_cpu.enable_mem_pattern is True

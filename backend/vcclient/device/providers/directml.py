@@ -167,6 +167,12 @@ def detect_windows_gpus() -> list[GPUInfo]:
     return gpu_list
 
 
+def configure_directml_session_options(so: onnxruntime.SessionOptions) -> None:
+    """Configure SessionOptions required by DmlExecutionProvider."""
+    so.enable_mem_pattern = False
+    so.execution_mode = onnxruntime.ExecutionMode.ORT_SEQUENTIAL
+
+
 def resolve_dml_device_provider(
     device: DeviceConfig,
 ) -> tuple[list[str], list[dict[str, Any]]]:
