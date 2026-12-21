@@ -3,7 +3,7 @@ type: roadmap
 title: "Consolidated Implementation Roadmap"
 description: "Remaining audio and inference work, ordered by dependency, with conditional experiments."
 tags: [roadmap, priorities, architecture, frontend, audio, packaging]
-timestamp: 2026-12-13T00:00:00Z
+timestamp: 2026-12-21T00:00:00Z
 ---
 
 # Consolidated Implementation Roadmap
@@ -29,13 +29,28 @@ After validating both audio paths, evaluate independent native or browser inputs
 
 ## 4. Evaluate inference optimizations
 
-- Establish stable static runtime shapes (needed for NPU front-ends) and evaluate device-resident `OrtValue` transfers across stages before splitting work across devices; pre-allocated host pipeline/audio buffers, single-output `ContentVec` evaluation, and double-buffered host-output `IOBinding` (`OrtSingleOutputRunner`) are already implemented across the ONNX inference stages.
-- Prototype overlapping preparation for one chunk with vocoder synthesis for the preceding chunk. Measure throughput and end-to-end latency separately, and retain serial execution if overlap adds delay without a sustained benefit.
-- Evaluate single-graph inference separately. Prototype ONNX top-1 retrieval before integrating components, and compare retrieval behavior against FAISS, including model-specific index changes.
-- Compare the candidates under the same audio, model, index, and chunk settings on integrated and discrete hardware. Record output quality, latency including tail latency, queue delay, throughput, provider placement, memory, startup time, and power where practical.
-- Investigate NPU front-end offload, lightweight vocoders, and remaining `CUDA` / `TRT-RTX` evaluation items (broader model variants, low-VRAM Ampere behavior, and cold-cache warmup progress feedback) where measurements justify them; `NvTensorRTRTXExecutionProvider` with CUDA Graph, `OrtSingleOutputRunner` host-output `IOBinding`, `np.repeat` / pre-allocated feature upscaling, FAISS direct-map `reconstruct_batch`, OpenMP passive waiting, warmup FAISS thread tuning, and Windows background power-throttling opt-out / audio priority are already implemented. See [Hybrid CPU-GPU pipelining](./hybrid-cpu-gpu-pipeline-architecture.md), [Stable runtime shapes](./server-first-architecture-and-static-pipeline-roadmap.md#phase-2-stable-runtime-shapes--gpu-io-binding), and [TensorRT-RTX & CUDA Graph Evaluation](./tensorrt-rtx-and-cuda-graph-evaluation.md#7-remaining-follow-up-questions).
-- Keep canonical `.onnx` models device-agnostic FP32 (with export-time `onnxscript.optimizer` graph cleanup already active) while evaluating a derived per-EP / per-device ONNX cache keyed by model hash and physical device identity before introducing EP-specific FP16 or static-shape folding transforms. See [Per-Device ONNX Optimization & Cache Architecture](./per-device-onnx-optimization-and-cache-architecture.md).
-- On Windows Standard editions, monitor upstream `onnxruntime-ep-webgpu` (moving past preview D3D12 Agility SDK / Developer Mode requirements) and optional Windows ML `ExecutionProviderCatalog` discovery as future paths to unify the Windows base runtime on current `onnxruntime` once `onnxruntime-directml` (`1.24.4`, in maintenance mode) constrains plugin EP upgrades.
+Forge retains its pure-ONNX Runtime architecture (preserving `.onnx`-only model assets, RVC v1/v2, `rinna_hubert_base`, `FCPE`, formant shift, and cross-vendor EP portability) rather than maintaining per-platform native C++ inference backends. Already implemented across the ONNX stages: `NvTensorRTRTXExecutionProvider` with CUDA Graph, pre-allocated host pipeline/audio buffers, single-output `ContentVec` evaluation, double-buffered host-output `IOBinding` (`OrtSingleOutputRunner`), `np.repeat` / pre-allocated feature upscaling, FAISS direct-map `reconstruct_batch`, OpenMP passive waiting, warmup FAISS thread tuning, Windows background power-throttling opt-out / audio priority, and export-time `onnxscript.optimizer` cleanup.
+
+Planned inference work is sequenced so each stage establishes the graph and runtime invariants needed by the next:
+
+1. **Fix CPU `SessionOptions` threading configuration**: Move CPU threading settings out of ignored `CPUExecutionProvider` `provider_options` (`backend/vcclient/device/providers/cpu.py`) into `ort.SessionOptions` (`backend/vcclient/device/data_types.py`). Benchmark `intra_op_num_threads` scaling and `ORT_SEQUENTIAL` vs. `ORT_PARALLEL` across representative CPUs to avoid oversubscription and cross-CCD contention on small batch-1 chunks without hardcoding a single core count for low-core machines.
+2. **Progressive context trimming with rolling F0 history**:
+   - Pass full `extra_frame_sec` context to `TextEncoder`, trim intermediate latent context before `Flow`, and slice before `HiFi-GAN` so waveform generation covers only the required output tail (chunk + crossfade + SOLA, expanded dynamically when positive `formant_shift` resampling requires additional frames).
+   - Pair with a rolling F0 history buffer so `RMVPE` continues running on a short trailing window while supplying real cached pitch history to `TextEncoder` instead of zero-padding.
+   - Evaluate both `.pth` export support (dynamic trim-length parameter or equivalent) and automatic graph-boundary `Slice` patching inside the proposed Tier-2 derived per-device ONNX cache ([Per-Device ONNX Optimization & Cache Architecture](./per-device-onnx-optimization-and-cache-architecture.md)) so pre-exported `.onnx` models (including sample models and Applio `.onnx`) can benefit without requiring `.pth`.
+   - Validate chunk-boundary audio quality, pitch shift, and positive formant shift alongside latency before retiring legacy pre-encoder `npy_offset` (`// 360`) trimming.
+3. **Boost Mode (fused / GPU-resident pipeline) and hybrid comparison**:
+   - Build on the finalized progressive-trimming graph structure and Tier-2 derived per-device ONNX cache (keyed by model hash, physical device identity, and static runtime shapes) to evaluate fusing `ContentVec` / `RMVPE` / F0 post-processing / `RVC` or chaining device-resident `OrtValue` transfers via `IOBinding`.
+   - Scope the initial Boost Mode as a pre-session toggle (disabled while running) aimed at low-latency production use, while keeping live `index_ratio` and `formant_shift` tuning in standard mode:
+     - **Index disabled initially**: While Boost Mode is enabled, disable `index_ratio` in the UI (preserving the stored model setting) and force an effective ratio of `0` without FAISS retrieval; defer index-enabled split graphs or ONNX top-1 retrieval as conditional follow-up work after verifying single-graph gains.
+     - **Fixed `formant_shift` at session start**: Lock `formant_shift` when starting Boost Mode so `formant_shift = 0` omits feature/waveform warping and extra `HiFi-GAN` frames, and nonzero values allocate only the exact frames required; keep scalar `pitch_shift` live-adjustable where tensor shapes are unaffected.
+   - Compare serial execution, Boost Mode (fused / device-chained), and concurrent hybrid CPU-GPU pipelining (overlapping preparation for chunk N+1 with vocoder synthesis for chunk N) under identical audio, model, index, and chunk settings on integrated and discrete hardware. Record audio quality, p50/p99 latency (accounting for GPU power-state / DVFS behavior under paced real-time intervals), queue delay, throughput, provider placement, memory, startup/warm-up time, and power where practical.
+
+Supporting platform and runtime investigations (pursued as measurements justify them):
+
+- Investigate NPU front-end offload, lightweight vocoders, and remaining `CUDA` / `TRT-RTX` evaluation items (broader model variants, low-VRAM Ampere behavior, and cold-cache warmup progress feedback). See [Hybrid CPU-GPU pipelining](./hybrid-cpu-gpu-pipeline-architecture.md), [Stable runtime shapes](./server-first-architecture-and-static-pipeline-roadmap.md#phase-2-stable-runtime-shapes--gpu-io-binding), and [TensorRT-RTX & CUDA Graph Evaluation](./tensorrt-rtx-and-cuda-graph-evaluation.md#7-remaining-follow-up-questions).
+- Keep canonical `.onnx` models in `model_dir/` and `modules/` device-agnostic FP32 while materializing EP-specific transforms (graph-boundary slicing, static-shape folding, or selective FP16) only in the disposable Tier-2 derived ONNX cache.
+- On Windows Standard editions, monitor upstream `onnxruntime-ep-webgpu` (moving past preview D3D12 Agility SDK / Developer Mode requirements) and optional Windows ML `ExecutionProviderCatalog` discovery as future paths to unify the Windows base runtime on current `onnxruntime` once `onnxruntime-directml` (`1.24.4`, in sustained engineering) constrains plugin EP upgrades.
 
 ## 5. Expand Applio ONNX and embedder compatibility
 
