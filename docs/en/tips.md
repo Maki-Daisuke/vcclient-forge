@@ -40,6 +40,10 @@ In the left-hand monitor panel, compare **Conversion time** against **Chunk fram
 - For steady audio without dropouts, **Conversion time** should stay comfortably below **Chunk frames (seconds)** during continuous speech.
 - If **Conversion time** stays close to or exceeds **Chunk frames (seconds)**, the output buffer runs dry and audio crackles or cuts out. Increase **Chunk frames (seconds)**, switch to a faster **Preferred Device**, or try **FCPE** as the pitch estimator.
 
+### Pause Briefly to Clear Built-Up Delay
+
+If a brief GPU load spike or hiccup causes noticeable voice delay (visible as a rising **Output Buffer** in the left-hand monitor panel), stop speaking for a moment until **Output Buffer** flushes back down to `0.000 s`. Once input falls silent, Forge stops queuing new silent chunks so the backlog drains and latency recovers without restarting conversion. Keeping **Noise Gate** enabled helps silence register cleanly between phrases.
+
 ### Balance Chunk Frames and Extra Frames
 
 - **Chunk frames (seconds)** (slider `0.05`–`1` s; auto-adjusted during initial device selection): Controls how much audio is processed per step. Smaller values reduce latency but require faster inference.
