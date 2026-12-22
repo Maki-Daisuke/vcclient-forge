@@ -659,3 +659,359 @@ def test_boost_fcpe_conformer_glu_split_rewritten_for_directml(
         _dml_audio, dml_pf = dml_sess.run(None, feed)
         assert float(dml_pf.mean()) > 100.0
         np.testing.assert_allclose(dml_pf, cpu_pf, atol=5e-2, rtol=1e-3)
+
+
+@pytest.mark.parametrize(
+    ("provider", "expected"),
+    [
+        ("tensorrt_rtx", True),
+        ("cuda", False),
+        ("directml", False),
+        ("cpu", False),
+        ("openvino", False),
+        ("coreml", False),
+        ("webgpu", False),
+    ],
+)
+def test_should_use_boost_gpu_chain_only_for_tensorrt_rtx(provider: str, expected: bool) -> None:
+    dev = DeviceConfig(
+        id=1,
+        canonical_id=f"{provider}:0",
+        provider=provider,  # type: ignore[arg-type]
+        device_index=0,
+        device_type="CPU" if provider == "cpu" else "GPU",
+        name=provider,
+    )
+    assert rvc_boost.should_use_boost_gpu_chain(dev) is expected
+
+
+def _build_stft_test_model(*, window_source: str, onesided: int = 1, n_fft: int = 64, hop: int = 16) -> onnx.ModelProto:
+    from onnx import numpy_helper
+
+    hann = np.hanning(n_fft).astype(np.float64)
+    inits: list[onnx.TensorProto] = [helper.make_tensor("hop", TensorProto.INT64, [], [hop])]
+    nodes: list[onnx.NodeProto] = []
+    win_input = "win"
+    if window_source == "initializer":
+        inits.append(numpy_helper.from_array(hann.astype(np.float32), name="win"))
+    elif window_source == "constant_cast":
+        nodes.append(
+            helper.make_node(
+                "Constant",
+                [],
+                ["win_f64"],
+                name="win_const",
+                value=numpy_helper.from_array(hann, name="win_f64_t"),
+            )
+        )
+        nodes.append(helper.make_node("Cast", ["win_f64"], ["win"], name="win_cast", to=TensorProto.FLOAT))
+    elif window_source == "missing":
+        win_input = "runtime_win"
+    else:
+        raise AssertionError(f"Unexpected window_source: {window_source}")
+
+    inputs = [helper.make_tensor_value_info("sig", TensorProto.FLOAT, [1, "samples"])]
+    if window_source == "missing":
+        inputs.append(helper.make_tensor_value_info("runtime_win", TensorProto.FLOAT, [n_fft]))
+
+    nodes.append(helper.make_node("STFT", ["sig", "hop", win_input], ["spec"], name="test_stft", onesided=onesided))
+    graph = helper.make_graph(
+        nodes,
+        "stft_rewrite_test",
+        inputs,
+        [helper.make_tensor_value_info("spec", TensorProto.FLOAT, [1, "frames", n_fft // 2 + 1, 2])],
+        initializer=inits,
+    )
+    model = helper.make_model(graph, ir_version=8, opset_imports=[helper.make_opsetid("", 17)])
+    onnx.checker.check_model(model)
+    return model
+
+
+@pytest.mark.parametrize("window_source", ["initializer", "constant_cast"])
+def test_rewrite_stft_nodes_to_conv1d_matches_ort_stft(window_source: str) -> None:
+    model = _build_stft_test_model(window_source=window_source, n_fft=64, hop=16)
+    ref_bytes = model.SerializeToString()
+
+    rewritten = rvc_boost.rewrite_stft_nodes_to_conv1d(model.graph)
+    assert rewritten == 1
+    assert not any(n.op_type == "STFT" for n in model.graph.node)
+    onnx.checker.check_model(model)
+    if window_source == "constant_cast":
+        assert not any(n.op_type in ("Constant", "Cast") for n in model.graph.node)
+
+    rng = np.random.default_rng(19)
+    sig = rng.standard_normal((1, 320), dtype=np.float32)
+    ref_out = ort.InferenceSession(ref_bytes, providers=["CPUExecutionProvider"]).run(None, {"sig": sig})[0]
+    new_out = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"]).run(
+        None, {"sig": sig}
+    )[0]
+    assert new_out.shape == ref_out.shape
+    np.testing.assert_allclose(new_out, ref_out, atol=2e-5, rtol=1e-4)
+
+
+@pytest.mark.parametrize(
+    ("window_source", "onesided", "match"),
+    [
+        ("missing", 1, "unresolvable window"),
+        ("initializer", 0, "onesided=0"),
+    ],
+)
+def test_rewrite_stft_nodes_to_conv1d_rejects_unsupported_nodes(
+    window_source: str,
+    onesided: int,
+    match: str,
+) -> None:
+    model = _build_stft_test_model(window_source=window_source, onesided=onesided)
+    with pytest.raises(ValueError, match=match):
+        rvc_boost.rewrite_stft_nodes_to_conv1d(model.graph)
+
+
+def _build_stft_pitch_onnx(path: Path, *, estimator_type: str) -> Path:
+    """Build a minimal RMVPE/FCPE-compatible pitch estimator containing an `STFT` node."""
+    from onnx import numpy_helper
+
+    n_fft = 64
+    hop = 160
+    hann = np.hanning(n_fft).astype(np.float64)
+    inits = [
+        helper.make_tensor("hop", TensorProto.INT64, [], [hop]),
+        helper.make_tensor("f0_base", TensorProto.FLOAT, [], [200.0]),
+        helper.make_tensor("f0_scale", TensorProto.FLOAT, [], [400.0]),
+    ]
+    if estimator_type == "rmvpe":
+        in_info = [
+            helper.make_tensor_value_info("waveform", TensorProto.FLOAT, [1, "samples"]),
+            helper.make_tensor_value_info("threshold", TensorProto.FLOAT, [1]),
+        ]
+        out_info = [helper.make_tensor_value_info("pitchf", TensorProto.FLOAT, [1, "frames"])]
+        sig_in = "waveform"
+        out_name = "pitchf"
+        tail_nodes = [
+            helper.make_node("ReduceMean", ["mag"], ["frame_e"], name="rm_mag", axes=[2], keepdims=0),
+            helper.make_node("Mul", ["frame_e", "f0_scale"], ["scaled"], name="mul_s"),
+            helper.make_node("Add", ["scaled", "f0_base"], [out_name], name="add_b"),
+        ]
+    else:
+        in_info = [helper.make_tensor_value_info("audio", TensorProto.FLOAT, [1, "samples", 1])]
+        out_info = [helper.make_tensor_value_info("f0_hz", TensorProto.FLOAT, [1, "frames", 1])]
+        sig_in = "audio_2d"
+        out_name = "f0_hz"
+        inits.append(helper.make_tensor("shape_2d", TensorProto.INT64, [2], [1, -1]))
+        tail_nodes = [
+            helper.make_node("ReduceMean", ["mag"], ["frame_e"], name="rm_mag", axes=[2], keepdims=1),
+            helper.make_node("Mul", ["frame_e", "f0_scale"], ["scaled"], name="mul_s"),
+            helper.make_node("Add", ["scaled", "f0_base"], [out_name], name="add_b"),
+        ]
+
+    nodes: list[onnx.NodeProto] = []
+    if estimator_type == "fcpe":
+        nodes.append(helper.make_node("Reshape", ["audio", "shape_2d"], ["audio_2d"], name="in_2d"))
+    nodes.extend(
+        [
+            helper.make_node(
+                "Constant",
+                [],
+                ["win_f64"],
+                name="win_const",
+                value=numpy_helper.from_array(hann, name="win_f64_t"),
+            ),
+            helper.make_node("Cast", ["win_f64"], ["win_f32"], name="win_cast", to=TensorProto.FLOAT),
+            helper.make_node("STFT", [sig_in, "hop", "win_f32"], ["spec"], name="pitch_stft", onesided=1),
+            helper.make_node("Abs", ["spec"], ["spec_abs"], name="spec_abs_n"),
+            helper.make_node("ReduceMean", ["spec_abs"], ["mag"], name="rm_ri", axes=[3], keepdims=0),
+            *tail_nodes,
+        ]
+    )
+    graph = helper.make_graph(nodes, f"stft_{estimator_type}", in_info, out_info, initializer=inits)
+    model = helper.make_model(graph, ir_version=8, opset_imports=[helper.make_opsetid("", 17)])
+    onnx.checker.check_model(model)
+    onnx.save(model, str(path))
+    return path
+
+
+@pytest.mark.parametrize(
+    ("is_f0", "pitch_estimator_type"),
+    [
+        (True, "rmvpe"),
+        (True, "fcpe"),
+        (False, None),
+    ],
+)
+def test_boost_fused_cuda_graph_patch_bakes_plen_and_rewrites_stft(
+    synthetic_rvc_modules: MinimalRvcOnnxModels,
+    tmp_path: Path,
+    is_f0: bool,
+    pitch_estimator_type: str | None,
+) -> None:
+    from vcclient.device.rvc_trim_patch import calculate_rvc_trim_plan
+
+    rvc_path = _build_structured_rvc_for_boost(
+        tmp_path / f"cg_rvc_{'f0' if is_f0 else 'nof0'}.onnx", is_f0=is_f0, emb_channels=768
+    )
+    pitch_path = (
+        _build_stft_pitch_onnx(tmp_path / f"cg_{pitch_estimator_type}.onnx", estimator_type=pitch_estimator_type)
+        if is_f0 and pitch_estimator_type is not None
+        else None
+    )
+    trim_plan = calculate_rvc_trim_plan(0.08, 0.40, max_formant_shift=0.0)
+    stock_out = tmp_path / "fused_stock.onnx"
+    cg_out = tmp_path / "fused_cg.onnx"
+
+    up_s, samples_s = rvc_boost._build_boost_fused_file(
+        stock_out,
+        embedder_path=synthetic_rvc_modules.embedder,
+        embedder_output_name="unit12",
+        emb_channels=768,
+        pitch_path=pitch_path,
+        pitch_estimator_type=pitch_estimator_type,
+        rvc_path=rvc_path,
+        is_f0=is_f0,
+        convert_size=8480,
+        hop_frames=8,
+        extra_frame_sec=0.40,
+        trim_plan=trim_plan,
+        formant_shift=0.0,
+        apply_openvino_patch=False,
+        apply_cuda_graph_patch=False,
+    )
+    up_c, samples_c = rvc_boost._build_boost_fused_file(
+        cg_out,
+        embedder_path=synthetic_rvc_modules.embedder,
+        embedder_output_name="unit12",
+        emb_channels=768,
+        pitch_path=pitch_path,
+        pitch_estimator_type=pitch_estimator_type,
+        rvc_path=rvc_path,
+        is_f0=is_f0,
+        convert_size=8480,
+        hop_frames=8,
+        extra_frame_sec=0.40,
+        trim_plan=trim_plan,
+        formant_shift=0.0,
+        apply_openvino_patch=False,
+        apply_cuda_graph_patch=True,
+    )
+    assert (up_c, samples_c) == (up_s, samples_s)
+    onnx.checker.check_model(str(cg_out))
+    cg_model = onnx.load(str(cg_out))
+    assert "p_len" not in [inp.name for inp in cg_model.graph.input]
+    assert not any(n.op_type == "STFT" for n in cg_model.graph.node)
+
+    rng = np.random.default_rng(101)
+    audio = rng.uniform(-0.2, 0.2, (1, 8480)).astype(np.float32)
+    stock_feed: dict[str, np.ndarray] = {"audio": audio, "p_len": np.array([trim_plan.enc_frames], dtype=np.int64)}
+    cg_feed: dict[str, np.ndarray] = {"audio": audio}
+    if is_f0:
+        pf = np.zeros((1, up_c), dtype=np.float32)
+        ps = np.array([1.0], dtype=np.float32)
+        stock_feed["prev_pitchf"] = pf
+        stock_feed["pitch_scale"] = ps
+        cg_feed["prev_pitchf"] = pf
+        cg_feed["pitch_scale"] = ps
+
+    stock_res = ort.InferenceSession(str(stock_out), providers=["CPUExecutionProvider"]).run(None, stock_feed)
+    cg_res = ort.InferenceSession(str(cg_out), providers=["CPUExecutionProvider"]).run(None, cg_feed)
+    for actual, expected in zip(cg_res, stock_res):
+        np.testing.assert_allclose(actual, expected, atol=2e-4, rtol=1e-4)
+
+
+@pytest.mark.skipif(
+    "CUDAExecutionProvider" not in ort.get_available_providers(),
+    reason="CUDAExecutionProvider not available in current ONNX Runtime environment",
+)
+@pytest.mark.parametrize("is_f0", [True, False], ids=["f0_rmvpe_stft", "nof0"])
+def test_boost_fused_cuda_graph_end_to_end_pipeline_and_zero_alloc(
+    synthetic_rvc_modules: MinimalRvcOnnxModels,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    is_f0: bool,
+) -> None:
+    import tracemalloc
+
+    from vcclient.device import reload_device_catalog
+    from vcclient.voice_changer.module_manager import module_manager as mm_mod
+
+    monkeypatch.setattr(rvc_boost, "BoostOnnxCacheDir", tmp_path / "cuda_cg_cache")
+    if is_f0:
+        stft_rmvpe = _build_stft_pitch_onnx(tmp_path / "rmvpe_stft.onnx", estimator_type="rmvpe")
+        patched_modules = [
+            m.model_copy(update={"save_to": stft_rmvpe}) if m.id == "rmvpe_20231006.onnx" else m
+            for m in mm_mod.REGISTERED_MODULES
+        ]
+        monkeypatch.setattr(mm_mod, "REGISTERED_MODULES", patched_modules)
+        monkeypatch.setattr(mm_mod, "_status_initialized", False)
+
+    catalog = reload_device_catalog()
+    cuda_dev = next((d for d in catalog if d.provider == "cuda"), None)
+    if cuda_dev is None:
+        pytest.skip("No CUDA device detected in device catalog")
+
+    rvc_path = _build_structured_rvc_for_boost(
+        tmp_path / f"cuda_rvc_{'f0' if is_f0 else 'nof0'}.onnx", is_f0=is_f0, emb_channels=768
+    )
+    slot = RVCSlotInfo(
+        slot_index=0,
+        model_id="cuda_cg_eq",
+        voice_changer_type="RVC",
+        inferencer_type="onnxRVC" if is_f0 else "onnxRVCNono",
+        model_file=rvc_path,
+        is_f0=is_f0,
+        sample_rate=40000,
+        emb_channels=768,
+        chunk_sec=0.08,
+        pitch_estimator="rmvpe",
+        index_ratio=0.0,
+        formant_shift=0.0,
+    )
+    cpu_snap = [
+        SessionSnapshot(
+            model_id="cuda_cg_eq",
+            chunk_sec=0.08,
+            extra_frame_sec=0.40,
+            boost_mode=True,
+            noise_gate=-40.0,
+            pitch_shift=0,
+            index_ratio=0.0,
+            formant_shift=0.0,
+            pitch_estimator="rmvpe",
+        )
+    ]
+    cuda_snap = [cpu_snap[0].model_copy()]
+
+    cpu_pipe = RVCPipeline(slot, device=0, extra_frame_sec=0.40, snapshot_getter=lambda: cpu_snap[0])
+    cuda_pipe = RVCPipeline(slot, device=cuda_dev.id, extra_frame_sec=0.40, snapshot_getter=lambda: cuda_snap[0])
+
+    assert cuda_pipe._boost_fused_runner is not None
+    assert cuda_pipe._boost_fused_runner.cuda_graph_enabled is True
+    assert "CUDAExecutionProvider" in cuda_pipe.get_pipeline_info().inferencer_info.onnx_providers
+
+    rng = np.random.default_rng(77)
+    active = [rng.uniform(0.05, 0.3, 1280).astype(np.float32) for _ in range(6)]
+    silent = [np.zeros(1280, dtype=np.float32) for _ in range(3)]
+    resumed = [rng.uniform(0.05, 0.3, 1280).astype(np.float32) for _ in range(3)]
+
+    for idx, ch in enumerate(active + silent + resumed):
+        if idx == 3:
+            cpu_snap[0] = cpu_snap[0].model_copy(update={"pitch_shift": 5})
+            cuda_snap[0] = cuda_snap[0].model_copy(update={"pitch_shift": 5})
+        cpu_out = cpu_pipe.run(ch, real_crossfade_sec=0.03)
+        cuda_out = cuda_pipe.run(ch, real_crossfade_sec=0.03)
+        assert cuda_out.shape == cpu_out.shape
+        assert np.all(np.isfinite(cuda_out))
+        np.testing.assert_allclose(cuda_out, cpu_out, atol=5e-4, rtol=5e-4)
+
+    cuda_pipe.reset_buffers()
+    assert cuda_pipe.pitchf_buffer is None or not np.any(cuda_pipe.pitchf_buffer)
+
+    # Steady-state zero-alloc check after graph capture warmup (both ping-pong graph IDs).
+    steady_chunk = rng.uniform(0.05, 0.3, 1280).astype(np.float32)
+    for _ in range(4):
+        cuda_pipe.run(steady_chunk, real_crossfade_sec=0.03)
+    tracemalloc.start()
+    try:
+        for _ in range(6):
+            cuda_pipe.run(steady_chunk, real_crossfade_sec=0.03)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert peak < 2048, f"Expected CUDA Graph steady-state peak < 2048 B, got {peak} B"

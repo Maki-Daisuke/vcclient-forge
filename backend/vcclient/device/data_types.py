@@ -80,6 +80,7 @@ class DeviceConfig(BaseModel):
         model_format: str = "NeuralNetwork",
         require_static_shapes: bool = False,
         target_frames: int | None = None,
+        enable_cuda_graph: bool = False,
         **kwargs: Any,
     ) -> tuple[list[str], list[dict[str, Any]]]:
         """Resolve ONNX Runtime execution provider and options for this device descriptor."""
@@ -91,7 +92,7 @@ class DeviceConfig(BaseModel):
         if self.provider == "cuda":
             from .providers.cuda import resolve_cuda_device_provider
 
-            return resolve_cuda_device_provider(self)
+            return resolve_cuda_device_provider(self, enable_cuda_graph=enable_cuda_graph)
 
         if self.provider == "directml":
             from .providers.directml import resolve_dml_device_provider
@@ -241,6 +242,9 @@ class DeviceConfig(BaseModel):
                 flow_frames=trimmed_flow_frames,
                 upsample_rate=upsample_rate,
             )
+
+        if target_device.provider == "cuda" and patch_type == "rvc_boost_fused":
+            extra_resolve_kwargs["enable_cuda_graph"] = True
 
         # 2. Resolve provider options and configure session options
         providers_list, provider_options = target_device._resolve_provider(**extra_resolve_kwargs)

@@ -1,7 +1,7 @@
 ---
 type: decision
 title: "Boost Mode Architecture & Per-EP Dispatch Rationale"
-description: "Design rationale and benchmark measurements for Boost Mode (boost_mode: bool = False), covering GPU-resident OrtValue chaining on CUDA-family EPs, monolithic static-shape graph fusion on DirectML/CPU/OpenVINO GPU/CoreML/WebGPU, Tier-2 LRU caching, and UI/API constraints."
+description: "Design rationale and benchmark measurements for Boost Mode (boost_mode: bool = False), covering GPU-resident OrtValue chaining on TensorRT-RTX, monolithic static-shape graph fusion on CUDA (with CUDA Graph replay), DirectML, CPU, OpenVINO GPU, CoreML, and WebGPU, Tier-2 LRU caching, and UI/API constraints."
 tags: [boost-mode, onnxruntime, directml, tensorrt-rtx, cuda, cpu, graph-fusion, cache]
 timestamp: 2026-12-22T00:00:00Z
 ---
@@ -15,7 +15,8 @@ In Standard Mode (`boost_mode=False`), `RVCPipeline` executes three separate ONN
 A single optimization strategy does not fit every ONNX Runtime Execution Provider (EP):
 
 - On `DirectML` and `CPU`, fusing the stages into one static-shape graph eliminates inter-session dispatch and intermediate host copies (and removes multi-session spin contention on CPU).
-- On `NvTensorRTRTXExecutionProvider` and `CUDAExecutionProvider`, compiling a monolithic fused graph produces a large derived artifact (`~850 MB` for F0 models) with longer cold/warm session load times and prevents sharing compiled `ContentVec` / `RMVPE` engines across RVC model switches.
+- On `CUDAExecutionProvider`, fusing the stages with baked `p_len` and `STFT -> Conv1D` DFT rewriting places every node on GPU so `enable_cuda_graph=1` can capture and replay the entire pipeline in one graph launch (`gpu_graph_id` ping-pong for F0 models).
+- On `NvTensorRTRTXExecutionProvider`, compiling a monolithic fused graph produces a large derived artifact (`~850 MB` for F0 models) with longer cold/warm session load times and prevents sharing compiled `ContentVec` / `RMVPE` engines across RVC model switches.
 
 Boost Mode (`backend/vcclient/device/rvc_boost.py`) therefore dispatches per EP while preserving device-agnostic canonical FP32 `.onnx` models.
 
@@ -44,7 +45,7 @@ All measurements below ran on **Windows 11, AMD Ryzen 9 7950X (`16C/32T`), NVIDI
 Key observations from the prototype matrix:
 
 - **DirectML monolithic fusion**: ORT profiling showed 10–12 `DmlExecutionProvider` fused nodes with only RVC's three `Random*Like` ops on CPU (no CPU fallback in rolling F0 update or Mel quantization).
-- **Why `CUDAExecutionProvider` does not match `DirectML`'s monolithic-fusion gain**: The fused graph contains `1,031` (noF0) to `1,378` (F0+RMVPE) ONNX nodes. `DmlExecutionProvider` compiles them into `10–12` `DmlFusedNode` D3D12 command lists, whereas `CUDAExecutionProvider` (with `enable_cuda_graph` off because CUDA Graph rejects `RMVPE`, `FCPE`, and graphs containing CPU `Random*Like` ops) dispatches hundreds of individual CUDA kernels from the host per chunk, so fusing saves only Python session-boundary crossings. For NVIDIA GPUs, `NvTensorRTRTXExecutionProvider` handles whole-subgraph compilation.
+- **Why un-graphed `CUDAExecutionProvider` did not match `DirectML`'s monolithic-fusion gain**: The fused graph contains `1,031` (noF0) to `1,378` (F0+RMVPE) ONNX nodes. `DmlExecutionProvider` compiles them into `10–12` `DmlFusedNode` D3D12 command lists, whereas un-graphed `CUDAExecutionProvider` dispatches hundreds of individual CUDA kernels from the host per chunk, so fusing alone saved only Python session-boundary crossings. Baking `p_len` and rewriting `STFT` to `Conv1D` DFT removes the remaining CPU/Memcpy nodes and unlocks whole-pipeline `enable_cuda_graph=1` capture (see §3 below).
 - **CPU spinning**: On a single fused CPU session, switching `session.intra_op.allow_spinning` from `"0"` (`s0`) to `"1"` (`s1`) reduced F0 `p50` from `75.96` to `64.19 ms` because idle-pool spin contention between sequential sessions no longer exists.
 - **TensorRT-RTX compilation cost**: Monolithic F0 fusion produced an `850 MB` file (`16.76 s` cold compile, `14.76 s` warm load), whereas GPU-chaining only RVC compiled in `6.36 s` (`~110 MB` file) and reused shared `ContentVec` / `RMVPE` CUDA-Graph engines.
 - **Intra-chunk CPU-GPU Hybrid**: Running CPU RMVPE in parallel with TensorRT-RTX `ContentVec` was slower (`17.02` vs `10.79 ms` unpaced) because CPU RMVPE (`~13–14 ms`) exceeded GPU `ContentVec + RMVPE` (`~8.5 ms`).
@@ -65,10 +66,25 @@ Measured through unmodified `RVCPipeline(..., boost_mode=False|True)` (`10` warm
 | **CUDA** | F0 (`amitaro`, 1D) | `gpu_chain` | `25.65 / 28.64` (u)<br>`29.33 / 64.52` (p) | `23.81 / 30.72` (u)<br>`31.67 / 57.09` (p) | `0.02062 / 0.02056` |
 | **CUDA** | noF0 (`V2-AISO-SARASARA`, 3D) | `gpu_chain` | `13.80 / 33.50` (u)<br>`31.42 / 36.32` (p) | `13.44 / 20.07` (u)<br>`15.32 / 24.72` (p) | `0.02825 / 0.02858` |
 
+### CUDA Execution Provider (`cuda`) Whole-Pipeline CUDA Graph Measurements (RTX 4090 `P0`)
+
+Measured with `onnxruntime-gpu 1.32.0` and CUDA 13 runtime DLLs on RTX 4090 locked in `P0` (`2520 MHz` core / `10,501 MHz` VRAM), `chunk_sec = 0.08`, `extra_frame_sec = 0.40`, `jvs003.wav`, `p50 / p95 ms` (H2D + CUDA Graph replay + D2H):
+
+| Model | Prior un-graphed `gpu_chain` | Fused + CUDA Graph (`enable_cuda_graph=1`) | Notes |
+| --- | --- | --- | --- |
+| **noF0** (`V2-AISO-SARASARA`) | `13.44 / 20.07` (u) | **`5.457 / 6.074`** (u) | `1,075` nodes already on CUDA; baked `p_len` removed 2 `Memcpy` nodes |
+| **F0 + FCPE** (`amitaro`) | — | **`6.927 / 7.407`** (u) | `1,280/1,281` nodes on CUDA; 1 `STFT` rewritten to `Conv1D` DFT (`/model/If` constant-folded) |
+| **F0 + RMVPE** (`amitaro`, FP32) | `23.81 / 30.72` (u)<br>`31.67 / 57.09` (p) | **`9.475 / 10.240`** (u)<br>**`10.058 / 10.409`** (p) | `1,524/1,525` nodes on CUDA; 1 `STFT` rewritten to `Conv1D` DFT; FP16 ResU-Net variant gave `9.118 / 9.553 ms`, so FP32 is kept |
+
+- **Zero-alloc D2H**: Calling `cudaMemcpy(..., cudaMemcpyDeviceToHost)` via `cudart` (`get_cudart_memcpy_d2h()`) kept steady-state `tracemalloc` peak at `459 B` (vs `22,739 B` with `OrtValue.numpy()`).
+- **`STFT -> Conv1D` parity**: Single-window `jvs003.wav` F0 diff vs CPU `STFT` was `0.0 Hz` for both `RMVPE` and sanitized `FCPE` (resolving `Cast`-of-constant Hann windows in addition to initializers and `Constant` nodes).
+- **Random ops under CUDA Graph replay**: Captured graphs replay a fixed `Philox` random offset per `gpu_graph_id`, matching the existing behavior of `TensorRT-RTX` CUDA Graph replay.
+
 ### Unmeasured Hardware Targets
 
 Performance and runtime behavior have **not** been measured on:
 
+- NVIDIA Turing GPUs (`RTX 20` / `GTX 16`) under `CUDAExecutionProvider` Boost CUDA Graph
 - Intel OpenVINO GPU or NPU
 - Apple CoreML (Metal / ANE)
 - AMD Radeon or Intel Arc GPUs under DirectML
@@ -80,13 +96,13 @@ Performance and runtime behavior have **not** been measured on:
 
 Implemented in `backend/vcclient/device/rvc_boost.py` and wired into `RVCPipeline` (`backend/vcclient/voice_changer/voice_change_manager/vc_pipelines/rvc_pipeline.py`). Both runners pre-allocate host `IOBinding` buffers and stay below the `6,144 B` steady-state peak allocation budget verified by `backend/tests/test_hotpath_zero_alloc.py`.
 
-### CUDA-Family EPs (`tensorrt_rtx`, `cuda`) -> `BoostGpuChainRunner`
+### `TensorRT-RTX` (`tensorrt_rtx`) -> `BoostGpuChainRunner`
 
-- Selected by `should_use_boost_gpu_chain(device)`.
+- Selected by `should_use_boost_gpu_chain(device)` (`device.provider == "tensorrt_rtx"`).
 - Reuses shared `Embedder` and `PitchEstimator` sessions while keeping `Embedder` 50-fps outputs resident in a pre-allocated `"cuda"` `OrtValue`.
 - Builds a compact shape-specialized `rvc2x` graph (`_build_boost_rvc_2x_file`) that embeds `2x` feature upsampling, right-alignment or fixed formant warping (`FormantWarpSpec`), progressive context trimming (`RvcTrimPlan`), constant `sid = 0`, and a 1D `Reshape` output (`audio_out: float32[out_samples]`) so both 1D-output and 3D-output RVC exports share the same binding shape.
-- **Runtime `p_len` constraint on TensorRT-RTX**: Folding `p_len` into a constant initializer allows constant-folding of `sequence_mask` inside RVC TextEncoder's 4D relative Multi-Head Attention, which triggers a Myelin rank check (`MyelinCheckException: CHECK_GE(crds.size(), input_dims.size()) LHS: 3, RHS: 4`). Both `rvc2x` and fused graphs therefore retain `p_len` as a runtime `int64[1]` graph input.
-- Falls back to Standard Mode if either the `Embedder` or specialized `RVC` session falls off `NvTensorRTRTXExecutionProvider` / `CUDAExecutionProvider`.
+- **Runtime `p_len` constraint on TensorRT-RTX**: Folding `p_len` into a constant initializer allows constant-folding of `sequence_mask` inside RVC TextEncoder's 4D relative Multi-Head Attention, which triggers a Myelin rank check (`MyelinCheckException: CHECK_GE(crds.size(), input_dims.size()) LHS: 3, RHS: 4`). `rvc2x` and non-CUDA fused graphs therefore retain `p_len` as a runtime `int64[1]` graph input (`cuda` Boost fused graphs bake `rvc_p_len` to eliminate `Memcpy` nodes and pass CUDA Graph capture cleanly).
+- Falls back to Standard Mode if either the `Embedder` or specialized `RVC` session falls off `NvTensorRTRTXExecutionProvider`.
 - **`TensorRT-RTX` `RMVPE` optimization (`backend/vcclient/device/tensorrt_rtx_patch.py`)**: Isolated stage profiling of `modules/rmvpe/rmvpe_20231006.onnx` on RTX 4090 (`P0`, `2520 MHz` core / `10,501 MHz` VRAM, `onnxruntime_ep_nv_tensorrt_rtx 0.5.0`, `enable_cuda_graph="1"`, warm `p50`) identified two bottlenecks behind its `6.39 ms` (`4,960` samples) to `8.09 ms` (`10,080` samples) latency:
   1. **ResU-Net FP32 cost**: `STFT+Mel` (`0.130 / 0.185 ms`), static `BiGRU` (`0.301 / 0.521 ms`), and salience decode (`0.082 / 0.083 ms`) all ran faster on `TensorRT-RTX` than on `DirectML`, whereas the 5-stage FP32 `ResU-Net` took `4.908 / 5.121 ms` (vs `1.505 / 1.659 ms` on `DirectML`). Layer profiling showed the 79 fused `Conv`/`ConvTranspose` kernels dropped from `3.467 ms` (`43.9 us` avg) to `1.679 ms` (`21.3 us` avg) when converting only the float ResU-Net region between `/rmvpe/mel_extractor/Log_output_0` and the `GRU` input to `FLOAT16`.
   2. **Dynamic-shape `BiGRU` loop**: Under dynamic `nv_profile_*_shapes` (`min != max`), Myelin left `BiGRU` as an un-unrolled runtime loop (`6.804 ms` in isolation at `T=64`, vs `0.521 ms` static). Setting static `[1, rmvpe_samples]` shapes and omitting dynamic `nv_profile_*_shapes` (`patch_type="rmvpe_static"`) enables loop unrolling.
@@ -96,7 +112,7 @@ Implemented in `backend/vcclient/device/rvc_boost.py` and wired into `RVCPipelin
   - **Pitch agreement vs CPU FP32**: Across 3 JVS speakers (`jvs001`–`jvs003`, `4,992` frames dynamic / `2,496` frames static `4,960`), voiced/unvoiced agreement was `100.000%` with median pitch difference `0.0183–0.0196 cent` (mean `0.0340–0.0402 cent`, p99 `0.1880–0.1894 cent`).
   - **Tradeoff**: One-time base ONNX build (`~0.9–1.8 s`) and cold TensorRT-RTX engine compile (`~5.0–6.3 s` per distinct profile on first use, including each distinct 32-frame Boost RMVPE window length; subsequent reloads reuse `nv_runtime_cache_path`). Singing voices and additional speakers have not yet been evaluated.
 
-### Other EPs (`directml`, `cpu`, `openvino` GPU, `coreml`, `webgpu`) -> `BoostFusedRunner`
+### Other EPs (`cuda`, `directml`, `cpu`, `openvino` GPU, `coreml`, `webgpu`) -> `BoostFusedRunner`
 
 - Builds one static-shape FP32 ONNX graph (`_build_boost_fused_file`) containing:
   1. `Embedder` pruned to its selected output (dropping ContentVec layers 10–12 on 256-ch v1 models using `unit9`, e.g., `874 -> 675` nodes and `378.3 -> 293.2 MB`).
@@ -105,6 +121,7 @@ Implemented in `backend/vcclient/device/rvc_boost.py` and wired into `RVCPipelin
   4. Progressively trimmed `RVC` with `sid = 0` and 1D `audio_out: float32[out_samples]`.
 - Subgraph-aware `prune_dead_nodes()` and `prefix_graph()` preserve outer references captured inside control-flow `If` subgraphs (such as `fcpe.onnx`). `_normalize_reduce_axes_for_opset18()` promotes legacy `axes` attributes on `Reduce*` ops to `INT64` initializer inputs when merging opset-17 models with opset-18 graphs.
 - **DirectML static-shape FCPE `Split -> Slice` rewrite**: On `onnxruntime-directml 1.24.4`, fixing FCPE's input shape lets `ORT_ENABLE_BASIC` constant-fold `/model/If`, which exposes a DirectML graph-compiler bug in the 6 Conformer GLU `Conv -> Split(axis=1) -> Sigmoid -> Mul` blocks and collapses `f0_hz` to `0.0 Hz` on voiced frames (`RMVPE` and `noF0` models contain no such `Split` nodes). `rewrite_fcpe_splits_to_slices()` replaces those `Split` nodes with explicit `Slice` pairs along the same axis during fusion; verified on `minagi_v2_jp_200e_27200s` (`rinna_hubert_base-f.onnx` + `fcpe.onnx`, `extra=0.311 s`), restoring `f0_max_diff = 0.00020 Hz` and `spec_cos = 1.00000` vs. CPU at `5.92 ms` `p50` (`10` `DmlExecutionProvider` nodes + `3` RVC `Random*Like` CPU nodes).
+- **CUDA Graph capture & replay (`cuda`)**: For `device.provider == "cuda"`, `_build_boost_fused_file(..., apply_cuda_graph_patch=True)` bakes `rvc_p_len` as an `INT64[1]` initializer (removing `Memcpy` nodes) and calls `rewrite_stft_nodes_to_conv1d()` to replace onesided `STFT` nodes (resolving initializers, `Constant`, and `Cast`-of-constant windows such as RMVPE's Hann window) with constant float32 DFT `Conv` subgraphs computed in `float64`. `DeviceConfig.create_session()` enables `enable_cuda_graph=1` only when `patch_type == "rvc_boost_fused"`, keeping Standard Mode unchanged. `BoostFusedRunner` pre-allocates `"cuda"` `OrtValue` buffers and pre-binds `RunOptions` with `gpu_graph_id = "0" | "1"` (dual ping-pong graphs for F0 rolling `prev_pitchf -> next_pitchf`, single `"0"` graph for `noF0`), copying outputs to host buffers via `cudart` `cudaMemcpyDeviceToHost` (falling back to `OrtValue.numpy()` into pre-allocated buffers if `cudart` cannot be loaded). Captured graphs replay a fixed `Philox` random offset per graph ID for stochastic `Random*Like` nodes. If `CUDAExecutionProvider` is absent from the created session, `try_build_boost_fused_runner()` logs a warning and falls back to Standard Mode.
 - **No duplicate sessions**: `RVCPipeline` skips creating standalone `embedder`, `pitch_estimator`, and `rvc` sessions when `BoostFusedRunner` succeeds.
 - **Single-session CPU spinning**: `DeviceConfig._configure_session_options()` passes `allow_spinning=(patch_type == "rvc_boost_fused")` to `configure_cpu_session_options()`. Standard multi-session CPU execution keeps `allow_spinning="0"`.
 - **OpenVINO handling**: OpenVINO GPU pre-applies 4D `Resize` + `Clip` patches during fusion (`patch_rvc_model_for_openvino`, `patch_rmvpe_model_for_openvino`). OpenVINO NPU skips monolithic fusion because the RVC vocoder falls back to CPU.
@@ -117,7 +134,7 @@ Implemented in `backend/vcclient/device/rvc_boost.py` and wired into `RVCPipelin
 
 Cached derived graphs live under `<tempdir>/vcclient/boost_onnx_cache/` (`BoostOnnxCacheDir`):
 
-- Content-addressed SHA-256 keys (24 hex chars) include `kind`, `BOOST_RECIPE_VERSION` (`"v3"`), `ort.__version__`, provider/device type, source model fingerprints (size + mtime + content sample/hash), `embedder_out`, `emb_channels`, `convert_size`, `hop_frames`, `extra_frame_sec`, `trim_plan` (`enc_frames`, `flow_frames`, `dec_frames`), rounded `formant_shift`, and `ov_patch`.
+- Content-addressed SHA-256 keys (24 hex chars) include `kind`, `BOOST_RECIPE_VERSION` (`"v4"`), `ort.__version__`, provider/device type, source model fingerprints (size + mtime + content sample/hash), `embedder_out`, `emb_channels`, `convert_size`, `hop_frames`, `extra_frame_sec`, `trim_plan` (`enc_frames`, `flow_frames`, `dec_frames`), rounded `formant_shift`, `ov_patch`, and `cuda_cg`.
 - Writes go to a temporary `.tmp` file, pass `onnx.checker.check_model(str(tmp_path))`, and commit via `os.replace()`.
 - Strict LRU eviction keeps at most `BOOST_CACHE_MAX_ENTRIES = 2` derived `.onnx` files to bound temporary disk usage.
 - Static `[out_samples]` dimensions on `audio_out` allow cache hits to read `out_samples` directly from session metadata without re-probing.

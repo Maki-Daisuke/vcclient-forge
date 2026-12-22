@@ -90,23 +90,33 @@ def test_detect_nvidia_gpus_uses_cuda_ordinal_not_dxgi_adapter(
 
 
 @pytest.mark.parametrize(
-    ("available_providers", "device_index", "expected_providers", "expected_option_subset"),
+    ("available_providers", "device_index", "enable_cuda_graph", "expected_providers", "expected_option_subset"),
     [
         (
             ["CUDAExecutionProvider", "CPUExecutionProvider"],
             0,
+            False,
             ["CUDAExecutionProvider"],
             {"device_id": 0, "cudnn_conv1d_pad_to_nc1d": 1},
         ),
         (
             ["CUDAExecutionProvider", "CPUExecutionProvider"],
             1,
+            False,
             ["CUDAExecutionProvider"],
             {"device_id": 1, "cudnn_conv1d_pad_to_nc1d": 1},
         ),
         (
+            ["CUDAExecutionProvider", "CPUExecutionProvider"],
+            0,
+            True,
+            ["CUDAExecutionProvider"],
+            {"device_id": 0, "cudnn_conv1d_pad_to_nc1d": 1, "enable_cuda_graph": 1},
+        ),
+        (
             ["CPUExecutionProvider"],
             0,
+            True,
             ["CPUExecutionProvider"],
             None,
         ),
@@ -116,6 +126,7 @@ def test_resolve_cuda_device_provider_options(
     monkeypatch: pytest.MonkeyPatch,
     available_providers: list[str],
     device_index: int,
+    enable_cuda_graph: bool,
     expected_providers: list[str],
     expected_option_subset: dict[str, int] | None,
 ):
@@ -129,9 +140,53 @@ def test_resolve_cuda_device_provider_options(
         name="NVIDIA GPU",
     )
 
-    providers, opts = resolve_cuda_device_provider(dev)
+    providers, opts = resolve_cuda_device_provider(dev, enable_cuda_graph=enable_cuda_graph)
     assert providers == expected_providers
     if expected_option_subset is None:
         assert opts == [{}]
     else:
         assert opts == [expected_option_subset]
+
+
+@pytest.mark.parametrize(
+    ("patch_type", "expected_cuda_graph"),
+    [
+        (None, False),
+        ("rvc", False),
+        ("rvc_boost_2x", False),
+        ("rvc_boost_fused", True),
+    ],
+)
+def test_cuda_create_session_enables_cuda_graph_only_for_boost_fused(
+    monkeypatch: pytest.MonkeyPatch,
+    patch_type: str | None,
+    expected_cuda_graph: bool,
+):
+    from unittest.mock import MagicMock
+
+    seen_flags: list[bool] = []
+    monkeypatch.setattr(ort, "get_available_providers", lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"])
+
+    def _spy_resolve(dev: DeviceConfig, *, enable_cuda_graph: bool = False):
+        seen_flags.append(enable_cuda_graph)
+        opts = {"device_id": dev.device_index, "cudnn_conv1d_pad_to_nc1d": 1}
+        if enable_cuda_graph:
+            opts["enable_cuda_graph"] = 1
+        return ["CUDAExecutionProvider"], [opts]
+
+    fake_session = MagicMock()
+    fake_session.get_providers.return_value = ["CUDAExecutionProvider"]
+    monkeypatch.setattr(cuda_module, "resolve_cuda_device_provider", _spy_resolve)
+    monkeypatch.setattr(ort, "InferenceSession", lambda *_args, **_kwargs: fake_session)
+
+    dev = DeviceConfig(
+        id=1,
+        canonical_id="cuda:0",
+        provider="cuda",
+        device_index=0,
+        device_type="GPU",
+        name="[CUDA] NVIDIA RTX 4090",
+    )
+    _sess, _provs, opts = dev.create_session(b"dummy", patch_type=patch_type)
+    assert seen_flags == [expected_cuda_graph]
+    assert ("enable_cuda_graph" in opts[0]) is expected_cuda_graph

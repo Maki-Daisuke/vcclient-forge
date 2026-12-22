@@ -1,9 +1,10 @@
 """Boost Mode ONNX graph builders, Tier-2 LRU cache, and zero-allocation inference runners.
 
 Provides two EP-appropriate execution paths while keeping canonical `.onnx` assets device-agnostic:
-- GPU-resident `OrtValue` chaining (`BoostGpuChainRunner`) for `tensorrt_rtx` and `cuda`, reusing
-  shared `Embedder` and `PitchEstimator` sessions with a compact shape-specialized Boost RVC graph.
-- Monolithic static-shape graph fusion (`BoostFusedRunner`) for `directml`, `cpu`, `openvino` GPU,
+- GPU-resident `OrtValue` chaining (`BoostGpuChainRunner`) for `tensorrt_rtx`, reusing shared
+  `Embedder` and `PitchEstimator` sessions with a compact shape-specialized Boost RVC graph.
+- Monolithic static-shape graph fusion (`BoostFusedRunner`) for `cuda` (with CUDA Graph capture
+  and replay via `STFT -> Conv1D` rewrite and baked `p_len`), `directml`, `cpu`, `openvino` GPU,
   `coreml`, `webgpu`, and CPU fallback, fusing embedder, pitch estimation, rolling F0 update,
   optional fixed formant warping, Mel quantization, and progressively trimmed RVC into one session.
 """
@@ -34,7 +35,7 @@ from .rvc_trim_patch import RvcTrimPlan, patch_rvc_model_for_progressive_trim
 
 BoostOnnxCacheDir = Path(tempfile.gettempdir()) / "vcclient" / "boost_onnx_cache"
 BOOST_CACHE_MAX_ENTRIES = 2
-BOOST_RECIPE_VERSION = "v3"
+BOOST_RECIPE_VERSION = "v4"
 
 _RMVPE_HOP_SAMPLES = 160
 _RMVPE_BLOCK_FRAMES = 32
@@ -707,6 +708,166 @@ def rewrite_fcpe_splits_to_slices(graph: onnx.GraphProto) -> int:
     return rewritten
 
 
+def _resolve_graph_constants(graph: onnx.GraphProto) -> dict[str, np.ndarray]:
+    """Resolve constant tensors defined by initializers, `Constant` nodes, and `Cast`-of-constant chains."""
+    constants: dict[str, np.ndarray] = {
+        init.name: numpy_helper.to_array(init) for init in graph.initializer if init.name
+    }
+    for node in graph.node:
+        if node.op_type != "Constant" or len(node.output) != 1 or not node.output[0]:
+            continue
+        out_name = node.output[0]
+        for attr in node.attribute:
+            if attr.name == "value" and attr.HasField("t"):
+                constants[out_name] = numpy_helper.to_array(attr.t)
+                break
+            if attr.name == "value_int":
+                constants[out_name] = np.array(attr.i, dtype=np.int64)
+                break
+            if attr.name == "value_ints":
+                constants[out_name] = np.array(list(attr.ints), dtype=np.int64)
+                break
+            if attr.name == "value_float":
+                constants[out_name] = np.array(attr.f, dtype=np.float32)
+                break
+            if attr.name == "value_floats":
+                constants[out_name] = np.array(list(attr.floats), dtype=np.float32)
+                break
+
+    changed = True
+    while changed:
+        changed = False
+        for node in graph.node:
+            if node.op_type != "Cast" or len(node.output) != 1 or len(node.input) < 1:
+                continue
+            out_name = node.output[0]
+            inp_name = node.input[0]
+            if not out_name or out_name in constants or inp_name not in constants:
+                continue
+            to_attr = next((attr for attr in node.attribute if attr.name == "to"), None)
+            if to_attr is None:
+                continue
+            np_dtype = helper.tensor_dtype_to_np_dtype(int(to_attr.i))
+            constants[out_name] = np.asarray(constants[inp_name]).astype(np_dtype)
+            changed = True
+    return constants
+
+
+def rewrite_stft_nodes_to_conv1d(graph: onnx.GraphProto) -> int:
+    """Rewrite onesided `STFT` nodes with constant parameters into CUDA-friendly `Conv` DFT graphs.
+
+    ONNX Runtime's `CUDAExecutionProvider` places `STFT` on CPU, which blocks whole-graph CUDA Graph
+    capture (`enable_cuda_graph=1`). Replacing each onesided `STFT` with a constant float32 DFT
+    1D convolution kernel (computed in float64) keeps the entire fused graph on GPU.
+    """
+    stft_nodes = [node for node in graph.node if node.op_type == "STFT"]
+    if not stft_nodes:
+        return 0
+
+    constants = _resolve_graph_constants(graph)
+    new_nodes: list[onnx.NodeProto] = []
+    rewritten = 0
+
+    for idx, node in enumerate(graph.node):
+        if node.op_type != "STFT":
+            new_nodes.append(node)
+            continue
+
+        onesided = 1
+        for attr in node.attribute:
+            if attr.name == "onesided":
+                onesided = int(attr.i)
+                break
+        if onesided != 1:
+            raise ValueError(f"STFT node {node.name!r} uses onesided={onesided}; only onesided=1 is supported.")
+
+        if len(node.input) < 2 or not node.input[1] or node.input[1] not in constants:
+            raise ValueError(f"STFT node {node.name!r} has unresolvable frame_step input.")
+        hop = int(np.asarray(constants[node.input[1]]).reshape(-1)[0])
+        if hop <= 0:
+            raise ValueError(f"STFT node {node.name!r} has non-positive frame_step={hop}.")
+
+        win_name = node.input[2] if len(node.input) >= 3 else ""
+        len_name = node.input[3] if len(node.input) >= 4 else ""
+
+        win: np.ndarray | None = None
+        if win_name:
+            if win_name not in constants:
+                raise ValueError(f"STFT node {node.name!r} has unresolvable window input {win_name!r}.")
+            win = np.asarray(constants[win_name], dtype=np.float64).reshape(-1)
+
+        n_fft: int | None = None
+        if len_name:
+            if len_name not in constants:
+                raise ValueError(f"STFT node {node.name!r} has unresolvable frame_length input {len_name!r}.")
+            n_fft = int(np.asarray(constants[len_name]).reshape(-1)[0])
+            if n_fft <= 0:
+                raise ValueError(f"STFT node {node.name!r} has non-positive frame_length={n_fft}.")
+
+        if win is None and n_fft is None:
+            raise ValueError(f"STFT node {node.name!r} specifies neither window nor frame_length.")
+        if win is None:
+            assert n_fft is not None
+            win = np.ones((n_fft,), dtype=np.float64)
+        elif n_fft is None:
+            n_fft = int(win.shape[0])
+        elif win.shape[0] != n_fft:
+            raise ValueError(
+                f"STFT node {node.name!r} window length ({win.shape[0]}) does not match frame_length ({n_fft})."
+            )
+
+        n_freq = n_fft // 2 + 1
+        n_idx = np.arange(n_fft, dtype=np.float64)[np.newaxis, :]
+        k_idx = np.arange(n_freq, dtype=np.float64)[:, np.newaxis]
+        angles = (2.0 * math.pi / n_fft) * k_idx * n_idx
+        kernel = np.empty((n_freq, 2, n_fft), dtype=np.float32)
+        kernel[:, 0, :] = (np.cos(angles) * win[np.newaxis, :]).astype(np.float32)
+        kernel[:, 1, :] = (-np.sin(angles) * win[np.newaxis, :]).astype(np.float32)
+        kernel = kernel.reshape(2 * n_freq, 1, n_fft)
+
+        prefix = f"__stft_dft_{idx}"
+        in_shape_name = f"{prefix}_in_shape"
+        weight_name = f"{prefix}_weight"
+        out_shape_name = f"{prefix}_out_shape"
+        reshaped_in = f"{prefix}_sig"
+        conv_out = f"{prefix}_conv"
+        trans_out = f"{prefix}_trans"
+
+        graph.initializer.extend(
+            [
+                helper.make_tensor(in_shape_name, TensorProto.INT64, [3], [1, 1, -1]),
+                numpy_helper.from_array(kernel, name=weight_name),
+                helper.make_tensor(out_shape_name, TensorProto.INT64, [4], [1, -1, n_freq, 2]),
+            ]
+        )
+        base_name = node.name or f"stft_{idx}"
+        new_nodes.extend(
+            [
+                helper.make_node(
+                    "Reshape", [node.input[0], in_shape_name], [reshaped_in], name=f"{base_name}_in_reshape"
+                ),
+                helper.make_node(
+                    "Conv",
+                    [reshaped_in, weight_name],
+                    [conv_out],
+                    name=f"{base_name}_dft_conv",
+                    strides=[hop],
+                ),
+                helper.make_node("Transpose", [conv_out], [trans_out], name=f"{base_name}_transpose", perm=[0, 2, 1]),
+                helper.make_node(
+                    "Reshape", [trans_out, out_shape_name], [node.output[0]], name=f"{base_name}_out_reshape"
+                ),
+            ]
+        )
+        rewritten += 1
+
+    if rewritten > 0:
+        del graph.node[:]
+        graph.node.extend(new_nodes)
+        prune_dead_nodes(graph)
+    return rewritten
+
+
 def _load_trimmed_rvc_model(
     rvc_path: Path,
     trim_plan: RvcTrimPlan,
@@ -841,6 +1002,7 @@ def _build_boost_fused_file(
     trim_plan: RvcTrimPlan,
     formant_shift: float,
     apply_openvino_patch: bool,
+    apply_cuda_graph_patch: bool = False,
 ) -> tuple[int, int]:
     """Build a single static-shape fused FP32 ONNX model at `out_path`.
 
@@ -877,8 +1039,11 @@ def _build_boost_fused_file(
     inits: list[onnx.TensorProto] = list(emb_model.graph.initializer) + list(rvc_model.graph.initializer)
     inputs: list[onnx.ValueInfoProto] = [
         helper.make_tensor_value_info("audio", TensorProto.FLOAT, [1, convert_size]),
-        helper.make_tensor_value_info("p_len", TensorProto.INT64, [1]),
     ]
+    if apply_cuda_graph_patch:
+        inits.append(helper.make_tensor("rvc_p_len", TensorProto.INT64, [1], [enc_frames]))
+    else:
+        inputs.append(helper.make_tensor_value_info("p_len", TensorProto.INT64, [1]))
     inits.append(helper.make_tensor("rvc_sid", TensorProto.INT64, [1], [0]))
 
     for node in emb_model.graph.node:
@@ -955,6 +1120,14 @@ def _build_boost_fused_file(
                 logger.info(
                     "Rewrote %d FCPE Split node(s) to Slice for DirectML static-shape compatibility.",
                     rewritten_splits,
+                )
+        if apply_cuda_graph_patch:
+            rewritten_stft = rewrite_stft_nodes_to_conv1d(pitch_model.graph)
+            if rewritten_stft > 0:
+                logger.info(
+                    "Rewrote %d %s STFT node(s) to Conv1D DFT for CUDA Graph capture compatibility.",
+                    rewritten_stft,
+                    pitch_estimator_type.upper(),
                 )
 
         max_opset = max(max_opset, _model_default_opset(pitch_model))
@@ -1198,10 +1371,11 @@ def _build_boost_fused_file(
         )
         outputs.append(helper.make_tensor_value_info("next_pitchf", TensorProto.FLOAT, [1, up_frames]))
 
-    for node in rvc_model.graph.node:
-        for i, val in enumerate(node.input):
-            if val == "rvc_p_len":
-                node.input[i] = "p_len"
+    if not apply_cuda_graph_patch:
+        for node in rvc_model.graph.node:
+            for i, val in enumerate(node.input):
+                if val == "rvc_p_len":
+                    node.input[i] = "p_len"
     nodes.extend(rvc_model.graph.node)
 
     out_samples = _probe_rvc_out_samples(
@@ -1224,7 +1398,7 @@ def _build_boost_fused_file(
 
 
 class BoostFusedRunner:
-    """Single-session static-shape Boost runner with double-buffered host `IOBinding`."""
+    """Single-session static-shape Boost runner with host double-buffering or CUDA Graph replay."""
 
     def __init__(
         self,
@@ -1238,6 +1412,8 @@ class BoostFusedRunner:
         up_frames: int,
         out_samples: int,
         is_f0: bool,
+        cuda_graph_enabled: bool = False,
+        device_index: int = 0,
     ) -> None:
         self.onnx_session = session
         self.candidate_onnx_providers = providers_list
@@ -1248,6 +1424,8 @@ class BoostFusedRunner:
         self.up_frames = up_frames
         self.out_samples = out_samples
         self.is_f0 = is_f0
+        self.cuda_graph_enabled = cuda_graph_enabled
+        self._device_index = device_index
 
         self._audio_buf = np.empty((1, convert_size), dtype=np.float32)
         self._p_len_buf = np.array([enc_frames], dtype=np.int64)
@@ -1256,28 +1434,89 @@ class BoostFusedRunner:
             np.empty((out_samples,), dtype=np.float32),
             np.empty((out_samples,), dtype=np.float32),
         )
-        self._ov_out = (
-            ort.OrtValue.ortvalue_from_numpy(self._out_bufs[0]),
-            ort.OrtValue.ortvalue_from_numpy(self._out_bufs[1]),
-        )
-        self._io_bindings = (session.io_binding(), session.io_binding())
-        self._io_bindings[0].bind_ortvalue_output("audio_out", self._ov_out[0])
-        self._io_bindings[1].bind_ortvalue_output("audio_out", self._ov_out[1])
-
         self._pitchf_bufs: tuple[np.ndarray, np.ndarray] | None = None
-        self._ov_pitchf: tuple[ort.OrtValue, ort.OrtValue] | None = None
         if is_f0:
-            pf0 = np.zeros((1, up_frames), dtype=np.float32)
-            pf1 = np.zeros((1, up_frames), dtype=np.float32)
-            self._pitchf_bufs = (pf0, pf1)
-            self._ov_pitchf = (
-                ort.OrtValue.ortvalue_from_numpy(pf0),
-                ort.OrtValue.ortvalue_from_numpy(pf1),
+            self._pitchf_bufs = (
+                np.zeros((1, up_frames), dtype=np.float32),
+                np.zeros((1, up_frames), dtype=np.float32),
             )
-            self._io_bindings[0].bind_ortvalue_output("next_pitchf", self._ov_pitchf[1])
-            self._io_bindings[1].bind_ortvalue_output("next_pitchf", self._ov_pitchf[0])
+
+        self._cuda_memcpy_d2h: Callable[[int, int, int], None] | None = None
+        self._gpu_audio: ort.OrtValue | None = None
+        self._gpu_out: ort.OrtValue | None = None
+        self._gpu_pitch_scale: ort.OrtValue | None = None
+        self._gpu_pitchf: tuple[ort.OrtValue, ort.OrtValue] | None = None
+        self._run_options: tuple[ort.RunOptions, ort.RunOptions] | None = None
+        self._last_pitch_shift: int = 0
+        self._ov_out: tuple[ort.OrtValue, ort.OrtValue] | None = None
+        self._ov_pitchf: tuple[ort.OrtValue, ort.OrtValue] | None = None
+
+        if cuda_graph_enabled:
+            from .providers.cuda import get_cudart_memcpy_d2h
+
+            self._cuda_memcpy_d2h = get_cudart_memcpy_d2h()
+            self._gpu_audio = ort.OrtValue.ortvalue_from_shape_and_type(
+                [1, convert_size], np.float32, "cuda", device_index
+            )
+            self._gpu_out = ort.OrtValue.ortvalue_from_shape_and_type([out_samples], np.float32, "cuda", device_index)
+            ro0 = ort.RunOptions()
+            ro0.add_run_config_entry("gpu_graph_id", "0")
+            if is_f0:
+                assert self._pitchf_bufs is not None
+                self._gpu_pitch_scale = ort.OrtValue.ortvalue_from_shape_and_type([1], np.float32, "cuda", device_index)
+                self._gpu_pitch_scale.update_inplace(self._pitch_scale_buf)
+                pf_gpu0 = ort.OrtValue.ortvalue_from_shape_and_type([1, up_frames], np.float32, "cuda", device_index)
+                pf_gpu1 = ort.OrtValue.ortvalue_from_shape_and_type([1, up_frames], np.float32, "cuda", device_index)
+                pf_gpu0.update_inplace(self._pitchf_bufs[0])
+                pf_gpu1.update_inplace(self._pitchf_bufs[1])
+                self._gpu_pitchf = (pf_gpu0, pf_gpu1)
+                ro1 = ort.RunOptions()
+                ro1.add_run_config_entry("gpu_graph_id", "1")
+                self._run_options = (ro0, ro1)
+                io0 = session.io_binding()
+                io0.bind_ortvalue_input("audio", self._gpu_audio)
+                io0.bind_ortvalue_input("prev_pitchf", pf_gpu0)
+                io0.bind_ortvalue_input("pitch_scale", self._gpu_pitch_scale)
+                io0.bind_ortvalue_output("audio_out", self._gpu_out)
+                io0.bind_ortvalue_output("next_pitchf", pf_gpu1)
+                io1 = session.io_binding()
+                io1.bind_ortvalue_input("audio", self._gpu_audio)
+                io1.bind_ortvalue_input("prev_pitchf", pf_gpu1)
+                io1.bind_ortvalue_input("pitch_scale", self._gpu_pitch_scale)
+                io1.bind_ortvalue_output("audio_out", self._gpu_out)
+                io1.bind_ortvalue_output("next_pitchf", pf_gpu0)
+                self._io_bindings = (io0, io1)
+            else:
+                self._run_options = (ro0, ro0)
+                io0 = session.io_binding()
+                io0.bind_ortvalue_input("audio", self._gpu_audio)
+                io0.bind_ortvalue_output("audio_out", self._gpu_out)
+                self._io_bindings = (io0, io0)
+        else:
+            self._ov_out = (
+                ort.OrtValue.ortvalue_from_numpy(self._out_bufs[0]),
+                ort.OrtValue.ortvalue_from_numpy(self._out_bufs[1]),
+            )
+            self._io_bindings = (session.io_binding(), session.io_binding())
+            self._io_bindings[0].bind_ortvalue_output("audio_out", self._ov_out[0])
+            self._io_bindings[1].bind_ortvalue_output("audio_out", self._ov_out[1])
+
+            if is_f0:
+                assert self._pitchf_bufs is not None
+                self._ov_pitchf = (
+                    ort.OrtValue.ortvalue_from_numpy(self._pitchf_bufs[0]),
+                    ort.OrtValue.ortvalue_from_numpy(self._pitchf_bufs[1]),
+                )
+                self._io_bindings[0].bind_ortvalue_output("next_pitchf", self._ov_pitchf[1])
+                self._io_bindings[1].bind_ortvalue_output("next_pitchf", self._ov_pitchf[0])
 
         self._slot = 0
+
+    def _copy_d2h(self, gpu_ov: ort.OrtValue, dst_buf: np.ndarray) -> None:
+        if self._cuda_memcpy_d2h is not None:
+            self._cuda_memcpy_d2h(int(dst_buf.ctypes.data), int(gpu_ov.data_ptr()), int(dst_buf.nbytes))
+        else:
+            np.copyto(dst_buf, gpu_ov.numpy())
 
     @property
     def pitchf_buffer(self) -> np.ndarray | None:
@@ -1290,6 +1529,9 @@ class BoostFusedRunner:
         if self._pitchf_bufs is not None:
             self._pitchf_bufs[0].fill(0.0)
             self._pitchf_bufs[1].fill(0.0)
+            if self._gpu_pitchf is not None:
+                self._gpu_pitchf[0].update_inplace(self._pitchf_bufs[0])
+                self._gpu_pitchf[1].update_inplace(self._pitchf_bufs[1])
 
     def advance_pitch_history_silence(self, hop_frames: int) -> None:
         if self._pitchf_bufs is None or hop_frames <= 0:
@@ -1297,6 +1539,8 @@ class BoostFusedRunner:
         buf_len = self._pitchf_bufs[0].shape[1]
         if hop_frames >= buf_len:
             self._pitchf_bufs[self._slot].fill(0.0)
+            if self._gpu_pitchf is not None:
+                self._gpu_pitchf[self._slot].update_inplace(self._pitchf_bufs[self._slot])
             return
         src = self._pitchf_bufs[self._slot]
         next_slot = self._slot ^ 1
@@ -1305,6 +1549,8 @@ class BoostFusedRunner:
         np.copyto(dst[0, :keep], src[0, hop_frames:])
         dst[0, keep:].fill(0.0)
         self._slot = next_slot
+        if self._gpu_pitchf is not None:
+            self._gpu_pitchf[next_slot].update_inplace(dst)
 
     def run(self, audio_1d: np.ndarray, pitch_shift: int) -> np.ndarray:
         if audio_1d.dtype == np.float32 and audio_1d.flags.c_contiguous and audio_1d.shape[0] == self.convert_size:
@@ -1316,6 +1562,23 @@ class BoostFusedRunner:
         slot = self._slot
         io = self._io_bindings[slot]
         out_buf = self._out_bufs[slot]
+        if self.cuda_graph_enabled:
+            assert self._gpu_audio is not None and self._gpu_out is not None and self._run_options is not None
+            self._gpu_audio.update_inplace(audio_2d)
+            if self._gpu_pitch_scale is not None and pitch_shift != self._last_pitch_shift:
+                self._pitch_scale_buf[0] = 1.0 if pitch_shift == 0 else float(2.0 ** (pitch_shift / 12.0))
+                self._gpu_pitch_scale.update_inplace(self._pitch_scale_buf)
+                self._last_pitch_shift = pitch_shift
+
+            self.onnx_session.run_with_iobinding(io, self._run_options[slot])
+            io.synchronize_outputs()
+            self._copy_d2h(self._gpu_out, out_buf)
+            next_slot = slot ^ 1
+            if self._gpu_pitchf is not None and self._pitchf_bufs is not None:
+                self._copy_d2h(self._gpu_pitchf[next_slot], self._pitchf_bufs[next_slot])
+            self._slot = next_slot
+            return out_buf
+
         io.clear_binding_inputs()
         io.bind_cpu_input("audio", audio_2d)
         io.bind_cpu_input("p_len", self._p_len_buf)
@@ -1331,7 +1594,7 @@ class BoostFusedRunner:
 
 
 class BoostGpuChainRunner:
-    """Device-resident `OrtValue` chaining runner for `tensorrt_rtx` and `cuda`."""
+    """Device-resident `OrtValue` chaining runner for `tensorrt_rtx`."""
 
     def __init__(
         self,
@@ -1418,8 +1681,8 @@ class BoostGpuChainRunner:
 
 
 def should_use_boost_gpu_chain(device: DeviceConfig) -> bool:
-    """Return True for CUDA-family EPs where shared sessions + device-resident `OrtValue` chaining win."""
-    return device.provider in ("tensorrt_rtx", "cuda")
+    """Return True for `tensorrt_rtx` where shared sessions + device-resident `OrtValue` chaining win."""
+    return device.provider == "tensorrt_rtx"
 
 
 def try_build_boost_fused_runner(
@@ -1450,6 +1713,7 @@ def try_build_boost_fused_runner(
         return None
 
     apply_ov = device.provider == "openvino"
+    apply_cuda_cg = device.provider == "cuda"
     formant_key = round(float(formant_shift), 4) if (is_f0 and abs(formant_shift) >= 1e-6) else 0.0
     key_payload: dict[str, Any] = {
         "kind": "fused",
@@ -1472,6 +1736,7 @@ def try_build_boost_fused_runner(
         "dec_frames": trim_plan.dec_frames,
         "formant_shift": formant_key,
         "ov_patch": apply_ov,
+        "cuda_cg": apply_cuda_cg,
     }
 
     build_meta: dict[str, int] = {}
@@ -1492,6 +1757,7 @@ def try_build_boost_fused_runner(
             trim_plan=trim_plan,
             formant_shift=formant_key,
             apply_openvino_patch=apply_ov,
+            apply_cuda_graph_patch=apply_cuda_cg,
         )
         build_meta["up_frames"] = up_frames
         build_meta["out_samples"] = out_samples
@@ -1505,6 +1771,12 @@ def try_build_boost_fused_runner(
         upsample_rate=upsample_rate,
         trim_plan=trim_plan,
     )
+    if apply_cuda_cg and "CUDAExecutionProvider" not in session.get_providers():
+        logger.warning(
+            "Boost fused session fell back off CUDAExecutionProvider (%s); disabling CUDA Graph fused runner.",
+            session.get_providers(),
+        )
+        return None
 
     out_shape = session.get_outputs()[0].shape
     out_samples = (
@@ -1549,6 +1821,8 @@ def try_build_boost_fused_runner(
         up_frames=up_frames,
         out_samples=out_samples,
         is_f0=is_f0,
+        cuda_graph_enabled=apply_cuda_cg,
+        device_index=device.device_index,
     )
 
 
@@ -1676,6 +1950,7 @@ __all__ = [
     "prune_dead_nodes",
     "resolve_or_build_cached_onnx",
     "rewrite_fcpe_splits_to_slices",
+    "rewrite_stft_nodes_to_conv1d",
     "should_use_boost_gpu_chain",
     "try_build_boost_fused_runner",
     "try_build_boost_gpu_chain_runner",
