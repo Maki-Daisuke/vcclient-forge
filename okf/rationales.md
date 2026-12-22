@@ -131,3 +131,10 @@ ONNX Runtime ignores threading keys inside `CPUExecutionProvider` `provider_opti
 
 - Details:
   - [CPU Execution Provider SessionOptions & Threading Rationale](./cpu-session-options-and-threading-rationale.md)
+
+### Why Forge aligns RMVPE inputs to 32 frames and caps Extra context at 2.0 seconds
+
+RMVPE's 5-stage U-Net produces non-monotonic pitch and voicing errors when input lengths are not aligned to 32 centered STFT mel frames (`160 * (32 * n - 1)` samples at 16 kHz). Aligning inputs makes causal F0 error decrease monotonically, converging around `effective Extra ≈ 1.75–2.0 s` (`0.0339–0.0226 cents` mean diff and `0.000%` voicing mismatch at `chunk = 0.1 s` vs. a causal `Extra ≈ 5 s` reference). Forge tracks `extra_frame_sec` rather than clamping RMVPE to a minimal `310 ms` block (which leaves `p99 = 28.85 cents`, `max = 96.85 cents`, and `1.048%` voicing mismatch) while using rolling raw-Hz F0 history to fill the `0–31` oldest Extra frames trimmed by alignment. Capping `extra_frame_sec` at `2.0 s` (down from legacy `10 s`) keeps front-end compute (`ContentVec`, `RMVPE`, `TextEncoder`) and slider resolution focused where pitch gains actually occur, because extending `Extra` from `2 s` to `4 s` changes RMVPE mean pitch difference by `< 0.02 cents`.
+
+- Details:
+  - [RMVPE Input-Length Alignment, Causal Accuracy, and the 2-Second Extra-Frame Cap](./rmvpe-input-length-and-extra-frame-rationale.md)
