@@ -31,6 +31,7 @@ entries:
   - optional-sample-model-import.md
   - cpu-session-options-and-threading-rationale.md
   - rmvpe-input-length-and-extra-frame-rationale.md
+  - boost-mode-architecture-and-ep-dispatch-rationale.md
 ---
 
 # VCClient Forge Knowledge Base
@@ -118,3 +119,6 @@ For recommended implementation order, dependencies, and conditional experiments,
 
 25. **[RMVPE Input-Length Alignment, Causal Accuracy, and the 2-Second Extra-Frame Cap](./rmvpe-input-length-and-extra-frame-rationale.md)**
     Documents the causal JVS pitch-error and latency measurements behind aligning RMVPE inputs to 32-mel-frame boundaries (`160 * (32 * n - 1)` samples), tracking `extra_frame_sec` with rolling raw-Hz F0 history for trimmed remainder frames, and capping `extra_frame_sec` at `2.0 s`. Covers the distinction between causal same-right-edge and offline future-seeing references, plus the `ContentVec` comparison beyond `2.0 s`.
+
+26. **[Boost Mode Architecture & Per-EP Dispatch Rationale](./boost-mode-architecture-and-ep-dispatch-rationale.md)**
+    Documents the implemented pre-session Boost Mode toggle (`boost_mode: bool = False`), the measured comparison across `DirectML`, `CPU`, `TensorRT-RTX`, `CUDA`, and `CPU-GPU` hybrid execution on Ryzen 9 7950X + RTX 4090, why `tensorrt_rtx`/`cuda` reuse shared sessions with device-resident `"cuda"` `OrtValue` chaining while `directml`/`cpu`/`openvino` GPU/`coreml`/`webgpu` use monolithic static-shape graph fusion, the TensorRT-RTX runtime `p_len` constraint, Tier-2 LRU caching, and the UI/API constraints on `index_ratio` and `formant_shift`.

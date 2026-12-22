@@ -38,6 +38,15 @@ from .openvino_patch import (
 )
 from .ort_runner import OrtSingleOutputRunner
 from .runtime_env import setup_runtime_env
+from .rvc_boost import (
+    BOOST_CACHE_MAX_ENTRIES,
+    BoostFusedRunner,
+    BoostGpuChainRunner,
+    BoostOnnxCacheDir,
+    should_use_boost_gpu_chain,
+    try_build_boost_fused_runner,
+    try_build_boost_gpu_chain_runner,
+)
 from .rvc_trim_patch import (
     FLOW_LEFT_RECEPTIVE_FIELD_FRAMES,
     RvcTrimPlan,
@@ -47,6 +56,10 @@ from .rvc_trim_patch import (
 
 __all__ = [
     "BENCHMARK_ITERATIONS",
+    "BOOST_CACHE_MAX_ENTRIES",
+    "BoostFusedRunner",
+    "BoostGpuChainRunner",
+    "BoostOnnxCacheDir",
     "COREML_CONV_MEMORY_LIMIT",
     "DeviceConfig",
     "FALLBACK_CHUNK_SEC",
@@ -80,4 +93,7 @@ __all__ = [
     "resolve_device_by_key",
     "select_recommended_chunk_sec",
     "setup_runtime_env",
+    "should_use_boost_gpu_chain",
+    "try_build_boost_fused_runner",
+    "try_build_boost_gpu_chain_runner",
 ]

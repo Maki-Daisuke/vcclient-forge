@@ -124,25 +124,36 @@ def prepare_coreml_model(
     model_format = "NeuralNetwork"
     require_static_shapes = False
 
-    if patch_type == "rvc" and target_frames is not None:
+    if patch_type in ("rvc", "rvc_boost_fused", "rvc_boost_2x") and target_frames is not None:
         from ..coreml_patch import COREML_CONV_MEMORY_LIMIT, patch_rvc_model_for_coreml
 
         effective_dec_frames = dec_frames if (dec_frames is not None and dec_frames < target_frames) else target_frames
         output_samples = effective_dec_frames * upsample_rate
         if output_samples <= COREML_CONV_MEMORY_LIMIT:
-            logger.info(
-                "Applying CoreML MLProgram static shape patch (target_frames=%d, dec_frames=%d, output_samples=%d <= %d)",
-                target_frames,
-                effective_dec_frames,
-                output_samples,
-                COREML_CONV_MEMORY_LIMIT,
-            )
-            try:
-                model_payload = patch_rvc_model_for_coreml(model_payload, target_frames)
+            if patch_type == "rvc":
+                logger.info(
+                    "Applying CoreML MLProgram static shape patch (target_frames=%d, dec_frames=%d, output_samples=%d <= %d)",
+                    target_frames,
+                    effective_dec_frames,
+                    output_samples,
+                    COREML_CONV_MEMORY_LIMIT,
+                )
+                try:
+                    model_payload = patch_rvc_model_for_coreml(model_payload, target_frames)
+                    model_format = "MLProgram"
+                    require_static_shapes = True
+                except Exception as e:
+                    logger.warning("Failed to apply CoreML static shape patch: %s; falling back to NeuralNetwork", e)
+            else:
+                logger.info(
+                    "Using CoreML MLProgram with pre-specialized Boost graph (target_frames=%d, dec_frames=%d, output_samples=%d <= %d)",
+                    target_frames,
+                    effective_dec_frames,
+                    output_samples,
+                    COREML_CONV_MEMORY_LIMIT,
+                )
                 model_format = "MLProgram"
                 require_static_shapes = True
-            except Exception as e:
-                logger.warning("Failed to apply CoreML static shape patch: %s; falling back to NeuralNetwork", e)
         else:
             logger.info(
                 "RVC output length (%d samples) exceeds CoreML limit (%d); using dynamic NeuralNetwork fallback",

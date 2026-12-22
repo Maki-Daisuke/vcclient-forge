@@ -288,3 +288,43 @@ test('stop waits for the active model write', async ({ page }) => {
   await expect(page.getByRole('button', { name: '開始', exact: true })).toBeEnabled();
   expect(state.operations).toEqual(['stop']);
 });
+
+test('disables Index Rate in Boost Mode while keeping stored ratio, and locks Formant Shift only while running', async ({ page }) => {
+  const state = await mockEditableModel(page);
+  await page.goto('/');
+  await openControlSections(page);
+
+  const boost = page.getByRole('checkbox', { name: 'Boost Mode', exact: true });
+  await boost.check();
+
+  // Index Rate is disabled with an explanatory tooltip while preserving the model's saved 63% display.
+  await expect(index(page)).toBeDisabled();
+  const indexGroup = page.getByRole('group', { name: 'Index使用率', exact: true });
+  const indexTooltip = indexGroup.getByRole('tooltip', { includeHidden: true });
+  await expect(indexTooltip).toHaveText('Boost Modeが有効な間はIndex使用率は無効になります。');
+  await expect(page.locator('.range-field').filter({ hasText: 'Index使用率' }).locator('output')).toHaveText('63%');
+  await indexGroup.hover();
+  await expect(indexTooltip).toBeVisible();
+
+  // Formant Shift remains editable while stopped in Boost Mode.
+  await expect(formant(page)).toBeEnabled();
+  await formant(page).press('ArrowRight');
+  await saved(page);
+  expect(state.models.find(model => model.id === 'model_b')!.formant_shift).toBe(0.1);
+
+  // Start Boost Mode conversion: Formant Shift becomes locked, Pitch remains live-adjustable.
+  await page.getByRole('button', { name: '開始', exact: true }).click();
+  await expect(page.getByRole('button', { name: '停止', exact: true })).toBeVisible();
+  await expect(formant(page)).toBeDisabled();
+  const formantGroup = page.getByRole('group', { name: 'フォルマント調整', exact: true });
+  const formantTooltip = formantGroup.getByRole('tooltip', { includeHidden: true });
+  await expect(formantTooltip).toHaveText('Boost Modeでの変換中はフォルマント調整を変更できません。');
+  await formantGroup.hover();
+  await expect(formantTooltip).toBeVisible();
+
+  await expect(pitch(page)).toBeEnabled();
+  await pitch(page).press('ArrowRight');
+  await saved(page);
+  expect(state.sessionWrites.at(-1)?.pitch_shift).toBe(-4);
+  expect(state.models.find(model => model.id === 'model_b')!.index_ratio).toBe(0.63);
+});

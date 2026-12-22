@@ -176,6 +176,13 @@
           <InferenceSetting label={ui.t('forge.extra_frames')}><LogSlider label={ui.t('forge.extra_frames')} value={settings?.extraSeconds ?? null} min={0.01} max={2}
             disabled={!session.canConfigure || !settings?.inputMode} pending={!session.error && session.draft.extraSeconds !== undefined} oncommit={value => session.setExtraSeconds(value)} /></InferenceSetting>
         </div>
+        <div class="boost-mode-field">
+          <CheckField label={ui.t('forge.boost_mode')} checked={settings?.boostMode ?? null}
+            disabled={!session.canConfigure || !settings?.inputMode}
+            tooltip={session.active === true ? ui.t('forge.client_processing_stopped') : undefined}
+            onchange={value => session.setBoostMode(value)} />
+          <p class="muted field-hint">{ui.t('forge.boost_mode_hint')}</p>
+        </div>
       </div>
     </details>
     <details class="control-group input-section" open={sections.input} ontoggle={event => saveSection('input', event)}>
@@ -203,3 +210,9 @@
     </details>
   </section>
 </div>
+
+<style>
+  .boost-mode-field { margin-top: 6px; }
+  .boost-mode-field :global(.check-field) { margin-bottom: 2px; }
+  .boost-mode-field .field-hint { margin: 2px 0 0; font-size: .78rem; }
+</style>

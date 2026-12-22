@@ -172,3 +172,28 @@ test('applies staged settings for multiple models without losing the selected mo
   expect(state.models.find(model => model.id === 'model_a')).toMatchObject({ chunk_sec: 1, pitch_estimator: 'rmvpe' });
   expect(state.models.find(model => model.id === 'model_b')).toMatchObject({ chunk_sec: 1 });
 });
+
+test('stages Boost Mode while stopped, locks it while running, and applies it on start', async ({ page }) => {
+  const state = await mockSession(page);
+  await page.goto('/');
+  await openControlSections(page);
+  const boost = page.getByRole('checkbox', { name: 'Boost Mode', exact: true });
+  await expect(boost).not.toBeChecked();
+  await expect(boost).toBeEnabled();
+  await boost.check();
+  await expect(boost).toBeChecked();
+  expect(state.writes).toHaveLength(0);
+
+  await page.getByRole('button', { name: '開始', exact: true }).click();
+  await expect(page.getByRole('button', { name: '停止', exact: true })).toBeVisible();
+  expect(state.writes).toHaveLength(1);
+  expect(state.config.boost_mode).toBe(true);
+  expect(state.sessionWrites[0]?.boost_mode).toBe(true);
+
+  await expect(boost).toBeDisabled();
+  const group = page.getByRole('group', { name: 'Boost Mode', exact: true });
+  const tooltip = group.getByRole('tooltip', { includeHidden: true });
+  await expect(tooltip).toHaveText('音声の停止中に変更できます。');
+  await group.hover();
+  await expect(tooltip).toBeVisible();
+});

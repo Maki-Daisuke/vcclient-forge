@@ -258,7 +258,8 @@ def test_compute_auto_select_recommends_without_mutating_config(
     probed_ids: list[int] = []
     probed_chunk_secs: list[float] = []
 
-    def fake_pipeline(_slot: RVCSlotInfo) -> MagicMock:
+    def fake_pipeline(_slot: RVCSlotInfo, *, boost_mode: bool = False) -> MagicMock:
+        assert boost_mode is False
         probed_ids.append(conf.gpu_device_id_int)  # type: ignore[attr-defined]
         probed_chunk_secs.append(_slot.chunk_sec)
         return MagicMock()

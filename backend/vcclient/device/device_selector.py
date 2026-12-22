@@ -83,9 +83,7 @@ def _verify_device_sessions(pipeline: RVCPipeline, device: DeviceConfig) -> None
         "directml": "DmlExecutionProvider",
         "webgpu": "WebGpuExecutionProvider",
     }[device.provider]
-    sessions = [
-        getattr(component, "onnx_session") for component in (pipeline.pitch_estimator, pipeline.embedder, pipeline.rvc)
-    ]
+    sessions = pipeline.get_onnx_sessions()
     for session in sessions:
         providers = session.get_providers()
         if expected_provider not in providers:
@@ -137,7 +135,7 @@ def _probe_first_working_device(conf: VoiceChangerConfiguration, slot: RVCSlotIn
         print(f"Testing inference device: {device.name}", flush=True)
         pipeline: RVCPipeline | None = None
         try:
-            pipeline = RVCPipeline(probe_slot)
+            pipeline = RVCPipeline(probe_slot, boost_mode=False)
             _verify_device_sessions(pipeline, device)
             pipeline.warmup()
             _verify_device_sessions(pipeline, device)
@@ -203,7 +201,7 @@ def measure_recommended_chunk_sec_for_device(
     )
     pipeline: RVCPipeline | None = None
     try:
-        pipeline = RVCPipeline(probe_slot, device=target_device)
+        pipeline = RVCPipeline(probe_slot, device=target_device, boost_mode=False)
         _verify_device_sessions(pipeline, target_device)
         pipeline.warmup()
         _verify_device_sessions(pipeline, target_device)

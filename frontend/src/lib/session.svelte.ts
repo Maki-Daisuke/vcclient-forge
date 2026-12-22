@@ -53,6 +53,7 @@ const stagedKeys: (keyof ConfigurationEdits)[] = [
   'gpuDevice',
   'defaultChunkSeconds',
   'extraSeconds',
+  'boostMode',
 ];
 
 function mapLastErrorToApiError(lastError: SessionLastError): ApiError {
@@ -84,6 +85,7 @@ function buildSessionPayload(
   const inputMode = overrides.inputMode ?? base.inputMode;
   const computeDeviceId = overrides.gpuDevice ?? base.gpuDevice;
   const extraSeconds = overrides.extraSeconds ?? base.extraSeconds;
+  const boostMode = overrides.boostMode ?? base.boostMode ?? false;
   const inputGain = overrides.inputGain ?? base.inputGain;
   const outputGain = overrides.outputGain ?? base.outputGain;
   const highPassEnabled = overrides.highPassEnabled ?? base.highPassEnabled;
@@ -136,6 +138,7 @@ function buildSessionPayload(
     chunk_sec: chunkSec,
     pitch_estimator: estimator,
     extra_frame_sec: extraSeconds,
+    boost_mode: boostMode,
     compute_device_id: computeDeviceId,
     input_mode: inputMode,
     audio_input_device_index: overrides.inputDevice ?? base.inputDevice ?? -1,
@@ -670,10 +673,11 @@ export class NativeSession {
     if (key === 'pitch' && (!settings.supportsPitch || !Number.isInteger(nextValue) || nextValue < -24 || nextValue > 24)) return;
     if (key === 'formantShift') {
       if (!settings.supportsPitch || nextValue < -3 || nextValue > 3) return;
+      if (this.settings?.boostMode === true && (this.active !== false || this.starting)) return;
       const rounded = Math.round(nextValue * 10) / 10;
       nextValue = Object.is(rounded, -0) ? 0 : rounded;
     }
-    if (key === 'indexRatio' && (!settings.hasIndex || nextValue < 0 || nextValue > 1)) return;
+    if (key === 'indexRatio' && (!settings.hasIndex || this.settings?.boostMode === true || nextValue < 0 || nextValue > 1)) return;
     if (settings[key] === nextValue) return;
     this.modelDraft = { id: model.id, edits: { ...this.modelDraft?.edits, [key]: nextValue } };
     this.saved = false;
@@ -841,6 +845,11 @@ export class NativeSession {
     if (!this.canConfigure || !this.settings?.inputMode || this.settings.extraSeconds == null
       || !Number.isFinite(value) || value < 0.01 || value > 2 || value === this.settings.extraSeconds) return;
     this.edit({ extraSeconds: value }, true);
+  }
+
+  setBoostMode(enabled: boolean) {
+    if (!this.canConfigure || !this.settings?.inputMode || this.settings.boostMode === enabled) return;
+    this.edit({ boostMode: enabled }, true);
   }
 
   setChunkSeconds(value: number) {

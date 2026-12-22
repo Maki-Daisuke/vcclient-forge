@@ -11,17 +11,28 @@ import numpy as np
 import samplerate as sr
 
 from vcclient.device import (
+    BoostFusedRunner,
+    BoostGpuChainRunner,
     DeviceConfig,
     RvcTrimPlan,
     calculate_rvc_trim_plan,
     get_device,
+    should_use_boost_gpu_chain,
+    try_build_boost_fused_runner,
+    try_build_boost_gpu_chain_runner,
 )
 from vcclient.logger import logger
 
 from ...configuration_manager.configuration_manager import ConfigurationManager
 from ...data_types.slot_manager_data_types import RVCSlotInfo, SlotInfoMember
-from ...data_types.voice_changer_data_types import RVCPipelineInfo
-from ...slot_manager.embedder_metadata import resolve_effective_embedder
+from ...data_types.voice_changer_data_types import (
+    EmbedderInfo,
+    PitchEstimatorInfo,
+    RVCInferencerInfo,
+    RVCPipelineInfo,
+)
+from ...module_manager import get_module_filepath
+from ...slot_manager.embedder_metadata import get_channel_layer_config, resolve_effective_embedder
 from ...slot_manager.model_importer.rvc_model_estimator.rvc_model_estimator import estimate_rvc_model
 from ...voice_changer_const import (
     CROSSFADE_SEC,
@@ -31,9 +42,9 @@ from ...voice_changer_const import (
     PitchEstimatorType,
     RVCInferencerOnnxVersion,
 )
-from ..embedders.embedder_manager import EmbedderManager
+from ..embedders.embedder_manager import _EMBEDDER_MODULE_FILES, EmbedderManager
 from ..inferencer.inferencer_manager import InferencerManager
-from ..inferencer.rvc_inferencer import RVCInferencer
+from ..inferencer.rvc_inferencer import RVCInferencer, extract_onnx_audio_output
 from ..noise_gate import (
     has_noise_gate_onset,
     update_noise_gate_state,
@@ -134,6 +145,41 @@ class RVCPipeline(VCPipeline):
     _formant_pitch_buf: np.ndarray | None = None
     _formant_coarse_buf: np.ndarray | None = None
     _formant_mel_scratch: np.ndarray | None = None
+    boost_mode: bool = False
+    _fixed_formant_shift: float = 0.0
+    _boost_fused_runner: BoostFusedRunner | None = None
+    _boost_gpu_chain_runner: BoostGpuChainRunner | None = None
+    _boost_embedder_path: Path | None = None
+    _boost_pitch_path: Path | None = None
+    _boost_rvc_path: Path | None = None
+
+    def _calculate_convert_size(self, chunk_sec: float, extra_frame_sec: float) -> int:
+        input_sr = self.get_input_sample_rate()
+        new_frame_size = int(round(chunk_sec * input_sr))
+        crossfade_overlap_size = int(min(chunk_sec, CROSSFADE_SEC) * input_sr)
+        sola_search_frame_size = int(SOLA_SEARCH_FRAME_SEC * input_sr)
+        extra_frame_size = int(extra_frame_sec * input_sr)
+        convert_size = new_frame_size + crossfade_overlap_size + sola_search_frame_size + extra_frame_size
+        embedder_hop_size = self.processing_window
+        hop_mod = convert_size % embedder_hop_size
+        if hop_mod != 0:
+            convert_size += embedder_hop_size - hop_mod
+        return convert_size
+
+    def _resolve_extra_frame_sec(self) -> float:
+        fixed_extra = getattr(self, "_fixed_extra_frame_sec", None)
+        if fixed_extra is not None:
+            return float(fixed_extra)
+        getter = getattr(self, "_snapshot_getter", None)
+        snap = getter() if getter is not None else None
+        if snap is not None:
+            return float(snap.extra_frame_sec)
+        return float(ConfigurationManager.get_instance().get_voice_changer_configuration().extra_frame_sec)
+
+    def _resolve_pitch_module_path(self, pitch_estimator_type: PitchEstimatorType) -> Path:
+        if pitch_estimator_type == "fcpe":
+            return get_module_filepath("fcpe.onnx")
+        return get_module_filepath("rmvpe_20231006.onnx")
 
     def __init__(
         self,
@@ -142,6 +188,7 @@ class RVCPipeline(VCPipeline):
         device: DeviceConfig | int | None = None,
         extra_frame_sec: float | None = None,
         snapshot_getter: Callable[[], Any] | None = None,
+        boost_mode: bool | None = None,
     ) -> None:
         if not isinstance(slot_info, RVCSlotInfo):
             raise TypeError(f"slot_info must be RVCSlotInfo, got {type(slot_info).__name__}")
@@ -160,6 +207,22 @@ class RVCPipeline(VCPipeline):
         self.pitch_estimator_type = slot_info.pitch_estimator
         if slot_info.model_file is None:
             raise ValueError(f"RVC slot {slot_info.slot_index} has no model file configured.")
+
+        snap = snapshot_getter() if snapshot_getter is not None else None
+        if boost_mode is not None:
+            self.boost_mode = bool(boost_mode)
+        elif snap is not None and hasattr(snap, "boost_mode"):
+            self.boost_mode = bool(snap.boost_mode)
+        else:
+            conf = ConfigurationManager.get_instance().get_voice_changer_configuration()
+            self.boost_mode = bool(getattr(conf, "boost_mode", False))
+
+        if self.boost_mode and slot_info.is_f0:
+            raw_formant = snap.formant_shift if snap is not None else slot_info.formant_shift
+            self._fixed_formant_shift = float(raw_formant)
+        else:
+            self._fixed_formant_shift = 0.0
+
         trim_plan = self._calculate_trim_plan()
         self.trim_plan = trim_plan
         self.target_frames = trim_plan.enc_frames
@@ -168,6 +231,7 @@ class RVCPipeline(VCPipeline):
             if slot_info.model_file.is_absolute()
             else ModelDir / str(slot_info.slot_index) / slot_info.model_file
         )
+        self._boost_rvc_path = model_path
 
         if slot_info.emb_channels in (256, 768):
             emb_channels = slot_info.emb_channels
@@ -187,7 +251,7 @@ class RVCPipeline(VCPipeline):
         self.embedder_type: EmbedderType = resolved.embedder
         self.emb_channels: int = emb_channels
         logger.info(
-            "construct new pipelinepitch: slot_index:%s, model_id:%s, gpu_device_id:%s pitch_estimator: %s, embedder: %s (metadata=%s, resolved=%s, channels=%d)",
+            "construct new pipelinepitch: slot_index:%s, model_id:%s, gpu_device_id:%s pitch_estimator: %s, embedder: %s (metadata=%s, resolved=%s, channels=%d, boost_mode=%s, fixed_formant=%.2f)",
             self.slot_index,
             self.model_id,
             self.gpu_device_id,
@@ -196,22 +260,97 @@ class RVCPipeline(VCPipeline):
             slot_info.metadata_embedder,
             resolved.embedder,
             emb_channels,
+            self.boost_mode,
+            self._fixed_formant_shift,
         )
-        self.pitch_estimator = PitchEstimatorManager.get_pitch_estimator(slot_info.pitch_estimator, self.device)
-        self.embedder = EmbedderManager.get_embedder(resolved.embedder, self.device, emb_channels=emb_channels)
-        self.rvc = cast(
-            RVCInferencer,
-            InferencerManager.get_inferencer(
-                slot_info.inferencer_type,
-                model_path,
-                self.device,
-                inferencer_type_version=cast(RVCInferencerOnnxVersion, slot_info.version),
-                target_frames=trim_plan.enc_frames,
-                sample_rate=self.get_output_sample_rate(),
-                trim_plan=trim_plan,
-            ),
-        )
-        if slot_info.index_file is not None:
+
+        self._boost_fused_runner = None
+        self._boost_gpu_chain_runner = None
+        self._boost_embedder_path = get_module_filepath(_EMBEDDER_MODULE_FILES[resolved.embedder])
+        self._boost_pitch_path = self._resolve_pitch_module_path(slot_info.pitch_estimator) if slot_info.is_f0 else None
+        layer, _ = get_channel_layer_config(emb_channels)
+        embedder_output_name = "units9" if layer == 9 else "unit12"
+
+        if self.boost_mode and not should_use_boost_gpu_chain(self.device):
+            resolved_extra = self._resolve_extra_frame_sec()
+            chunk_sec = self.get_chunk_sec()
+            convert_size = self._calculate_convert_size(chunk_sec, resolved_extra)
+            hop_frames = max(0, round(int(round(chunk_sec * self.get_input_sample_rate())) / self.processing_window))
+            try:
+                self._boost_fused_runner = try_build_boost_fused_runner(
+                    device=self.device,
+                    embedder_path=self._boost_embedder_path,
+                    embedder_output_name=embedder_output_name,
+                    emb_channels=emb_channels,
+                    pitch_path=self._boost_pitch_path,
+                    pitch_estimator_type=slot_info.pitch_estimator if slot_info.is_f0 else None,
+                    rvc_path=model_path,
+                    is_f0=slot_info.is_f0,
+                    convert_size=convert_size,
+                    hop_frames=hop_frames,
+                    extra_frame_sec=resolved_extra,
+                    sample_rate=self.get_output_sample_rate(),
+                    trim_plan=trim_plan,
+                    formant_shift=self._fixed_formant_shift,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Boost fused initialization failed for %s (%s); falling back to standard sessions.",
+                    model_path.name,
+                    exc,
+                    exc_info=True,
+                )
+                self._boost_fused_runner = None
+
+        if self._boost_fused_runner is None:
+            self.pitch_estimator = PitchEstimatorManager.get_pitch_estimator(slot_info.pitch_estimator, self.device)
+            self.embedder = EmbedderManager.get_embedder(resolved.embedder, self.device, emb_channels=emb_channels)
+
+            if self.boost_mode and should_use_boost_gpu_chain(self.device):
+                resolved_extra = self._resolve_extra_frame_sec()
+                convert_size = self._calculate_convert_size(self.get_chunk_sec(), resolved_extra)
+                embedder_sess = getattr(self.embedder, "onnx_session", None)
+                if embedder_sess is not None:
+                    try:
+                        self._boost_gpu_chain_runner = try_build_boost_gpu_chain_runner(
+                            device=self.device,
+                            embedder_session=embedder_sess,
+                            embedder_path=self._boost_embedder_path,
+                            embedder_output_name=embedder_output_name,
+                            emb_channels=emb_channels,
+                            rvc_path=model_path,
+                            is_f0=slot_info.is_f0,
+                            convert_size=convert_size,
+                            sample_rate=self.get_output_sample_rate(),
+                            trim_plan=trim_plan,
+                            formant_shift=self._fixed_formant_shift,
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "Boost GPU-chain initialization failed for %s (%s); falling back to standard RVC session.",
+                            model_path.name,
+                            exc,
+                            exc_info=True,
+                        )
+                        self._boost_gpu_chain_runner = None
+
+            if self._boost_gpu_chain_runner is None:
+                self.rvc = cast(
+                    RVCInferencer,
+                    InferencerManager.get_inferencer(
+                        slot_info.inferencer_type,
+                        model_path,
+                        self.device,
+                        inferencer_type_version=cast(RVCInferencerOnnxVersion, slot_info.version),
+                        target_frames=trim_plan.enc_frames,
+                        sample_rate=self.get_output_sample_rate(),
+                        trim_plan=trim_plan,
+                    ),
+                )
+
+        if self.boost_mode:
+            self.index_data = None
+        elif slot_info.index_file is not None:
             index_path = (
                 slot_info.index_file
                 if slot_info.index_file.is_absolute()
@@ -231,7 +370,13 @@ class RVCPipeline(VCPipeline):
     def reset_buffers(self) -> None:
         """Reset streaming audio, pitch, feature, and noise-gate buffers."""
         self.audio_buffer = np.zeros(16384, dtype=np.float32)
-        self.pitchf_buffer = np.zeros((1, 1), dtype=np.float32)
+        if self._boost_fused_runner is not None:
+            self._boost_fused_runner.reset_buffers()
+            self.pitchf_buffer = self._boost_fused_runner.pitchf_buffer
+        else:
+            self.pitchf_buffer = np.zeros((1, 1), dtype=np.float32)
+        if self._boost_gpu_chain_runner is not None:
+            self._boost_gpu_chain_runner.reset_buffers()
         self._pitchf_bufs = None
         self._pitchf_slot = 0
         emb_channels = getattr(self, "emb_channels", None)
@@ -408,21 +553,16 @@ class RVCPipeline(VCPipeline):
         return self.slot_info.chunk_sec
 
     def _calculate_trim_plan(self) -> RvcTrimPlan:
-        fixed_extra = getattr(self, "_fixed_extra_frame_sec", None)
-        if fixed_extra is not None:
-            extra_frame_sec = float(fixed_extra)
-        else:
-            getter = getattr(self, "_snapshot_getter", None)
-            snap = getter() if getter is not None else None
-            if snap is not None:
-                extra_frame_sec = float(snap.extra_frame_sec)
-            else:
-                extra_frame_sec = ConfigurationManager.get_instance().get_voice_changer_configuration().extra_frame_sec
+        extra_frame_sec = self._resolve_extra_frame_sec()
         chunk_sec = self.get_chunk_sec()
+        if self._slot_info.is_f0:
+            max_formant_shift = max(0.0, self._fixed_formant_shift) if self.boost_mode else MAX_FORMANT_SHIFT
+        else:
+            max_formant_shift = 0.0
         return calculate_rvc_trim_plan(
             chunk_sec=chunk_sec,
             extra_frame_sec=extra_frame_sec,
-            max_formant_shift=MAX_FORMANT_SHIFT if self._slot_info.is_f0 else 0.0,
+            max_formant_shift=max_formant_shift,
         )
 
     def _calculate_target_feats_length(self) -> int:
@@ -439,6 +579,8 @@ class RVCPipeline(VCPipeline):
 
     def set_pitch_estimator_type(self, pitch_estimator_type: PitchEstimatorType) -> None:
         logger.info("pitch estimator is changed: %s -> %s", self.pitch_estimator_type, pitch_estimator_type)
+        if self._boost_fused_runner is not None:
+            raise RuntimeError("Cannot change pitch estimator on an active fused Boost pipeline.")
         target = self.device if hasattr(self, "device") else self.gpu_device_id
         self.pitch_estimator = PitchEstimatorManager.get_pitch_estimator(pitch_estimator_type, target)
         self.pitch_estimator_type = pitch_estimator_type
@@ -451,9 +593,9 @@ class RVCPipeline(VCPipeline):
     ) -> tuple[np.ndarray, np.ndarray | None, np.ndarray, int, float, int]:
         new_frame_size = audio.shape[0]
         input_sr = self.get_input_sample_rate()
-        crossfade_overlap_size = int(crossfade_overlap_sec * input_sr)
-        sola_search_frame_size = int(SOLA_SEARCH_FRAME_SEC * input_sr)
-        extra_frame_size = int(extra_frame_sec * input_sr)
+        crossfade_overlap_size = int(round(crossfade_overlap_sec * input_sr))
+        sola_search_frame_size = int(round(SOLA_SEARCH_FRAME_SEC * input_sr))
+        extra_frame_size = int(round(extra_frame_sec * input_sr))
 
         convert_size = new_frame_size + crossfade_overlap_size + sola_search_frame_size + extra_frame_size
         embedder_hop_size = self.processing_window
@@ -561,18 +703,15 @@ class RVCPipeline(VCPipeline):
 
         return out_feats, out_pitch, out_coarse
 
-    def _warp_formant_into(
+    def _get_formant_cache(
         self,
-        feats: np.ndarray,
-        pitch: np.ndarray,
-        formant_shift: float,
+        src_frames: int,
         target_frames: int,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        src_frames = feats.shape[1]
-        channels = feats.shape[2]
-        alpha = 2.0 ** (formant_shift / 12.0)
+        formant_shift: float,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         key = (src_frames, target_frames, formant_shift)
         if self._formant_cache_key != key or self._formant_cache is None:
+            alpha = 2.0 ** (formant_shift / 12.0)
             if src_frames <= 1:
                 src_positions = np.zeros(target_frames, dtype=np.float64)
             else:
@@ -589,21 +728,19 @@ class RVCPipeline(VCPipeline):
             nearest_low = frac < 0.5
             self._formant_cache = (idx_low, idx_high, frac, one_minus_frac, feat_w, feat_1mw, nearest_low)
             self._formant_cache_key = key
+        return self._formant_cache
 
-        idx_low, idx_high, frac, one_minus_frac, feat_w, feat_1mw, nearest_low = self._formant_cache
-
-        if self._formant_feats_buf is None or self._formant_feats_buf.shape != (1, target_frames, channels):
-            self._formant_feats_buf = np.empty((1, target_frames, channels), dtype=np.float32)
-            self._formant_feats_tmp = np.empty((target_frames, channels), dtype=np.float32)
-        assert self._formant_feats_tmp is not None
-        out_feats = self._formant_feats_buf
-        tmp_feats = self._formant_feats_tmp
-
-        np.take(feats[0], idx_low, axis=0, out=out_feats[0])
-        out_feats[0] *= feat_1mw
-        np.take(feats[0], idx_high, axis=0, out=tmp_feats)
-        tmp_feats *= feat_w
-        out_feats[0] += tmp_feats
+    def _warp_formant_f0_into(
+        self,
+        pitch: np.ndarray,
+        formant_shift: float,
+        target_frames: int,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        src_frames = pitch.shape[1]
+        alpha = 2.0 ** (formant_shift / 12.0)
+        idx_low, idx_high, frac, one_minus_frac, _feat_w, _feat_1mw, nearest_low = self._get_formant_cache(
+            src_frames, target_frames, formant_shift
+        )
 
         if self._formant_f0_src_buf is None or self._formant_f0_src_buf.shape[0] != src_frames:
             self._formant_f0_src_buf = np.empty(src_frames, dtype=np.float64)
@@ -644,7 +781,36 @@ class RVCPipeline(VCPipeline):
 
         np.copyto(self._formant_pitch_buf[0], f0_warped, casting="unsafe")
         quantize_f0_mel_inplace(self._formant_mel_scratch, self._formant_mel_scratch, self._formant_coarse_buf)
-        return out_feats, self._formant_coarse_buf, self._formant_pitch_buf
+        return self._formant_coarse_buf, self._formant_pitch_buf
+
+    def _warp_formant_into(
+        self,
+        feats: np.ndarray,
+        pitch: np.ndarray,
+        formant_shift: float,
+        target_frames: int,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        src_frames = feats.shape[1]
+        channels = feats.shape[2]
+        idx_low, idx_high, _frac, _one_minus_frac, feat_w, feat_1mw, _nearest_low = self._get_formant_cache(
+            src_frames, target_frames, formant_shift
+        )
+
+        if self._formant_feats_buf is None or self._formant_feats_buf.shape != (1, target_frames, channels):
+            self._formant_feats_buf = np.empty((1, target_frames, channels), dtype=np.float32)
+            self._formant_feats_tmp = np.empty((target_frames, channels), dtype=np.float32)
+        assert self._formant_feats_tmp is not None
+        out_feats = self._formant_feats_buf
+        tmp_feats = self._formant_feats_tmp
+
+        np.take(feats[0], idx_low, axis=0, out=out_feats[0])
+        out_feats[0] *= feat_1mw
+        np.take(feats[0], idx_high, axis=0, out=tmp_feats)
+        tmp_feats *= feat_w
+        out_feats[0] += tmp_feats
+
+        coarse_buf, pitch_buf = self._warp_formant_f0_into(pitch, formant_shift, target_frames)
+        return out_feats, coarse_buf, pitch_buf
 
     def _update_noise_gate(self, vol_db: float, threshold_db: float, sample_count: int) -> None:
         self.is_gate_open, self.noise_gate_below_threshold_samples = update_noise_gate_state(
@@ -864,8 +1030,8 @@ class RVCPipeline(VCPipeline):
             extra_frame_sec = float(snap.extra_frame_sec)
             noise_gate = float(snap.noise_gate)
             pitch_shift = int(snap.pitch_shift)
-            index_ratio = float(snap.index_ratio)
-            formant_shift = float(snap.formant_shift)
+            index_ratio = 0.0 if self.boost_mode else float(snap.index_ratio)
+            formant_shift = self._fixed_formant_shift if self.boost_mode else float(snap.formant_shift)
             is_f0 = bool(self._slot_info.is_f0)
         else:
             slot_info = self.slot_info
@@ -873,8 +1039,8 @@ class RVCPipeline(VCPipeline):
             extra_frame_sec = conf.extra_frame_sec
             noise_gate = conf.noise_gate
             pitch_shift = slot_info.pitch_shift
-            index_ratio = slot_info.index_ratio
-            formant_shift = float(slot_info.formant_shift)
+            index_ratio = 0.0 if self.boost_mode else slot_info.index_ratio
+            formant_shift = self._fixed_formant_shift if self.boost_mode else float(slot_info.formant_shift)
             is_f0 = slot_info.is_f0
         crossfacde_overlap_sec = real_crossfade_sec
         index_data = self.index_data
@@ -901,90 +1067,135 @@ class RVCPipeline(VCPipeline):
                 noise_gate,
                 noise_gate - 5.0,
             )
-            self._advance_pitch_history_silence(hop_frames)
-            self._advance_faiss_history_silence(query_len)
+            if self._boost_fused_runner is not None:
+                self._boost_fused_runner.advance_pitch_history_silence(hop_frames)
+                self.pitchf_buffer = self._boost_fused_runner.pitchf_buffer
+            else:
+                self._advance_pitch_history_silence(hop_frames)
+                self._advance_faiss_history_silence(query_len)
             if self._silence_out_buf is None or self._silence_out_buf.shape[0] != real_output_size:
                 self._silence_out_buf = np.zeros(real_output_size, dtype=np.float32)
             else:
                 self._silence_out_buf.fill(0.0)
             return self._silence_out_buf
 
-        feats = self.embedder.extract_features(audio)
-        if index_data is not None and index_ratio > 0 and feats.shape[1] > 0 and index_data.ntotal > 0:
-            feats = self._apply_faiss_index(feats, index_data, index_ratio, query_len)
+        apply_formant_shift = is_f0 and abs(formant_shift) >= 1e-6
+        alpha = 2.0 ** (formant_shift / 12.0) if apply_formant_shift else 1.0
+
+        if self._boost_fused_runner is not None:
+            converted = extract_onnx_audio_output(self._boost_fused_runner.run(audio, pitch_shift))
+            self.pitchf_buffer = self._boost_fused_runner.pitchf_buffer
+        elif self._boost_gpu_chain_runner is not None:
+            gpu_runner = self._boost_gpu_chain_runner
+            gpu_runner.run_embedder_to_gpu(audio)
+            if is_f0:
+                raw_f0_tail = self.pitch_estimator.estimate_raw(
+                    audio,
+                    self.get_input_sample_rate(),
+                    self.processing_window,
+                    extra_frame_sec,
+                )
+                pitch_coarse, pitch = self._update_rolling_f0(
+                    raw_f0_tail, gpu_runner.up_frames, hop_frames, pitch_shift
+                )
+                if apply_formant_shift:
+                    pitch_coarse_in, pitch_in = self._warp_formant_f0_into(pitch, formant_shift, gpu_runner.enc_frames)
+                elif gpu_runner.up_frames == gpu_runner.enc_frames:
+                    pitch_coarse_in, pitch_in = pitch_coarse, pitch
+                elif gpu_runner.up_frames > gpu_runner.enc_frames:
+                    start = gpu_runner.up_frames - gpu_runner.enc_frames
+                    pitch_coarse_in, pitch_in = pitch_coarse[:, start:], pitch[:, start:]
+                else:
+                    pad = gpu_runner.enc_frames - gpu_runner.up_frames
+                    if self._aligned_pitch_buf is None or self._aligned_pitch_buf.shape != (1, gpu_runner.enc_frames):
+                        self._aligned_pitch_buf = np.empty((1, gpu_runner.enc_frames), dtype=np.float32)
+                        self._aligned_coarse_buf = np.empty((1, gpu_runner.enc_frames), dtype=np.int64)
+                    assert self._aligned_coarse_buf is not None
+                    self._aligned_pitch_buf[0, :pad] = pitch[0, 0]
+                    np.copyto(self._aligned_pitch_buf[0, pad:], pitch[0], casting="unsafe")
+                    self._aligned_coarse_buf[0, :pad] = pitch_coarse[0, 0]
+                    np.copyto(self._aligned_coarse_buf[0, pad:], pitch_coarse[0], casting="unsafe")
+                    pitch_coarse_in, pitch_in = self._aligned_coarse_buf, self._aligned_pitch_buf
+                converted = extract_onnx_audio_output(gpu_runner.run_rvc(pitch_coarse_in, pitch_in))
+            else:
+                converted = extract_onnx_audio_output(gpu_runner.run_rvc(None, None))
         else:
-            self._advance_faiss_history_silence(query_len)
+            feats = self.embedder.extract_features(audio)
+            if index_data is not None and index_ratio > 0 and feats.shape[1] > 0 and index_data.ntotal > 0:
+                feats = self._apply_faiss_index(feats, index_data, index_ratio, query_len)
+            else:
+                self._advance_faiss_history_silence(query_len)
 
-        # Upsample full 50fps embedder context 2x to match the 100fps RVC TextEncoder input.
-        kept_100_len = feats.shape[1] * 2
-        feats_channels = feats.shape[2]
-        if self._upsampled_bufs is None or self._upsampled_bufs[0].shape != (1, kept_100_len, feats_channels):
-            self._upsampled_bufs = (
-                np.empty((1, kept_100_len, feats_channels), dtype=np.float32),
-                np.empty((1, kept_100_len, feats_channels), dtype=np.float32),
+            # Upsample full 50fps embedder context 2x to match the 100fps RVC TextEncoder input.
+            kept_100_len = feats.shape[1] * 2
+            feats_channels = feats.shape[2]
+            if self._upsampled_bufs is None or self._upsampled_bufs[0].shape != (1, kept_100_len, feats_channels):
+                self._upsampled_bufs = (
+                    np.empty((1, kept_100_len, feats_channels), dtype=np.float32),
+                    np.empty((1, kept_100_len, feats_channels), dtype=np.float32),
+                )
+            up_slot = self._upsampled_slot
+            self._upsampled_slot = up_slot ^ 1
+            upsampled = self._upsampled_bufs[up_slot]
+            np.copyto(upsampled[:, 0::2, :], feats, casting="unsafe")
+            np.copyto(upsampled[:, 1::2, :], feats, casting="unsafe")
+            feats = upsampled
+
+            if is_f0:
+                raw_f0_tail = self.pitch_estimator.estimate_raw(
+                    audio,
+                    self.get_input_sample_rate(),
+                    self.processing_window,
+                    extra_frame_sec,
+                )
+                pitch_coarse, pitch = self._update_rolling_f0(raw_f0_tail, kept_100_len, hop_frames, pitch_shift)
+            else:
+                pitch_coarse, pitch = None, None
+
+            unshifted_feats = feats
+
+            target_frames = getattr(self, "target_frames", None) or feats.shape[1]
+            feats_in: np.ndarray
+            std_pitch_in: np.ndarray | None
+            std_pitch_coarse_in: np.ndarray | None
+            if apply_formant_shift and pitch is not None:
+                feats_in, std_pitch_coarse_in, std_pitch_in = self._warp_formant_into(
+                    feats,
+                    pitch,
+                    formant_shift,
+                    target_frames,
+                )
+                convert_length = math.ceil(real_output_size * alpha) + 64
+            else:
+                feats_in, std_pitch_in, std_pitch_coarse_in = self._align_right_frames_into(
+                    feats, pitch, pitch_coarse, target_frames
+                )
+                convert_length = real_output_size
+
+            if self._feats_len_buf is None:
+                self._feats_len_buf = np.empty((1,), dtype=np.int64)
+            self._feats_len_buf[0] = feats_in.shape[1]
+            pitch_coarse_input = std_pitch_coarse_in if std_pitch_coarse_in is not None else self._empty_i64
+            pitchf_input = std_pitch_in if std_pitch_in is not None else self._empty_f32
+            converted = self.rvc.infer(
+                feats_in,
+                self._feats_len_buf,
+                pitch_coarse_input,
+                pitchf_input,
+                self._sid_buf,
+                convert_length=convert_length,
             )
-        up_slot = self._upsampled_slot
-        self._upsampled_slot = up_slot ^ 1
-        upsampled = self._upsampled_bufs[up_slot]
-        np.copyto(upsampled[:, 0::2, :], feats, casting="unsafe")
-        np.copyto(upsampled[:, 1::2, :], feats, casting="unsafe")
-        feats = upsampled
+            self.feature_buffer = unshifted_feats
 
-        if is_f0:
-            raw_f0_tail = self.pitch_estimator.estimate_raw(
-                audio,
-                self.get_input_sample_rate(),
-                self.processing_window,
-                extra_frame_sec,
-            )
-            pitch_coarse, pitch = self._update_rolling_f0(raw_f0_tail, kept_100_len, hop_frames, pitch_shift)
-        else:
-            pitch_coarse, pitch = None, None
-
-        unshifted_feats = feats
-
-        target_frames = getattr(self, "target_frames", None) or feats.shape[1]
-        apply_formant_shift = is_f0 and pitch is not None and abs(formant_shift) >= 1e-6
-        feats_in: np.ndarray
-        pitch_in: np.ndarray | None
-        pitch_coarse_in: np.ndarray | None
         if apply_formant_shift:
-            assert pitch is not None
-            alpha = 2.0 ** (formant_shift / 12.0)
-            feats_in, pitch_coarse_in, pitch_in = self._warp_formant_into(
-                feats,
-                pitch,
-                formant_shift,
-                target_frames,
-            )
             convert_length = math.ceil(real_output_size * alpha) + 64
-        else:
-            alpha = 1.0
-            feats_in, pitch_in, pitch_coarse_in = self._align_right_frames_into(
-                feats, pitch, pitch_coarse, target_frames
-            )
-            convert_length = real_output_size
-
-        if self._feats_len_buf is None:
-            self._feats_len_buf = np.empty((1,), dtype=np.int64)
-        self._feats_len_buf[0] = feats_in.shape[1]
-        pitch_coarse_input = pitch_coarse_in if pitch_coarse_in is not None else self._empty_i64
-        pitchf_input = pitch_in if pitch_in is not None else self._empty_f32
-        converted = self.rvc.infer(
-            feats_in,
-            self._feats_len_buf,
-            pitch_coarse_input,
-            pitchf_input,
-            self._sid_buf,
-            convert_length=convert_length,
-        )
-        if apply_formant_shift:
+            if converted.shape[0] > convert_length:
+                converted = converted[converted.shape[0] - convert_length :]
             converted = _resample_formant_output(converted, real_output_size, alpha)
         elif real_output_size == 0:
             converted = converted[converted.shape[0] :]
         elif converted.shape[0] > real_output_size:
             converted = converted[converted.shape[0] - real_output_size :]
-        self.feature_buffer = unshifted_feats
 
         if converted.dtype != np.float32 or not converted.flags.writeable:
             converted = converted.astype(np.float32)
@@ -993,8 +1204,78 @@ class RVCPipeline(VCPipeline):
         sanitize_nonfinite_inplace(converted)
         return converted
 
+    def get_onnx_sessions(self) -> list[Any]:
+        """Return active ONNX Runtime sessions across Standard and Boost execution paths."""
+        if self._boost_fused_runner is not None:
+            return [self._boost_fused_runner.onnx_session]
+        if self._boost_gpu_chain_runner is not None:
+            return [
+                getattr(self.pitch_estimator, "onnx_session"),
+                getattr(self.embedder, "onnx_session"),
+                self._boost_gpu_chain_runner.onnx_session,
+            ]
+        return [
+            getattr(self.pitch_estimator, "onnx_session"),
+            getattr(self.embedder, "onnx_session"),
+            getattr(self.rvc, "onnx_session"),
+        ]
+
     def get_pipeline_info(self) -> RVCPipelineInfo:
-        inferencer_info = self.rvc.get_info()
+        if self._boost_fused_runner is not None:
+            fused = self._boost_fused_runner
+            providers = fused.onnx_session.get_providers()
+            provider_opts = str(fused.onnx_session.get_provider_options())
+            cand_opts = str(fused.candidate_onnx_provider_options)
+            assert self._boost_embedder_path is not None and self._boost_rvc_path is not None
+            return RVCPipelineInfo(
+                slot_index=self.slot_index,
+                model_id=getattr(self, "model_id", None),
+                input_sample_rate=self.get_input_sample_rate(),
+                output_sample_rate=self.get_output_sample_rate(),
+                chunk_sec=self.get_chunk_sec(),
+                slot_info=self.slot_info.model_dump(),
+                embedder_info=EmbedderInfo(
+                    embedder_type=self.embedder_type,
+                    model_file=self._boost_embedder_path,
+                    device_id=self.gpu_device_id,
+                    candidate_onnx_providers=fused.candidate_onnx_providers,
+                    candidate_onnx_provider_options=cand_opts,
+                    onnx_providers=providers,
+                    onnx_provider_options=provider_opts,
+                ),
+                pitch_estimator_info=PitchEstimatorInfo(
+                    pitch_estimator_type=self.pitch_estimator_type,
+                    model_file=self._boost_pitch_path,
+                    device_id=self.gpu_device_id,
+                    candidate_onnx_providers=fused.candidate_onnx_providers,
+                    candidate_onnx_provider_options=cand_opts,
+                    onnx_providers=providers,
+                    onnx_provider_options=provider_opts,
+                ),
+                inferencer_info=RVCInferencerInfo(
+                    inferencer_type=self._slot_info.inferencer_type,
+                    model_file=self._boost_rvc_path,
+                    device_id=self.gpu_device_id,
+                    candidate_onnx_providers=fused.candidate_onnx_providers,
+                    candidate_onnx_provider_options=cand_opts,
+                    onnx_providers=providers,
+                    onnx_provider_options=provider_opts,
+                ),
+            )
+        if self._boost_gpu_chain_runner is not None:
+            gpu = self._boost_gpu_chain_runner
+            assert self._boost_rvc_path is not None
+            inferencer_info = RVCInferencerInfo(
+                inferencer_type=self._slot_info.inferencer_type,
+                model_file=self._boost_rvc_path,
+                device_id=self.gpu_device_id,
+                candidate_onnx_providers=gpu.candidate_onnx_providers,
+                candidate_onnx_provider_options=str(gpu.candidate_onnx_provider_options),
+                onnx_providers=gpu.onnx_session.get_providers(),
+                onnx_provider_options=str(gpu.onnx_session.get_provider_options()),
+            )
+        else:
+            inferencer_info = self.rvc.get_info()
         return RVCPipelineInfo(
             slot_index=self.slot_index,
             model_id=getattr(self, "model_id", None),

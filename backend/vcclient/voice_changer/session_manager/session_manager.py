@@ -102,10 +102,13 @@ def is_session_recording_active() -> bool:
 
 
 def _build_state_locked() -> SessionState:
+    locked_fields = list(LOCKED_SESSION_FIELDS)
+    if _status in ("starting", "running") and _active_snapshot is not None and _active_snapshot.boost_mode:
+        locked_fields.append("formant_shift")
     return SessionState(
         status=_status,
         snapshot=_active_snapshot,
-        locked_fields=list(LOCKED_SESSION_FIELDS),
+        locked_fields=locked_fields,
         input_sample_rate=_input_sample_rate,
         output_sample_rate=_output_sample_rate,
         monitor_sample_rate=_monitor_sample_rate,
@@ -374,6 +377,8 @@ def _build_pipeline_cache_key(
         slot_info.is_f0,
         float(snapshot.chunk_sec),
         float(snapshot.extra_frame_sec),
+        bool(snapshot.boost_mode),
+        round(float(snapshot.formant_shift), 4) if (snapshot.boost_mode and slot_info.is_f0) else None,
         snapshot.pitch_estimator,
         device.id,
         device.canonical_id,
@@ -647,6 +652,13 @@ def put_session(
         conflicting = [
             field for field in LOCKED_SESSION_FIELDS if getattr(snapshot, field) != getattr(_active_snapshot, field)
         ]
+        if _active_snapshot.boost_mode and not math.isclose(
+            snapshot.formant_shift,
+            _active_snapshot.formant_shift,
+            rel_tol=0.0,
+            abs_tol=1e-6,
+        ):
+            conflicting.append("formant_shift")
         if conflicting:
             raise DomainApiError(
                 409,

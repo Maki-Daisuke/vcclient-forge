@@ -1272,3 +1272,63 @@ def test_session_updates_and_validates_live_voice_parameters_without_mutating_mo
         bad_res = client.put("/api/session", json={**base_snapshot, field: invalid_value})
         assert bad_res.status_code == 422
         assert bad_res.json()["code"] == "validation_error"
+
+
+def test_session_boost_mode_locks_formant_and_boost_flag_while_keeping_pitch_live(
+    session_env: tuple[TestClient, str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, id1, _id2 = session_env
+    build_count = 0
+
+    def fake_get_pipeline(cls, slot_info, *, device=None, extra_frame_sec=None, snapshot_getter=None):
+        nonlocal build_count
+        build_count += 1
+        return _DummyPipeline(slot_info, snapshot_getter=snapshot_getter, extra_frame_sec=extra_frame_sec)
+
+    monkeypatch.setattr(PipelineManager, "get_pipeline", classmethod(fake_get_pipeline))
+
+    assert "boost_mode" in LOCKED_SESSION_FIELDS
+    base_snapshot = {
+        "model_id": id1,
+        "input_mode": "client",
+        "boost_mode": True,
+        "pitch_shift": 0,
+        "input_pitch_shift": 0,
+        "formant_shift": 0.5,
+    }
+    start_res = client.put("/api/session", json=base_snapshot)
+    assert start_res.status_code == 202
+    running = _wait_for_status(client, "running")
+    assert running["snapshot"]["boost_mode"] is True
+    assert "formant_shift" in running["locked_fields"]
+
+    # Pitch and input pitch remain live-mutable in Boost Mode.
+    live_pitch = client.put("/api/session", json={**base_snapshot, "pitch_shift": 4, "input_pitch_shift": -2})
+    assert live_pitch.status_code == 200
+    assert live_pitch.json()["snapshot"]["pitch_shift"] == 4
+    assert live_pitch.json()["snapshot"]["input_pitch_shift"] == -2
+
+    # Changing boost_mode or formant_shift while running is rejected with 409.
+    boost_conflict = client.put(
+        "/api/session",
+        json={**base_snapshot, "pitch_shift": 4, "input_pitch_shift": -2, "boost_mode": False},
+    )
+    assert boost_conflict.status_code == 409
+    assert boost_conflict.json()["code"] == "session_rebuild_required"
+    assert "boost_mode" in boost_conflict.json()["details"]["conflicting_fields"]
+
+    formant_conflict = client.put(
+        "/api/session",
+        json={**base_snapshot, "pitch_shift": 4, "input_pitch_shift": -2, "formant_shift": 1.2},
+    )
+    assert formant_conflict.status_code == 409
+    assert formant_conflict.json()["code"] == "session_rebuild_required"
+    assert "formant_shift" in formant_conflict.json()["details"]["conflicting_fields"]
+
+    # Stopping and restarting with a different formant_shift in Boost Mode rebuilds the pipeline.
+    assert client.delete("/api/session").status_code == 200
+    assert build_count == 1
+    assert client.put("/api/session", json={**base_snapshot, "formant_shift": 1.2}).status_code == 202
+    _wait_for_status(client, "running")
+    assert build_count == 2

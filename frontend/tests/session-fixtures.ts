@@ -86,14 +86,18 @@ export async function mockSession(page: Page, options: { expandSections?: boolea
         index_ratio: activeModel?.index_ratio ?? 0,
         chunk_sec: activeModel?.chunk_sec ?? 0.5,
         pitch_estimator: activeModel?.pitch_estimator ?? 'rmvpe',
+        boost_mode: Boolean(state.config.boost_mode),
         ...snapshotValue,
         pass_through: state.passThrough,
         recording: state.recording,
       };
+      const lockedFields = snap?.boost_mode === true
+        ? [...LOCKED_SESSION_FIELDS, 'formant_shift']
+        : LOCKED_SESSION_FIELDS;
       return {
         status,
         snapshot: snap,
-        locked_fields: LOCKED_SESSION_FIELDS,
+        locked_fields: lockedFields,
         input_sample_rate: status === 'running' ? state.inputSampleRate : null,
         output_sample_rate: status === 'running' ? state.outputSampleRate : null,
         monitor_sample_rate: status === 'running'
@@ -337,6 +341,9 @@ export async function mockSession(page: Page, options: { expandSections?: boolea
       // Live session update while running
       const activeSnap = (state.buildSessionResponse().snapshot ?? {}) as Record<string, unknown>;
       const conflicting = LOCKED_SESSION_FIELDS.filter(field => payload[field] !== activeSnap[field]);
+      if (activeSnap.boost_mode === true && payload.formant_shift !== activeSnap.formant_shift) {
+        conflicting.push('formant_shift');
+      }
       if (conflicting.length > 0) {
         --state.inFlight;
         return route.fulfill({

@@ -494,3 +494,47 @@ def test_rvc_pipeline_f0_rolling_history_steady_state_zero_alloc(synthetic_rvc_m
         pipeline.run(ch, real_crossfade_sec=0.03)
     peak = _measure_peak_alloc_bytes(lambda: pipeline.run(chunks[3], real_crossfade_sec=0.03))
     assert peak < 6144
+
+
+def test_rvc_pipeline_boost_fused_steady_state_zero_alloc(
+    synthetic_rvc_modules,
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.test_rvc_progressive_trim import _build_structured_rvc_onnx
+    from vcclient.device import rvc_boost
+    from vcclient.voice_changer.session_manager.data_types import SessionSnapshot
+
+    monkeypatch.setattr(rvc_boost, "BoostOnnxCacheDir", tmp_path / "boost_cache")
+    model_path = _build_structured_rvc_onnx(tmp_path / "boost_alloc.onnx", is_f0=True, channels=768, upsample_rate=400)
+    rng = np.random.default_rng(11)
+    slot_info = RVCSlotInfo(
+        slot_index=0,
+        model_id="test_boost_alloc",
+        voice_changer_type="RVC",
+        inferencer_type="onnxRVC",
+        model_file=model_path,
+        is_f0=True,
+        sample_rate=40000,
+        emb_channels=768,
+        chunk_sec=0.08,
+    )
+    snapshot = SessionSnapshot(
+        model_id="test_boost_alloc",
+        extra_frame_sec=0.4,
+        boost_mode=True,
+        noise_gate=-100.0,
+        pitch_shift=3,
+        index_ratio=0.0,
+        formant_shift=0.0,
+        chunk_sec=0.08,
+        pitch_estimator="rmvpe",
+    )
+    pipeline = RVCPipeline(slot_info, device=0, extra_frame_sec=0.4, snapshot_getter=lambda: snapshot)
+    assert pipeline._boost_fused_runner is not None
+    chunks = [rng.uniform(0.05, 0.35, 1280).astype(np.float32) for _ in range(4)]
+
+    for ch in chunks[:3]:
+        pipeline.run(ch, real_crossfade_sec=0.03)
+    peak = _measure_peak_alloc_bytes(lambda: pipeline.run(chunks[3], real_crossfade_sec=0.03))
+    assert peak < 6144
