@@ -62,6 +62,34 @@ The first time you run a model on `[TensorRT-RTX]`, `[OpenVINO]`, or `[CoreML]`,
 
 Use **Auto-select** in **Inference Settings** after changing hardware or drivers to test available devices and pick a recommended chunk size.
 
+### Prevent NVIDIA GPU and VRAM Downclocking
+
+Real-time voice conversion runs in short periodic bursts (a few milliseconds of GPU work every `50`–`100 ms`), leaving the GPU idle between chunks. On fast NVIDIA GPUs, low average utilization can cause the driver to enter power-saving states (such as `P5` or `P8`), lowering both the GPU core clock and the **VRAM clock** and increasing **Conversion time**. Per-application 3D power settings in NVIDIA Control Panel often do not prevent downclocking for compute-only backend processes, and locking only the GPU core clock (`nvidia-smi -lgc`) still allows VRAM clocks to drop between chunks.
+
+To inspect current clocks and lock both core and VRAM clocks during low-latency sessions, open an **Administrator** terminal on Windows (or prefix commands with `sudo` on Linux):
+
+1. Check the active performance state, current clocks, and supported clock values (plus runtime memory-clock lock support via `nvidia-smi -lmci`):
+
+   ```powershell
+   nvidia-smi --query-gpu=name,pstate,clocks.current.graphics,clocks.max.graphics,clocks.current.memory,clocks.max.memory --format=csv
+   nvidia-smi --query-supported-clocks=graphics,memory --format=csv
+   nvidia-smi -lmci
+   ```
+
+2. Lock both GPU core clocks (`-lgc <min>,<max>`) and VRAM clocks (`-lmc <min>,<max>`) using supported values for your GPU (add `-i <gpu_index>` on multi-GPU systems; example values below are from an RTX 4090):
+
+   ```powershell
+   nvidia-smi -lgc 2520,3105
+   nvidia-smi -lmc 10501,10501
+   ```
+
+3. Reset both clocks back to default power management when finished (locks also reset on OS reboot, and keeping them active raises idle GPU power draw):
+
+   ```powershell
+   nvidia-smi -rmc
+   nvidia-smi -rgc
+   ```
+
 ## Clean, Noise-Free Input
 
 Expand **Noise Suppression** to clean up microphone audio before conversion.
