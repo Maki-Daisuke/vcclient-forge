@@ -82,14 +82,14 @@ def test_coreml_two_tier_provider_resolution(monkeypatch: pytest.MonkeyPatch):
 def test_calculate_target_feats_length():
     from vcclient.device.coreml_patch import calculate_target_feats_length
 
-    # Table driven tests for standard chunk configurations
+    # Table driven tests for standard chunk configurations (full enc_frames without legacy // 360 trim)
     cases = [
-        (0.15, 22),
-        (0.25, 32),
-        (0.30, 38),
-        (0.35, 42),
-        (0.40, 48),
-        (0.50, 58),
+        (0.15, 52),
+        (0.25, 62),
+        (0.30, 68),
+        (0.35, 72),
+        (0.40, 78),
+        (0.50, 88),
     ]
     for chunk_sec, expected_frames in cases:
         frames = calculate_target_feats_length(chunk_sec, extra_frame_sec=0.34)
@@ -178,6 +178,46 @@ def test_device_config_create_session_coreml_two_tier(monkeypatch: pytest.Monkey
     assert opts2[0]["ModelFormat"] == "NeuralNetwork"
     assert opts2[0]["RequireStaticInputShapes"] == "0"
     assert "dynamic" in opts2[0]["ModelCacheDirectory"]
+
+
+def test_device_config_create_session_coreml_uses_trimmed_dec_frames(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.test_rvc_progressive_trim import _build_structured_rvc_onnx
+    from vcclient.device.rvc_trim_patch import RvcTrimPlan
+
+    dev = DeviceConfig(
+        id=2,
+        canonical_id="coreml:gpu:0",
+        provider="coreml",
+        device_index=0,
+        device_type="GPU",
+        name="[CoreML] Apple M2 (GPU + CPU)",
+        metadata={"compute_units": "CPUAndGPU"},
+    )
+    monkeypatch.setattr(ort, "get_available_providers", lambda: ["CoreMLExecutionProvider", "CPUExecutionProvider"])
+
+    recorded_options = []
+
+    class DummySession:
+        def __init__(self, path_or_bytes, providers=None, provider_options=None, sess_options=None):
+            recorded_options.append((providers, provider_options))
+
+        def get_providers(self):
+            return ["CoreMLExecutionProvider", "CPUExecutionProvider"]
+
+    monkeypatch.setattr(ort, "InferenceSession", DummySession)
+
+    struct_path = _build_structured_rvc_onnx(tmp_path / "struct_f0.onnx", is_f0=True, channels=8, upsample_rate=4)
+    trim_plan = RvcTrimPlan(enc_frames=60, flow_frames=40, dec_frames=16)
+    dev.create_session(struct_path, patch_type="rvc", target_frames=60, upsample_rate=400, trim_plan=trim_plan)
+
+    assert len(recorded_options) == 1
+    _, opts = recorded_options[0]
+    assert opts[0]["ModelFormat"] == "MLProgram"
+    assert opts[0]["RequireStaticInputShapes"] == "1"
+    assert "frames_60_f40_d16" in opts[0]["ModelCacheDirectory"]
 
 
 def test_rvc_inferencer_static_shape_padding_and_slicing(tmp_path: Path) -> None:

@@ -64,28 +64,19 @@ class RMVPEOnnxPitchEstimator(PitchEstimator):
         self._buf_slot = slot ^ 1
         return self._coarse_bufs[slot], self._pitch_bufs[slot], self._mel_scratch
 
-    def estimate(
+    def estimate_raw(
         self,
         audio: np.ndarray,
-        prev_pitch: np.ndarray | None = None,
-        up_key: int = 0,
         sample_rate: int = 16000,
-        window_length: int = 0,
+        window_length: int = 160,
         silence_front_sec: float = 0.0,
-    ) -> tuple[np.ndarray, np.ndarray]:
+    ) -> np.ndarray:
         try:
             if not isinstance(audio, np.ndarray):
                 raise TypeError(f"audio should be np.ndarray, got {type(audio)}")
-            if prev_pitch is not None and not isinstance(prev_pitch, np.ndarray):
-                raise TypeError(f"prev_pitch should be np.ndarray, got {type(prev_pitch)}")
-
             if audio.ndim != 1:
                 raise RuntimeError(
                     f"Exception in {self.__class__.__name__} audio.ndim is not 1 (size: {audio.ndim}, {audio.shape})"
-                )
-            if prev_pitch is not None and prev_pitch.ndim != 2:
-                raise RuntimeError(
-                    f"Exception in {self.__class__.__name__} prev_pitch.ndim is not 2 (size: {prev_pitch.ndim}, {prev_pitch.shape})"
                 )
 
             pitch_length = audio.shape[0] // window_length
@@ -135,6 +126,45 @@ class RMVPEOnnxPitchEstimator(PitchEstimator):
                 },
             )
             f0 = np.asarray(raw_pitch).reshape(-1)
+            if pitch_length == 0:
+                return f0[:0]
+            if f0.shape[0] > pitch_length:
+                return f0[f0.shape[0] - pitch_length :]
+            return f0
+        except Exception as e:
+            raise RuntimeError(f"Exception in {self.__class__.__name__}: {e}") from e
+
+    def estimate(
+        self,
+        audio: np.ndarray,
+        prev_pitch: np.ndarray | None = None,
+        up_key: int = 0,
+        sample_rate: int = 16000,
+        window_length: int = 0,
+        silence_front_sec: float = 0.0,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        try:
+            if not isinstance(audio, np.ndarray):
+                raise TypeError(f"audio should be np.ndarray, got {type(audio)}")
+            if prev_pitch is not None and not isinstance(prev_pitch, np.ndarray):
+                raise TypeError(f"prev_pitch should be np.ndarray, got {type(prev_pitch)}")
+
+            if audio.ndim != 1:
+                raise RuntimeError(
+                    f"Exception in {self.__class__.__name__} audio.ndim is not 1 (size: {audio.ndim}, {audio.shape})"
+                )
+            if prev_pitch is not None and prev_pitch.ndim != 2:
+                raise RuntimeError(
+                    f"Exception in {self.__class__.__name__} prev_pitch.ndim is not 2 (size: {prev_pitch.ndim}, {prev_pitch.shape})"
+                )
+
+            pitch_length = audio.shape[0] // window_length
+            f0 = self.estimate_raw(
+                audio,
+                sample_rate=sample_rate,
+                window_length=window_length,
+                silence_front_sec=silence_front_sec,
+            )
             f0_coarse, pitch, mel_scratch = self._acquire_output_buffers(pitch_length)
             pitch_row = pitch[0]
             if f0.shape[0] < pitch_length:

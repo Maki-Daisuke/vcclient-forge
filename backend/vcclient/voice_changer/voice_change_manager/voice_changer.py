@@ -159,7 +159,7 @@ class VoiceChanger(EventEmitter):
         conf = ConfigurationManager.get_instance().get_voice_changer_configuration()
         shape_changed = (
             isinstance(self.vc_pipeline, RVCPipeline)
-            and self.vc_pipeline.target_frames != self.vc_pipeline._calculate_target_feats_length()
+            and self.vc_pipeline.trim_plan != self.vc_pipeline._calculate_trim_plan()
         )
         gpu_changed = (
             self.vc_info.gpu_device_index != conf.gpu_device_id_int

@@ -358,7 +358,7 @@ def test_volume_sqrt_scaling_and_nonfinite_output_sanitization(
 def test_formant_shift_target_frames_and_unwarped_history(
     synthetic_rvc_modules: MinimalRvcOnnxModels,
 ) -> None:
-    assert calculate_target_feats_length(0.5, 0.34, max_formant_shift=MAX_FORMANT_SHIFT) == 69
+    assert calculate_target_feats_length(0.5, 0.34, max_formant_shift=MAX_FORMANT_SHIFT) == 88
     chunk = np.full(8000, 0.2, dtype=np.float32)
 
     for shift in (-3.0, 0.0, 3.0):
@@ -370,10 +370,11 @@ def test_formant_shift_target_frames_and_unwarped_history(
             formant_shift=shift,
         )
         out = pipeline.run(chunk, real_crossfade_sec=0.03)
-        assert pipeline.target_frames == 69
+        assert pipeline.target_frames == 88
+        assert pipeline.trim_plan.dec_frames == 66
         assert out.shape == (21680,)
-        assert pipeline.feature_buffer.shape == (1, 58, 768)
-        assert pipeline.pitchf_buffer is not None and pipeline.pitchf_buffer.shape == (1, 58)
+        assert pipeline.feature_buffer.shape == (1, 88, 768)
+        assert pipeline.pitchf_buffer is not None and pipeline.pitchf_buffer.shape == (1, 88)
 
     p_nof0_zero = _make_real_pipeline(
         synthetic_rvc_modules, is_f0=False, chunk_sec=0.5, extra_frame_sec=0.34, formant_shift=0.0
@@ -381,7 +382,8 @@ def test_formant_shift_target_frames_and_unwarped_history(
     p_nof0_shift = _make_real_pipeline(
         synthetic_rvc_modules, is_f0=False, chunk_sec=0.5, extra_frame_sec=0.34, formant_shift=2.5
     )
-    assert p_nof0_shift.target_frames == 58
+    assert p_nof0_shift.target_frames == 88
+    assert p_nof0_shift.trim_plan.dec_frames == 56
     np.testing.assert_allclose(
         p_nof0_shift.run(chunk, real_crossfade_sec=0.03),
         p_nof0_zero.run(chunk, real_crossfade_sec=0.03),

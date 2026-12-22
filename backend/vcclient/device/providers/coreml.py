@@ -81,6 +81,8 @@ def resolve_coreml_device_provider(
     model_format: str = "NeuralNetwork",
     require_static_shapes: bool = False,
     target_frames: int | None = None,
+    flow_frames: int | None = None,
+    dec_frames: int | None = None,
 ) -> tuple[list[str], list[dict[str, Any]]]:
     """Resolve CoreMLExecutionProvider options for a typed DeviceConfig."""
     compute_units = device.metadata.get("compute_units", "ALL")
@@ -93,7 +95,13 @@ def resolve_coreml_device_provider(
     try:
         unit_key = compute_units.lower()
         format_key = model_format.lower()
-        shape_key = f"frames_{target_frames}" if (require_static_shapes and target_frames is not None) else "dynamic"
+        if require_static_shapes and target_frames is not None:
+            if dec_frames is not None and flow_frames is not None and dec_frames < target_frames:
+                shape_key = f"frames_{target_frames}_f{flow_frames}_d{dec_frames}"
+            else:
+                shape_key = f"frames_{target_frames}"
+        else:
+            shape_key = "dynamic"
         cache_dir = CoreMLCacheDir / f"{unit_key}_{format_key}_{shape_key}"
         cache_dir.mkdir(parents=True, exist_ok=True)
         coreml_options["ModelCacheDirectory"] = str(cache_dir.resolve())
@@ -108,6 +116,8 @@ def prepare_coreml_model(
     patch_type: str | None = None,
     *,
     target_frames: int | None = None,
+    dec_frames: int | None = None,
+    flow_frames: int | None = None,
     upsample_rate: int = 400,
 ) -> tuple[str | bytes | Path, dict[str, Any]]:
     """Apply CoreML static shape optimizations and determine MLProgram/NeuralNetwork format."""
@@ -117,11 +127,13 @@ def prepare_coreml_model(
     if patch_type == "rvc" and target_frames is not None:
         from ..coreml_patch import COREML_CONV_MEMORY_LIMIT, patch_rvc_model_for_coreml
 
-        output_samples = target_frames * upsample_rate
+        effective_dec_frames = dec_frames if (dec_frames is not None and dec_frames < target_frames) else target_frames
+        output_samples = effective_dec_frames * upsample_rate
         if output_samples <= COREML_CONV_MEMORY_LIMIT:
             logger.info(
-                "Applying CoreML MLProgram static shape patch (target_frames=%d, output_samples=%d <= %d)",
+                "Applying CoreML MLProgram static shape patch (target_frames=%d, dec_frames=%d, output_samples=%d <= %d)",
                 target_frames,
+                effective_dec_frames,
                 output_samples,
                 COREML_CONV_MEMORY_LIMIT,
             )
@@ -142,4 +154,6 @@ def prepare_coreml_model(
         "model_format": model_format,
         "require_static_shapes": require_static_shapes,
         "target_frames": target_frames if require_static_shapes else None,
+        "flow_frames": flow_frames if require_static_shapes else None,
+        "dec_frames": dec_frames if require_static_shapes else None,
     }

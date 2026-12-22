@@ -50,7 +50,7 @@ def test_rebuilds_when_inference_frame_count_changes(
     conf = ConfigurationManager.get_instance().get_voice_changer_configuration()
     first_pipeline = vc.vc_pipeline
     assert first_pipeline is not None
-    assert first_pipeline.target_frames == 110
+    assert first_pipeline.target_frames == 554
 
     vc._check_reload_model_is_required_and_update()
     assert vc.vc_pipeline is first_pipeline
@@ -59,23 +59,39 @@ def test_rebuilds_when_inference_frame_count_changes(
     vc._check_reload_model_is_required_and_update()
     second_pipeline = vc.vc_pipeline
     assert second_pipeline is not None and second_pipeline is not first_pipeline
-    assert second_pipeline.target_frames == 70
+    assert second_pipeline.target_frames == 514
 
     slot.chunk_sec = 0.5
     vc._check_reload_model_is_required_and_update()
     third_pipeline = vc.vc_pipeline
     assert third_pipeline is not None and third_pipeline is not second_pipeline
-    assert third_pipeline.target_frames == 110
+    assert third_pipeline.target_frames == 554
 
     conf.extra_frame_sec = 0.34
     vc._check_reload_model_is_required_and_update()
     fourth_pipeline = vc.vc_pipeline
     assert fourth_pipeline is not None and fourth_pipeline is not third_pipeline
-    assert fourth_pipeline.target_frames == 69
-    assert calculate_target_feats_length(0.5, 0.34, max_formant_shift=0.0) == 58
+    assert fourth_pipeline.target_frames == 88
+    assert calculate_target_feats_length(0.5, 0.34, max_formant_shift=0.0) == 88
+
+    # Same enc_frames (56) with different dec_frames must still trigger a rebuild.
+    slot.chunk_sec = 0.08
+    conf.extra_frame_sec = 0.44
+    vc._check_reload_model_is_required_and_update()
+    fifth_pipeline = vc.vc_pipeline
+    assert fifth_pipeline is not None and fifth_pipeline is not fourth_pipeline
+    assert fifth_pipeline.trim_plan.enc_frames == 56
+
+    slot.chunk_sec = 0.12
+    conf.extra_frame_sec = 0.40
+    vc._check_reload_model_is_required_and_update()
+    sixth_pipeline = vc.vc_pipeline
+    assert sixth_pipeline is not None and sixth_pipeline is not fifth_pipeline
+    assert sixth_pipeline.trim_plan.enc_frames == 56
+    assert sixth_pipeline.trim_plan.dec_frames != fifth_pipeline.trim_plan.dec_frames
 
     vc._check_reload_model_is_required_and_update()
-    assert vc.vc_pipeline is fourth_pipeline
+    assert vc.vc_pipeline is sixth_pipeline
 
 
 def test_failed_shape_rebuild_does_not_silently_use_old_pipeline(
@@ -95,5 +111,5 @@ def test_failed_shape_rebuild_does_not_silently_use_old_pipeline(
         vc._check_reload_model_is_required_and_update()
 
     assert vc.vc_pipeline is not None
-    assert vc.vc_pipeline.target_frames == 110
+    assert vc.vc_pipeline.target_frames == 554
     assert conf.model_id == "model_1"

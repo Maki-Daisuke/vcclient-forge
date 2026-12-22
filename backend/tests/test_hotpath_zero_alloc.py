@@ -422,24 +422,29 @@ def test_rvc_pipeline_sliding_buffer_and_faiss_blending_match_reference(
     pipeline.run(chunks[1], real_crossfade_sec=0.03)
     assert pipeline.audio_buffer.ctypes.data == ptr_after_first
 
-    prev_feat_ref = pipeline.feature_buffer.copy()
+    assert pipeline._faiss_history_buf is not None
+    prev_hist_ref = pipeline._faiss_history_buf.copy()
+    prev_valid_bits = pipeline._faiss_valid_bits
+    prev_valid_ref = np.array(
+        [bool((prev_valid_bits >> i) & 1) for i in range(prev_hist_ref.shape[0])],
+        dtype=np.bool_,
+    )
     pipeline.run(chunks[2], real_crossfade_sec=0.03)
     assert pipeline.audio_buffer.ctypes.data == ptr_after_first
 
     raw_f = captured_raw_feats[2]
     latest_len = round(3200 / 320)
+    rem = raw_f.shape[1] - latest_len
     _, ix_ref = pipeline.index_data.search(raw_f[0, -latest_len:, :], 1)
-    retrieved_ref = np.concatenate(
-        [
-            np.zeros((raw_f.shape[1], 256), dtype=np.float32),
-            prev_feat_ref.squeeze(axis=0)[::2].astype(np.float32),
-            vectors[ix_ref.squeeze()],
-        ]
-    )[-raw_f.shape[1] :]
+    retrieved_prefix = np.where(
+        prev_valid_ref[latest_len:, np.newaxis],
+        prev_hist_ref[latest_len:],
+        raw_f[0, :rem],
+    )
+    retrieved_ref = np.concatenate([retrieved_prefix, vectors[ix_ref.squeeze()]], axis=0)
     blended_ref = retrieved_ref[np.newaxis, :] * 0.6 + 0.4 * raw_f
     upsampled_ref = np.repeat(blended_ref, 2, axis=1)
-    npy_offset = math.floor(0.2 * 16000) // 360
-    expected_feats_in = upsampled_ref[:, npy_offset * 2 :, :][:, -pipeline.target_frames :, :]
+    expected_feats_in = upsampled_ref[:, -pipeline.target_frames :, :]
 
     np.testing.assert_allclose(captured_feats_in[2], expected_feats_in, atol=1e-6)
 
@@ -454,4 +459,38 @@ def test_rvc_pipeline_sliding_buffer_and_faiss_blending_match_reference(
     finally:
         if was_gc_enabled:
             gc.enable()
+    assert peak < 6144
+
+
+def test_rvc_pipeline_f0_rolling_history_steady_state_zero_alloc(synthetic_rvc_modules) -> None:
+    from vcclient.voice_changer.session_manager.data_types import SessionSnapshot
+
+    rng = np.random.default_rng(7)
+    slot_info = RVCSlotInfo(
+        slot_index=0,
+        model_id="test_f0_alloc",
+        voice_changer_type="RVC",
+        inferencer_type="onnxRVC",
+        model_file=synthetic_rvc_modules.rvc_f0_768,
+        is_f0=True,
+        sample_rate=40000,
+        emb_channels=768,
+        chunk_sec=0.08,
+    )
+    snapshot = SessionSnapshot(
+        model_id="test_f0_alloc",
+        extra_frame_sec=0.4,
+        noise_gate=-100.0,
+        pitch_shift=3,
+        index_ratio=0.0,
+        formant_shift=0.0,
+        chunk_sec=0.08,
+        pitch_estimator="rmvpe",
+    )
+    pipeline = RVCPipeline(slot_info, device=0, extra_frame_sec=0.4, snapshot_getter=lambda: snapshot)
+    chunks = [rng.uniform(0.05, 0.35, 1280).astype(np.float32) for _ in range(4)]
+
+    for ch in chunks[:3]:
+        pipeline.run(ch, real_crossfade_sec=0.03)
+    peak = _measure_peak_alloc_bytes(lambda: pipeline.run(chunks[3], real_crossfade_sec=0.03))
     assert peak < 6144

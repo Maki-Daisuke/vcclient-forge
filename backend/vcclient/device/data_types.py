@@ -9,6 +9,8 @@ if TYPE_CHECKING:
 
     import onnxruntime
 
+    from .rvc_trim_patch import RvcTrimPlan
+
 ExecutionProviderType = Literal[
     "cpu",
     "cuda",
@@ -184,6 +186,7 @@ class DeviceConfig(BaseModel):
         *,
         target_frames: int | None = None,
         upsample_rate: int = 400,
+        trim_plan: RvcTrimPlan | None = None,
     ) -> tuple[onnxruntime.InferenceSession, list[str], list[dict[str, Any]]]:
         """Create an ONNX InferenceSession optimized for this compute device descriptor.
 
@@ -199,6 +202,16 @@ class DeviceConfig(BaseModel):
         target_device = self
         extra_resolve_kwargs: dict[str, Any] = {}
 
+        trimmed_dec_frames: int | None = None
+        trimmed_flow_frames: int | None = None
+        if patch_type == "rvc" and trim_plan is not None and trim_plan.is_trimmed:
+            from .rvc_trim_patch import patch_rvc_model_for_progressive_trim
+
+            model_payload, was_trimmed = patch_rvc_model_for_progressive_trim(model_payload, trim_plan)
+            if was_trimmed:
+                trimmed_dec_frames = trim_plan.dec_frames
+                trimmed_flow_frames = trim_plan.flow_frames
+
         # 1. Delegate provider-specific device/model preparation and static shape tuning
         if target_device.provider == "openvino":
             from .providers.openvino import prepare_openvino_model
@@ -212,6 +225,8 @@ class DeviceConfig(BaseModel):
                 model_payload,
                 patch_type,
                 target_frames=target_frames,
+                dec_frames=trimmed_dec_frames,
+                flow_frames=trimmed_flow_frames,
                 upsample_rate=upsample_rate,
             )
 

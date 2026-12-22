@@ -38,14 +38,23 @@ from .openvino_patch import (
 )
 from .ort_runner import OrtSingleOutputRunner
 from .runtime_env import setup_runtime_env
+from .rvc_trim_patch import (
+    FLOW_LEFT_RECEPTIVE_FIELD_FRAMES,
+    RvcTrimPlan,
+    calculate_rvc_trim_plan,
+    patch_rvc_model_for_progressive_trim,
+)
 
 __all__ = [
     "BENCHMARK_ITERATIONS",
     "COREML_CONV_MEMORY_LIMIT",
     "DeviceConfig",
     "FALLBACK_CHUNK_SEC",
+    "FLOW_LEFT_RECEPTIVE_FIELD_FRAMES",
     "OrtSingleOutputRunner",
     "PROBE_CHUNK_SEC",
+    "RvcTrimPlan",
+    "calculate_rvc_trim_plan",
     "calculate_target_feats_length",
     "find_openvino_ep_device",
     "find_tensorrt_rtx_ep_device",
@@ -62,6 +71,7 @@ __all__ = [
     "patch_rmvpe_model_for_openvino",
     "patch_rvc_model_for_coreml",
     "patch_rvc_model_for_openvino",
+    "patch_rvc_model_for_progressive_trim",
     "providers",
     "recommend_compute_device",
     "recommend_compute_device_and_chunk",

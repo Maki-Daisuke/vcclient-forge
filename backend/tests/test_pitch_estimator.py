@@ -125,27 +125,31 @@ def test_fcpe_onnx_estimation_handles_short_audio_and_440hz() -> None:
 
 
 @pytest.mark.parametrize(
-    ("samples", "aligned_samples"),
+    ("samples", "silence_front_sec", "aligned_samples"),
     [
-        (160, 4960),
-        (3200, 4960),
-        (4800, 4960),
-        (4960, 4960),
-        (4961, 4960),
-        (5120, 4960),
-        (10080, 10080),
-        (10240, 10080),
+        (160, 0.32, 4960),
+        (3200, 0.32, 4960),
+        (4800, 0.32, 4960),
+        (4960, 0.32, 4960),
+        (4961, 0.32, 4960),
+        (5120, 0.32, 4960),
+        (10080, 0.32, 10080),
+        (10240, 0.32, 10080),
+        (18080, 1.0, 15200),
+        (34080, 2.0, 30560),
     ],
 )
 def test_rmvpe_aligns_mel_frames_preserving_latest_audio_and_pitch(
     echo_rmvpe_onnx: Path,
     samples: int,
+    silence_front_sec: float,
     aligned_samples: int,
 ) -> None:
     estimator = RMVPEOnnxPitchEstimator("rmvpe", echo_rmvpe_onnx, device=0)
     audio = (np.arange(samples, dtype=np.float32) + 1.0) * 0.01
 
-    coarse, pitch = estimator.estimate(audio, sample_rate=16000, window_length=160, silence_front_sec=0.32)
+    raw = estimator.estimate_raw(audio, sample_rate=16000, window_length=160, silence_front_sec=silence_front_sec)
+    coarse, pitch = estimator.estimate(audio, sample_rate=16000, window_length=160, silence_front_sec=silence_front_sec)
 
     assert (aligned_samples // 160 + 1) % 32 == 0
     retained = min(samples, aligned_samples)
@@ -164,6 +168,8 @@ def test_rmvpe_aligns_mel_frames_preserving_latest_audio_and_pitch(
         if len(ref_raw) < expected_frames
         else ref_raw[-expected_frames:]
     )
+    assert raw.shape == (min(len(ref_raw), expected_frames),)
+    np.testing.assert_allclose(raw, expected[-raw.shape[0] :], rtol=1e-5, atol=1e-5)
     assert coarse.shape == pitch.shape == (1, expected_frames)
     np.testing.assert_allclose(pitch[0], expected, rtol=1e-5, atol=1e-5)
 

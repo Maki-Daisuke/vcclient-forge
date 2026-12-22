@@ -12,6 +12,8 @@ import samplerate as sr
 
 from vcclient.device import (
     DeviceConfig,
+    RvcTrimPlan,
+    calculate_rvc_trim_plan,
     get_device,
 )
 from vcclient.logger import logger
@@ -96,8 +98,15 @@ class RVCPipeline(VCPipeline):
     _silence_out_buf: np.ndarray | None = None
     _faiss_d_buf: np.ndarray | None = None
     _faiss_i_buf: np.ndarray | None = None
-    _faiss_full_buf: np.ndarray | None = None
+    _faiss_history_bufs: tuple[np.ndarray, np.ndarray] | None = None
+    _faiss_hist_slot: int = 0
+    _faiss_valid_bits: int = 0
     _feats_blended_buf: np.ndarray | None = None
+    _pitchf_bufs: tuple[np.ndarray, np.ndarray] | None = None
+    _pitchf_slot: int = 0
+    _shifted_pitch_buf: np.ndarray | None = None
+    _pitch_coarse_buf: np.ndarray | None = None
+    _pitch_mel_scratch: np.ndarray | None = None
     _upsampled_bufs: tuple[np.ndarray, np.ndarray] | None = None
     _upsampled_slot: int = 0
     _aligned_feats_buf: np.ndarray | None = None
@@ -151,8 +160,9 @@ class RVCPipeline(VCPipeline):
         self.pitch_estimator_type = slot_info.pitch_estimator
         if slot_info.model_file is None:
             raise ValueError(f"RVC slot {slot_info.slot_index} has no model file configured.")
-        target_frames = self._calculate_target_feats_length()
-        self.target_frames = target_frames
+        trim_plan = self._calculate_trim_plan()
+        self.trim_plan = trim_plan
+        self.target_frames = trim_plan.enc_frames
         model_path = (
             slot_info.model_file
             if slot_info.model_file.is_absolute()
@@ -196,8 +206,9 @@ class RVCPipeline(VCPipeline):
                 model_path,
                 self.device,
                 inferencer_type_version=cast(RVCInferencerOnnxVersion, slot_info.version),
-                target_frames=target_frames,
+                target_frames=trim_plan.enc_frames,
                 sample_rate=self.get_output_sample_rate(),
+                trim_plan=trim_plan,
             ),
         )
         if slot_info.index_file is not None:
@@ -211,15 +222,27 @@ class RVCPipeline(VCPipeline):
             self.index_data = None
         self.reset_buffers()
 
+    @property
+    def _faiss_history_buf(self) -> np.ndarray | None:
+        if self._faiss_history_bufs is None:
+            return None
+        return self._faiss_history_bufs[self._faiss_hist_slot]
+
     def reset_buffers(self) -> None:
         """Reset streaming audio, pitch, feature, and noise-gate buffers."""
         self.audio_buffer = np.zeros(16384, dtype=np.float32)
         self.pitchf_buffer = np.zeros((1, 1), dtype=np.float32)
+        self._pitchf_bufs = None
+        self._pitchf_slot = 0
         emb_channels = getattr(self, "emb_channels", None)
         if emb_channels not in (256, 768):
             slot_channels = getattr(self.slot_info, "emb_channels", 768)
             emb_channels = slot_channels if slot_channels in (256, 768) else 768
         self.feature_buffer = np.zeros((1, 1, emb_channels), dtype=np.float32)
+        if self._faiss_history_bufs is not None:
+            self._faiss_history_bufs[0].fill(0.0)
+            self._faiss_history_bufs[1].fill(0.0)
+        self._faiss_valid_bits = 0
         self.is_gate_open = True
         self.noise_gate_below_threshold_samples = 0
 
@@ -384,9 +407,7 @@ class RVCPipeline(VCPipeline):
                 return float(snap.chunk_sec)
         return self.slot_info.chunk_sec
 
-    def _calculate_target_feats_length(self) -> int:
-        from vcclient.device.coreml_patch import calculate_target_feats_length
-
+    def _calculate_trim_plan(self) -> RvcTrimPlan:
         fixed_extra = getattr(self, "_fixed_extra_frame_sec", None)
         if fixed_extra is not None:
             extra_frame_sec = float(fixed_extra)
@@ -398,11 +419,14 @@ class RVCPipeline(VCPipeline):
             else:
                 extra_frame_sec = ConfigurationManager.get_instance().get_voice_changer_configuration().extra_frame_sec
         chunk_sec = self.get_chunk_sec()
-        return calculate_target_feats_length(
+        return calculate_rvc_trim_plan(
             chunk_sec=chunk_sec,
             extra_frame_sec=extra_frame_sec,
             max_formant_shift=MAX_FORMANT_SHIFT if self._slot_info.is_f0 else 0.0,
         )
+
+    def _calculate_target_feats_length(self) -> int:
+        return self._calculate_trim_plan().enc_frames
 
     def needs_crossfade(self) -> bool:
         return True
@@ -636,6 +660,194 @@ class RVCPipeline(VCPipeline):
         """Check short RMS windows through the newest input, including the crossfade region."""
         return has_noise_gate_onset(samples, threshold_db, self.get_input_sample_rate())
 
+    def _advance_pitch_history_silence(self, hop_frames: int) -> None:
+        buf = self.pitchf_buffer
+        if buf is None or buf.shape[1] == 0 or hop_frames <= 0:
+            return
+        buf_len = buf.shape[1]
+        if hop_frames >= buf_len:
+            buf.fill(0.0)
+            return
+        if self._pitchf_bufs is None or self._pitchf_bufs[0].shape != (1, buf_len):
+            buf0 = np.zeros((1, buf_len), dtype=np.float32)
+            buf1 = np.zeros((1, buf_len), dtype=np.float32)
+            np.copyto(buf0, buf, casting="unsafe")
+            self._pitchf_bufs = (buf0, buf1)
+            self._pitchf_slot = 0
+        elif buf is not self._pitchf_bufs[self._pitchf_slot]:
+            np.copyto(self._pitchf_bufs[self._pitchf_slot], buf, casting="unsafe")
+        src = self._pitchf_bufs[self._pitchf_slot]
+        next_slot = self._pitchf_slot ^ 1
+        dst = self._pitchf_bufs[next_slot]
+        keep = buf_len - hop_frames
+        np.copyto(dst[0, :keep], src[0, hop_frames:])
+        dst[0, keep:].fill(0.0)
+        self._pitchf_slot = next_slot
+        self.pitchf_buffer = dst
+
+    def _advance_faiss_history_silence(self, query_len: int) -> None:
+        if self._faiss_history_bufs is None or query_len <= 0:
+            return
+        src = self._faiss_history_bufs[self._faiss_hist_slot]
+        hist_len = src.shape[0]
+        if query_len >= hist_len:
+            self._faiss_valid_bits = 0
+            return
+        next_slot = self._faiss_hist_slot ^ 1
+        dst = self._faiss_history_bufs[next_slot]
+        np.copyto(dst[: hist_len - query_len], src[query_len:])
+        self._faiss_hist_slot = next_slot
+        self._faiss_valid_bits >>= query_len
+
+    def _update_rolling_f0(
+        self,
+        raw_f0_tail: np.ndarray,
+        hist_len: int,
+        hop_frames: int,
+        pitch_shift: int,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        prev = self.pitchf_buffer
+        if (
+            self._pitchf_bufs is None
+            or self._pitchf_bufs[0].shape != (1, hist_len)
+            or prev is not self._pitchf_bufs[self._pitchf_slot]
+        ):
+            buf0 = np.zeros((1, hist_len), dtype=np.float32)
+            buf1 = np.zeros((1, hist_len), dtype=np.float32)
+            if prev is not None and prev.ndim == 2 and prev.shape[1] > 0 and hop_frames < hist_len:
+                old_row = prev[0]
+                dst_end = hist_len - max(0, hop_frames)
+                copy_old = min(old_row.shape[0], dst_end)
+                if copy_old > 0:
+                    np.copyto(
+                        buf0[0, dst_end - copy_old : dst_end],
+                        old_row[old_row.shape[0] - copy_old :],
+                        casting="unsafe",
+                    )
+            self._pitchf_bufs = (buf0, buf1)
+            self._pitchf_slot = 0
+            self.pitchf_buffer = buf0
+        elif hop_frames > 0:
+            if hop_frames >= hist_len:
+                self._pitchf_bufs[self._pitchf_slot].fill(0.0)
+                self.pitchf_buffer = self._pitchf_bufs[self._pitchf_slot]
+            else:
+                src = self._pitchf_bufs[self._pitchf_slot]
+                next_slot = self._pitchf_slot ^ 1
+                dst = self._pitchf_bufs[next_slot]
+                keep = hist_len - hop_frames
+                np.copyto(dst[0, :keep], src[0, hop_frames:])
+                dst[0, keep:].fill(0.0)
+                self._pitchf_slot = next_slot
+                self.pitchf_buffer = dst
+
+        assert self.pitchf_buffer is not None
+        copy_len = min(hist_len, raw_f0_tail.shape[0])
+        if copy_len > 0:
+            np.copyto(
+                self.pitchf_buffer[0, hist_len - copy_len :],
+                raw_f0_tail[raw_f0_tail.shape[0] - copy_len :],
+                casting="unsafe",
+            )
+
+        if self._shifted_pitch_buf is None or self._shifted_pitch_buf.shape != (1, hist_len):
+            self._shifted_pitch_buf = np.empty((1, hist_len), dtype=np.float32)
+            self._pitch_coarse_buf = np.empty((1, hist_len), dtype=np.int64)
+            self._pitch_mel_scratch = np.empty((1, hist_len), dtype=np.float64)
+        assert self._pitch_coarse_buf is not None and self._pitch_mel_scratch is not None
+
+        np.copyto(self._shifted_pitch_buf, self.pitchf_buffer)
+        if pitch_shift != 0:
+            self._shifted_pitch_buf *= np.float32(pow(2.0, pitch_shift / 12.0))
+        quantize_f0_mel_inplace(self._shifted_pitch_buf, self._pitch_mel_scratch, self._pitch_coarse_buf)
+        return self._pitch_coarse_buf, self._shifted_pitch_buf
+
+    def _apply_faiss_index(
+        self,
+        feats: np.ndarray,
+        index: faiss.Index,
+        index_ratio: float,
+        query_len: int,
+    ) -> np.ndarray:
+        ntotal = int(index.ntotal)
+        new_feats = feats[0]
+        feats_length = new_feats.shape[0]
+        feats_channels = new_feats.shape[1]
+        query_len = min(feats_length, max(0, query_len))
+        rem = feats_length - query_len
+
+        if self._faiss_history_bufs is None or self._faiss_history_bufs[0].shape != (feats_length, feats_channels):
+            new_hist0 = np.zeros((feats_length, feats_channels), dtype=np.float32)
+            new_hist1 = np.zeros((feats_length, feats_channels), dtype=np.float32)
+            new_valid_bits = 0
+            old_bufs = self._faiss_history_bufs
+            if old_bufs is not None:
+                old_hist = old_bufs[self._faiss_hist_slot]
+                old_len = old_hist.shape[0]
+                if old_hist.shape[1] == feats_channels and old_len > 0:
+                    copy_old = min(feats_length, old_len)
+                    np.copyto(
+                        new_hist0[feats_length - copy_old :],
+                        old_hist[old_len - copy_old :],
+                        casting="unsafe",
+                    )
+                    full_mask = (1 << feats_length) - 1
+                    if feats_length >= old_len:
+                        new_valid_bits = (self._faiss_valid_bits << (feats_length - old_len)) & full_mask
+                    else:
+                        new_valid_bits = (self._faiss_valid_bits >> (old_len - feats_length)) & full_mask
+            self._faiss_history_bufs = (new_hist0, new_hist1)
+            self._faiss_hist_slot = 0
+            self._faiss_valid_bits = new_valid_bits
+            self._feats_blended_buf = np.empty((1, feats_length, feats_channels), dtype=np.float32)
+        assert self._feats_blended_buf is not None
+
+        src = self._faiss_history_bufs[self._faiss_hist_slot]
+        blended_buf = self._feats_blended_buf
+
+        if query_len > 0:
+            next_slot = self._faiss_hist_slot ^ 1
+            dst = self._faiss_history_bufs[next_slot]
+            if rem > 0:
+                np.copyto(dst[:rem], src[query_len:])
+            self._faiss_hist_slot = next_slot
+            self._faiss_valid_bits >>= query_len
+
+            query_slice = new_feats[rem:, :]
+            queries = (
+                query_slice
+                if query_slice.dtype == np.float32 and query_slice.flags.c_contiguous
+                else np.ascontiguousarray(query_slice, dtype=np.float32)
+            )
+            if self._faiss_d_buf is None or self._faiss_d_buf.shape[0] != query_len:
+                self._faiss_d_buf = np.empty((query_len, 1), dtype=np.float32)
+                self._faiss_i_buf = np.empty((query_len, 1), dtype=np.int64)
+            assert self._faiss_i_buf is not None
+            index.search(queries, 1, D=self._faiss_d_buf, I=self._faiss_i_buf)
+            _reconstruct_faiss_queries(
+                index,
+                ntotal,
+                self._faiss_i_buf,
+                queries,
+                dst[rem:],
+            )
+            self._faiss_valid_bits |= ((1 << query_len) - 1) << rem
+        else:
+            dst = src
+
+        # Leave uncached prefix frames equal to new_feats (unattenuated) without marking them valid.
+        prefix_mask = (1 << rem) - 1
+        if rem > 0 and (self._faiss_valid_bits & prefix_mask) != prefix_mask:
+            for row_idx in range(rem):
+                if not ((self._faiss_valid_bits >> row_idx) & 1):
+                    np.copyto(dst[row_idx], new_feats[row_idx], casting="unsafe")
+
+        # Blend: index_ratio * retrieved + (1 - index_ratio) * feats = feats + index_ratio * (retrieved - feats)
+        np.subtract(dst, new_feats, out=blended_buf[0])
+        blended_buf[0] *= np.float32(index_ratio)
+        np.add(blended_buf[0], new_feats, out=blended_buf[0])
+        return blended_buf
+
     def run(self, audio: np.ndarray, real_crossfade_sec: float) -> np.ndarray:
         if not isinstance(audio, np.ndarray):
             raise TypeError(f"audio must be a numpy array, got {type(audio).__name__}")
@@ -644,6 +856,8 @@ class RVCPipeline(VCPipeline):
         if audio.dtype not in (np.float32, np.float64):
             raise TypeError(f"audio should be float32 or float64, got {audio.dtype}.")
         input_sample_num = audio.shape[0]
+        hop_frames = max(0, round(input_sample_num / self.processing_window))
+        query_len = max(0, round(input_sample_num / EMBEDDER_HOP_SAMPLES))
         getter = getattr(self, "_snapshot_getter", None)
         snap = getter() if getter is not None else None
         if snap is not None:
@@ -667,7 +881,7 @@ class RVCPipeline(VCPipeline):
 
         new_audio = audio
         data = self._generate_inputs(audio, crossfacde_overlap_sec, extra_frame_sec)
-        audio, prev_pitch, prev_feature, convert_size, vol, real_output_size = data
+        audio, _prev_pitch, _prev_feature, _convert_size, vol, real_output_size = data
 
         reference_volume = 1
         if vol < 1e-06:
@@ -687,86 +901,22 @@ class RVCPipeline(VCPipeline):
                 noise_gate,
                 noise_gate - 5.0,
             )
+            self._advance_pitch_history_silence(hop_frames)
+            self._advance_faiss_history_silence(query_len)
             if self._silence_out_buf is None or self._silence_out_buf.shape[0] != real_output_size:
                 self._silence_out_buf = np.zeros(real_output_size, dtype=np.float32)
             else:
                 self._silence_out_buf.fill(0.0)
             return self._silence_out_buf
 
-        if is_f0:
-            pitch_coarse, pitch = self.pitch_estimator.estimate(
-                audio,
-                prev_pitch,
-                pitch_shift,
-                self.get_input_sample_rate(),
-                self.processing_window,
-                extra_frame_sec,
-            )
-        else:
-            pitch_coarse, pitch = None, None
-
         feats = self.embedder.extract_features(audio)
         if index_data is not None and index_ratio > 0 and feats.shape[1] > 0 and index_data.ntotal > 0:
-            index = index_data
-            ntotal = int(index.ntotal)
-            new_feats = feats[0]
-            feats_length = new_feats.shape[0]
-            feats_channels = new_feats.shape[1]
-            query_len = min(feats_length, max(0, round(input_sample_num / EMBEDDER_HOP_SAMPLES)))
-            if self._faiss_full_buf is None or self._faiss_full_buf.shape != (feats_length, feats_channels):
-                self._faiss_full_buf = np.empty((feats_length, feats_channels), dtype=np.float32)
-                self._feats_blended_buf = np.empty((1, feats_length, feats_channels), dtype=np.float32)
-            assert self._feats_blended_buf is not None
-            full_buf = self._faiss_full_buf
-            blended_buf = self._feats_blended_buf
+            feats = self._apply_faiss_index(feats, index_data, index_ratio, query_len)
+        else:
+            self._advance_faiss_history_silence(query_len)
 
-            if query_len > 0:
-                query_slice = new_feats[feats_length - query_len :, :]
-                queries = (
-                    query_slice
-                    if query_slice.dtype == np.float32 and query_slice.flags.c_contiguous
-                    else np.ascontiguousarray(query_slice, dtype=np.float32)
-                )
-                if self._faiss_d_buf is None or self._faiss_d_buf.shape[0] != query_len:
-                    self._faiss_d_buf = np.empty((query_len, 1), dtype=np.float32)
-                    self._faiss_i_buf = np.empty((query_len, 1), dtype=np.int64)
-                assert self._faiss_i_buf is not None
-                index.search(queries, 1, D=self._faiss_d_buf, I=self._faiss_i_buf)
-                _reconstruct_faiss_queries(
-                    index,
-                    ntotal,
-                    self._faiss_i_buf,
-                    queries,
-                    full_buf[feats_length - query_len :],
-                )
-
-            rem = feats_length - query_len
-            if rem > 0:
-                if prev_feature is not None and prev_feature.size > 0:
-                    prev_50 = prev_feature[0, ::2]
-                    copy_prev = min(rem, prev_50.shape[0])
-                    zero_prefix = rem - copy_prev
-                    if zero_prefix > 0:
-                        full_buf[:zero_prefix].fill(0.0)
-                    if copy_prev > 0:
-                        np.copyto(
-                            full_buf[zero_prefix:rem],
-                            prev_50[prev_50.shape[0] - copy_prev :],
-                            casting="unsafe",
-                        )
-                else:
-                    full_buf[:rem].fill(0.0)
-
-            # Blend: index_ratio * retrieved + (1 - index_ratio) * feats = feats + index_ratio * (retrieved - feats)
-            np.subtract(full_buf, new_feats, out=blended_buf[0])
-            blended_buf[0] *= np.float32(index_ratio)
-            np.add(blended_buf[0], new_feats, out=blended_buf[0])
-            feats = blended_buf
-
-        # Trim extra prefix in 50fps domain and upsample 2x to match the 100fps RVC vocoder input.
-        npy_offset = math.floor(extra_frame_sec * 16000) // 360
-        kept_50 = feats[:, npy_offset:, :]
-        kept_100_len = kept_50.shape[1] * 2
+        # Upsample full 50fps embedder context 2x to match the 100fps RVC TextEncoder input.
+        kept_100_len = feats.shape[1] * 2
         feats_channels = feats.shape[2]
         if self._upsampled_bufs is None or self._upsampled_bufs[0].shape != (1, kept_100_len, feats_channels):
             self._upsampled_bufs = (
@@ -776,21 +926,22 @@ class RVCPipeline(VCPipeline):
         up_slot = self._upsampled_slot
         self._upsampled_slot = up_slot ^ 1
         upsampled = self._upsampled_bufs[up_slot]
-        np.copyto(upsampled[:, 0::2, :], kept_50, casting="unsafe")
-        np.copyto(upsampled[:, 1::2, :], kept_50, casting="unsafe")
+        np.copyto(upsampled[:, 0::2, :], feats, casting="unsafe")
+        np.copyto(upsampled[:, 1::2, :], feats, casting="unsafe")
         feats = upsampled
 
-        if pitch is not None and pitch_coarse is not None:
-            keep_p = feats.shape[1]
-            if keep_p == 0:
-                pitch = pitch[:, pitch.shape[1] :]
-                pitch_coarse = pitch_coarse[:, pitch_coarse.shape[1] :]
-            elif pitch.shape[1] > keep_p:
-                pitch = pitch[:, pitch.shape[1] - keep_p :]
-                pitch_coarse = pitch_coarse[:, pitch_coarse.shape[1] - keep_p :]
+        if is_f0:
+            raw_f0_tail = self.pitch_estimator.estimate_raw(
+                audio,
+                self.get_input_sample_rate(),
+                self.processing_window,
+                extra_frame_sec,
+            )
+            pitch_coarse, pitch = self._update_rolling_f0(raw_f0_tail, kept_100_len, hop_frames, pitch_shift)
+        else:
+            pitch_coarse, pitch = None, None
 
         unshifted_feats = feats
-        unshifted_pitch = pitch
 
         target_frames = getattr(self, "target_frames", None) or feats.shape[1]
         apply_formant_shift = is_f0 and pitch is not None and abs(formant_shift) >= 1e-6
@@ -833,7 +984,6 @@ class RVCPipeline(VCPipeline):
             converted = converted[converted.shape[0] :]
         elif converted.shape[0] > real_output_size:
             converted = converted[converted.shape[0] - real_output_size :]
-        self.pitchf_buffer = unshifted_pitch
         self.feature_buffer = unshifted_feats
 
         if converted.dtype != np.float32 or not converted.flags.writeable:

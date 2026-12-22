@@ -62,6 +62,24 @@ class PitchEstimator(ABC):
         """
         ...
 
+    def estimate_raw(
+        self,
+        audio: np.ndarray,
+        sample_rate: int = 16000,
+        window_length: int = 160,
+        silence_front_sec: float = 0.0,
+    ) -> np.ndarray:
+        """音声データから10msごとの未シフト生F0 (Hz, 1D float32) を抽出する。"""
+        _, pitch = self.estimate(
+            audio,
+            prev_pitch=None,
+            up_key=0,
+            sample_rate=sample_rate,
+            window_length=window_length,
+            silence_front_sec=silence_front_sec,
+        )
+        return pitch[0]
+
     @abstractmethod
     def get_info(self) -> PitchEstimatorInfo:
         """ピッチ推定器の情報を取得する"""
