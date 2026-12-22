@@ -187,6 +187,7 @@ class DeviceConfig(BaseModel):
         target_frames: int | None = None,
         upsample_rate: int = 400,
         trim_plan: RvcTrimPlan | None = None,
+        rmvpe_samples: int | None = None,
     ) -> tuple[onnxruntime.InferenceSession, list[str], list[dict[str, Any]]]:
         """Create an ONNX InferenceSession optimized for this compute device descriptor.
 
@@ -220,6 +221,14 @@ class DeviceConfig(BaseModel):
             from .providers.openvino import prepare_openvino_model
 
             target_device, model_payload = prepare_openvino_model(target_device, model_payload, patch_type)
+        elif target_device.provider == "tensorrt_rtx":
+            from .providers.tensorrt_rtx import prepare_tensorrt_rtx_model
+
+            model_payload, patch_type = prepare_tensorrt_rtx_model(
+                model_payload,
+                patch_type,
+                rmvpe_samples=rmvpe_samples,
+            )
         elif target_device.provider == "coreml":
             from .providers.coreml import prepare_coreml_model
 

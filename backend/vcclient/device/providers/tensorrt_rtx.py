@@ -130,6 +130,28 @@ def _get_tensorrt_rtx_cache_dir() -> str | None:
         return None
 
 
+def prepare_tensorrt_rtx_model(
+    model_payload: str | bytes | Path,
+    patch_type: str | None = None,
+    *,
+    rmvpe_samples: int | None = None,
+) -> tuple[str | bytes | Path, str | None]:
+    """Prepare RMVPE graphs for TensorRT-RTX (FP16 ResU-Net and optional static Boost window)."""
+    if patch_type != "rmvpe" or not is_tensorrt_rtx_available():
+        return model_payload, patch_type
+
+    from ..tensorrt_rtx_patch import resolve_or_build_trt_rtx_rmvpe_payload
+
+    cache_dir_str = _get_tensorrt_rtx_cache_dir()
+    cache_dir = Path(cache_dir_str) if cache_dir_str is not None else TensorrtRtxCacheDir
+    patched_payload, is_static = resolve_or_build_trt_rtx_rmvpe_payload(
+        model_payload,
+        cache_dir=cache_dir,
+        static_samples=rmvpe_samples,
+    )
+    return patched_payload, ("rmvpe_static" if is_static else "rmvpe")
+
+
 def _build_tensorrt_rtx_provider_options(
     patch_type: str | None = None,
 ) -> dict[str, str]:
@@ -148,6 +170,7 @@ def _build_tensorrt_rtx_provider_options(
         opts["nv_profile_max_shapes"] = "audio:1x160000"
     elif patch_type == "rmvpe":
         # Sample-rate inputs can exceed TensorRT-RTX's default 32767 auto-profile cap on larger chunks/extra buffers.
+        # "rmvpe_static" intentionally skips dynamic profiles so Myelin unrolls the BiGRU loop.
         opts["nv_profile_min_shapes"] = "waveform:1x1600,threshold:1"
         opts["nv_profile_opt_shapes"] = "waveform:1x15200,threshold:1"
         opts["nv_profile_max_shapes"] = "waveform:1x163680,threshold:1"
@@ -191,5 +214,6 @@ __all__ = [
     "find_tensorrt_rtx_ep_device",
     "find_tensorrt_rtx_ep_devices",
     "is_tensorrt_rtx_available",
+    "prepare_tensorrt_rtx_model",
     "setup_tensorrt_rtx_runtime",
 ]

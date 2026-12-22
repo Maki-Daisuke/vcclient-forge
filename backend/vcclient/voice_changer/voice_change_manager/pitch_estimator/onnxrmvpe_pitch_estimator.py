@@ -27,6 +27,7 @@ class RMVPEOnnxPitchEstimator(PitchEstimator):
         device: DeviceConfig | int | None = None,
         *,
         device_id: DeviceConfig | int | None = None,
+        rmvpe_samples: int | None = None,
     ):
         super().__init__()
         target = device if device is not None else (device_id if device_id is not None else 0)
@@ -34,6 +35,9 @@ class RMVPEOnnxPitchEstimator(PitchEstimator):
         self.device_id = self.device.id
         self.file = file
         self.pitch_estimator_type = pitch_estimator_type
+        self._fixed_rmvpe_samples: int | None = (
+            int(rmvpe_samples) if (rmvpe_samples is not None and rmvpe_samples > 0) else None
+        )
 
         self.f0_min = 50
         self.f0_max = 1100
@@ -41,7 +45,7 @@ class RMVPEOnnxPitchEstimator(PitchEstimator):
         self.f0_mel_max = 1127 * np.log(1 + self.f0_max / 700)
 
         self.onnx_session, self.candidate_onnx_providers, self.candidate_onnx_provider_options = (
-            self.device.create_session(self.file, patch_type="rmvpe")
+            self.device.create_session(self.file, patch_type="rmvpe", rmvpe_samples=self._fixed_rmvpe_samples)
         )
 
     def _acquire_output_buffers(self, pitch_length: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -81,37 +85,56 @@ class RMVPEOnnxPitchEstimator(PitchEstimator):
 
             pitch_length = audio.shape[0] // window_length
 
-            # Centered STFT produces floor(samples / 160) + 1 mel frames.
-            # The RMVPE checkpoint trainer recommends a multiple of 32 mel
-            # frames to avoid degradation from padding inside the model:
-            # https://github.com/w-okada/voice-changer/issues/930
-            # Trim only Extra context to a multiple of 32 mel frames. If that
-            # would remove current audio, pad instead to preserve the chunk.
-            hop_samples = 160
-            block_samples = 32 * hop_samples
-            aligned_samples = ((audio.shape[0] + hop_samples) // block_samples) * block_samples - hop_samples
-            minimum_samples = block_samples - hop_samples
-            extra_samples = max(0, int(silence_front_sec * sample_rate))
-            required_samples = max(0, audio.shape[0] - extra_samples)
-            if aligned_samples >= max(minimum_samples, required_samples):
-                tail = audio[audio.shape[0] - aligned_samples :]
-                if tail.dtype == np.float32 and tail.flags.c_contiguous:
-                    waveform_2d = tail.reshape(1, aligned_samples)
+            fixed_samples = self._fixed_rmvpe_samples
+            if fixed_samples is not None:
+                if audio.shape[0] >= fixed_samples:
+                    tail = audio[audio.shape[0] - fixed_samples :]
+                    if tail.dtype == np.float32 and tail.flags.c_contiguous:
+                        waveform_2d = tail.reshape(1, fixed_samples)
+                    else:
+                        if self._waveform_buf is None or self._waveform_buf.shape[1] != fixed_samples:
+                            self._waveform_buf = np.empty((1, fixed_samples), dtype=np.float32)
+                        np.copyto(self._waveform_buf[0], tail, casting="unsafe")
+                        waveform_2d = self._waveform_buf
                 else:
-                    if self._waveform_buf is None or self._waveform_buf.shape[1] != aligned_samples:
-                        self._waveform_buf = np.empty((1, aligned_samples), dtype=np.float32)
-                    np.copyto(self._waveform_buf[0], tail, casting="unsafe")
+                    if self._waveform_buf is None or self._waveform_buf.shape[1] != fixed_samples:
+                        self._waveform_buf = np.empty((1, fixed_samples), dtype=np.float32)
+                    pad_len = fixed_samples - audio.shape[0]
+                    self._waveform_buf[0, :pad_len].fill(0.0)
+                    np.copyto(self._waveform_buf[0, pad_len:], audio, casting="unsafe")
                     waveform_2d = self._waveform_buf
             else:
-                padded_samples = (
-                    (audio.shape[0] + hop_samples + block_samples - 1) // block_samples
-                ) * block_samples - hop_samples
-                if self._waveform_buf is None or self._waveform_buf.shape[1] != padded_samples:
-                    self._waveform_buf = np.empty((1, padded_samples), dtype=np.float32)
-                pad_len = padded_samples - audio.shape[0]
-                self._waveform_buf[0, :pad_len].fill(0.0)
-                np.copyto(self._waveform_buf[0, pad_len:], audio, casting="unsafe")
-                waveform_2d = self._waveform_buf
+                # Centered STFT produces floor(samples / 160) + 1 mel frames.
+                # The RMVPE checkpoint trainer recommends a multiple of 32 mel
+                # frames to avoid degradation from padding inside the model:
+                # https://github.com/w-okada/voice-changer/issues/930
+                # Trim only Extra context to a multiple of 32 mel frames. If that
+                # would remove current audio, pad instead to preserve the chunk.
+                hop_samples = 160
+                block_samples = 32 * hop_samples
+                aligned_samples = ((audio.shape[0] + hop_samples) // block_samples) * block_samples - hop_samples
+                minimum_samples = block_samples - hop_samples
+                extra_samples = max(0, int(silence_front_sec * sample_rate))
+                required_samples = max(0, audio.shape[0] - extra_samples)
+                if aligned_samples >= max(minimum_samples, required_samples):
+                    tail = audio[audio.shape[0] - aligned_samples :]
+                    if tail.dtype == np.float32 and tail.flags.c_contiguous:
+                        waveform_2d = tail.reshape(1, aligned_samples)
+                    else:
+                        if self._waveform_buf is None or self._waveform_buf.shape[1] != aligned_samples:
+                            self._waveform_buf = np.empty((1, aligned_samples), dtype=np.float32)
+                        np.copyto(self._waveform_buf[0], tail, casting="unsafe")
+                        waveform_2d = self._waveform_buf
+                else:
+                    padded_samples = (
+                        (audio.shape[0] + hop_samples + block_samples - 1) // block_samples
+                    ) * block_samples - hop_samples
+                    if self._waveform_buf is None or self._waveform_buf.shape[1] != padded_samples:
+                        self._waveform_buf = np.empty((1, padded_samples), dtype=np.float32)
+                    pad_len = padded_samples - audio.shape[0]
+                    self._waveform_buf[0, :pad_len].fill(0.0)
+                    np.copyto(self._waveform_buf[0, pad_len:], audio, casting="unsafe")
+                    waveform_2d = self._waveform_buf
 
             runner = self._ort_runner
             if runner is None:

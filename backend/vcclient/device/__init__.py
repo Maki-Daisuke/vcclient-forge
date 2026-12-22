@@ -43,6 +43,7 @@ from .rvc_boost import (
     BoostFusedRunner,
     BoostGpuChainRunner,
     BoostOnnxCacheDir,
+    compute_rmvpe_window_spec,
     should_use_boost_gpu_chain,
     try_build_boost_fused_runner,
     try_build_boost_gpu_chain_runner,
@@ -53,6 +54,7 @@ from .rvc_trim_patch import (
     calculate_rvc_trim_plan,
     patch_rvc_model_for_progressive_trim,
 )
+from .tensorrt_rtx_patch import patch_rmvpe_model_for_tensorrt_rtx
 
 __all__ = [
     "BENCHMARK_ITERATIONS",
@@ -69,6 +71,7 @@ __all__ = [
     "RvcTrimPlan",
     "calculate_rvc_trim_plan",
     "calculate_target_feats_length",
+    "compute_rmvpe_window_spec",
     "find_openvino_ep_device",
     "find_tensorrt_rtx_ep_device",
     "find_webgpu_ep_device",
@@ -82,6 +85,7 @@ __all__ = [
     "is_webgpu_available",
     "measure_recommended_chunk_sec_for_device",
     "patch_rmvpe_model_for_openvino",
+    "patch_rmvpe_model_for_tensorrt_rtx",
     "patch_rvc_model_for_coreml",
     "patch_rvc_model_for_openvino",
     "patch_rvc_model_for_progressive_trim",

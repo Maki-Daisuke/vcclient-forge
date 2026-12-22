@@ -16,6 +16,7 @@ from vcclient.device import (
     DeviceConfig,
     RvcTrimPlan,
     calculate_rvc_trim_plan,
+    compute_rmvpe_window_spec,
     get_device,
     should_use_boost_gpu_chain,
     try_build_boost_fused_runner,
@@ -156,15 +157,30 @@ class RVCPipeline(VCPipeline):
     def _calculate_convert_size(self, chunk_sec: float, extra_frame_sec: float) -> int:
         input_sr = self.get_input_sample_rate()
         new_frame_size = int(round(chunk_sec * input_sr))
-        crossfade_overlap_size = int(min(chunk_sec, CROSSFADE_SEC) * input_sr)
-        sola_search_frame_size = int(SOLA_SEARCH_FRAME_SEC * input_sr)
-        extra_frame_size = int(extra_frame_sec * input_sr)
+        crossfade_overlap_size = int(round(min(chunk_sec, CROSSFADE_SEC) * input_sr))
+        sola_search_frame_size = int(round(SOLA_SEARCH_FRAME_SEC * input_sr))
+        extra_frame_size = int(round(extra_frame_sec * input_sr))
         convert_size = new_frame_size + crossfade_overlap_size + sola_search_frame_size + extra_frame_size
         embedder_hop_size = self.processing_window
         hop_mod = convert_size % embedder_hop_size
         if hop_mod != 0:
             convert_size += embedder_hop_size - hop_mod
         return convert_size
+
+    def _resolve_boost_trt_rmvpe_samples(
+        self,
+        pitch_estimator_type: PitchEstimatorType,
+        convert_size: int,
+        extra_frame_sec: float,
+    ) -> int | None:
+        if (
+            self.boost_mode
+            and self.device.provider == "tensorrt_rtx"
+            and self._slot_info.is_f0
+            and pitch_estimator_type == "rmvpe"
+        ):
+            return compute_rmvpe_window_spec(convert_size, extra_frame_sec, self.get_input_sample_rate())[1]
+        return None
 
     def _resolve_extra_frame_sec(self) -> float:
         fixed_extra = getattr(self, "_fixed_extra_frame_sec", None)
@@ -303,12 +319,19 @@ class RVCPipeline(VCPipeline):
                 self._boost_fused_runner = None
 
         if self._boost_fused_runner is None:
-            self.pitch_estimator = PitchEstimatorManager.get_pitch_estimator(slot_info.pitch_estimator, self.device)
+            resolved_extra = self._resolve_extra_frame_sec()
+            convert_size = self._calculate_convert_size(self.get_chunk_sec(), resolved_extra)
+            rmvpe_samples = self._resolve_boost_trt_rmvpe_samples(
+                slot_info.pitch_estimator, convert_size, resolved_extra
+            )
+            self.pitch_estimator = PitchEstimatorManager.get_pitch_estimator(
+                slot_info.pitch_estimator,
+                self.device,
+                rmvpe_samples=rmvpe_samples,
+            )
             self.embedder = EmbedderManager.get_embedder(resolved.embedder, self.device, emb_channels=emb_channels)
 
             if self.boost_mode and should_use_boost_gpu_chain(self.device):
-                resolved_extra = self._resolve_extra_frame_sec()
-                convert_size = self._calculate_convert_size(self.get_chunk_sec(), resolved_extra)
                 embedder_sess = getattr(self.embedder, "onnx_session", None)
                 if embedder_sess is not None:
                     try:
@@ -582,7 +605,14 @@ class RVCPipeline(VCPipeline):
         if self._boost_fused_runner is not None:
             raise RuntimeError("Cannot change pitch estimator on an active fused Boost pipeline.")
         target = self.device if hasattr(self, "device") else self.gpu_device_id
-        self.pitch_estimator = PitchEstimatorManager.get_pitch_estimator(pitch_estimator_type, target)
+        resolved_extra = self._resolve_extra_frame_sec()
+        convert_size = self._calculate_convert_size(self.get_chunk_sec(), resolved_extra)
+        rmvpe_samples = self._resolve_boost_trt_rmvpe_samples(pitch_estimator_type, convert_size, resolved_extra)
+        self.pitch_estimator = PitchEstimatorManager.get_pitch_estimator(
+            pitch_estimator_type,
+            target,
+            rmvpe_samples=rmvpe_samples,
+        )
         self.pitch_estimator_type = pitch_estimator_type
         if hasattr(self, "_slot_info") and self._slot_info is not None:
             self._slot_info.pitch_estimator = pitch_estimator_type
