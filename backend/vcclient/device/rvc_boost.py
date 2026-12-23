@@ -12,7 +12,9 @@ formant warping, Mel quantization, and progressively trimmed RVC into one static
 - `openvino` GPU, `directml`: selective FP16 (same components) and baked `rvc_p_len` (plus
   `STFT -> Conv1D` rewrite for `openvino` GPU `FCPE` and 1D->2D `ConvTranspose` promotion for
   `openvino` GPU `RMVPE`) with double-buffered host `IOBinding`.
-- `cpu`, `coreml`, `webgpu`, and CPU fallback: double-buffered host `IOBinding`.
+- `cpu`: per-channel `QUInt8` embedder `MatMul` dynamic quantization via `CpuOnnxCacheDir` and
+  double-buffered host `IOBinding` with `allow_spinning="1"`.
+- `coreml`, `webgpu`, and CPU fallback: double-buffered host `IOBinding`.
 """
 
 from __future__ import annotations
@@ -42,12 +44,13 @@ from .fp16_patch import (
     convert_rvc_to_selective_fp16,
 )
 from .openvino_patch import patch_rmvpe_model_for_openvino, patch_rvc_model_for_openvino
+from .providers.cpu import CPU_EMBEDDER_QUANT_VERSION, resolve_or_build_cpu_embedder_payload
 from .rvc_trim_patch import RvcTrimPlan, patch_rvc_model_for_progressive_trim
 from .tensorrt_rtx_patch import _convert_rmvpe_resunet_to_fp16
 
 BoostOnnxCacheDir = Path(tempfile.gettempdir()) / "vcclient" / "boost_onnx_cache"
 BOOST_CACHE_MAX_ENTRIES = 2
-BOOST_RECIPE_VERSION = "v10"
+BOOST_RECIPE_VERSION = "v11"
 
 _RMVPE_HOP_SAMPLES = 160
 _RMVPE_BLOCK_FRAMES = 32
@@ -1134,6 +1137,7 @@ def _build_boost_fused_file(
     apply_openvino_patch: bool,
     apply_cuda_graph_patch: bool = False,
     apply_fp16_patch: bool = False,
+    apply_cpu_embedder_quant: bool = False,
     bake_p_len: bool = False,
     rewrite_stft: bool = False,
     promote_conv_transpose_2d: bool = False,
@@ -1164,7 +1168,10 @@ def _build_boost_fused_file(
     enc_frames = trim_plan.enc_frames
     apply_formant = is_f0 and abs(formant_shift) >= 1e-6
 
-    emb_model = onnx.load(str(embedder_path))
+    emb_source: Path | str | bytes = embedder_path
+    if apply_cpu_embedder_quant and not apply_fp16_patch:
+        emb_source = resolve_or_build_cpu_embedder_payload(embedder_path)
+    emb_model = onnx.load_model_from_string(emb_source) if isinstance(emb_source, bytes) else onnx.load(str(emb_source))
     kept_emb_outs = [o for o in emb_model.graph.output if o.name == embedder_output_name]
     if not kept_emb_outs:
         raise ValueError(f"Embedder {embedder_path.name} is missing expected output {embedder_output_name!r}.")
@@ -1872,6 +1879,7 @@ def try_build_boost_fused_runner(
     rewrite_stft = apply_cuda_cg or (apply_ov and is_f0 and pitch_estimator_type == "fcpe")
     promote_conv_transpose_2d = apply_ov and is_f0 and pitch_estimator_type == "rmvpe"
     apply_fp16 = device.provider in ("cuda", "tensorrt_rtx", "openvino", "directml")
+    apply_cpu_embedder_quant = device.is_cpu()
     formant_key = round(float(formant_shift), 4) if (is_f0 and abs(formant_shift) >= 1e-6) else 0.0
     key_payload: dict[str, Any] = {
         "kind": "fused",
@@ -1899,6 +1907,7 @@ def try_build_boost_fused_runner(
         "rewrite_stft": rewrite_stft,
         "promote_ct2d": promote_conv_transpose_2d,
         "fp16": apply_fp16,
+        "cpu_emb_q8": CPU_EMBEDDER_QUANT_VERSION if apply_cpu_embedder_quant else None,
     }
 
     build_meta: dict[str, int] = {}
@@ -1921,6 +1930,7 @@ def try_build_boost_fused_runner(
             apply_openvino_patch=apply_ov,
             apply_cuda_graph_patch=apply_cuda_cg,
             apply_fp16_patch=apply_fp16,
+            apply_cpu_embedder_quant=apply_cpu_embedder_quant,
             bake_p_len=bake_p_len,
             rewrite_stft=rewrite_stft,
             promote_conv_transpose_2d=promote_conv_transpose_2d,

@@ -43,6 +43,11 @@ from .openvino_patch import (
     patch_rvc_model_for_openvino,
 )
 from .ort_runner import OrtSingleOutputRunner
+from .providers.cpu import (
+    CPU_EMBEDDER_QUANT_VERSION,
+    CpuOnnxCacheDir,
+    resolve_or_build_cpu_embedder_payload,
+)
 from .runtime_env import setup_runtime_env
 from .rvc_boost import (
     BOOST_CACHE_MAX_ENTRIES,
@@ -63,9 +68,11 @@ from .tensorrt_rtx_patch import patch_rmvpe_model_for_tensorrt_rtx
 __all__ = [
     "BENCHMARK_ITERATIONS",
     "BOOST_CACHE_MAX_ENTRIES",
+    "CPU_EMBEDDER_QUANT_VERSION",
     "BoostFusedRunner",
     "BoostOnnxCacheDir",
     "COREML_CONV_MEMORY_LIMIT",
+    "CpuOnnxCacheDir",
     "DeviceConfig",
     "FALLBACK_CHUNK_SEC",
     "FLOW_LEFT_RECEPTIVE_FIELD_FRAMES",
@@ -101,6 +108,7 @@ __all__ = [
     "reconcile_persisted_compute_device",
     "reload_device_catalog",
     "resolve_device_by_key",
+    "resolve_or_build_cpu_embedder_payload",
     "resolve_or_build_trt_rtx_embedder_payload",
     "rewrite_stft_nodes_to_conv1d",
     "select_recommended_chunk_sec",

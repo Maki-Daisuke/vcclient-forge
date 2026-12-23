@@ -1,7 +1,7 @@
 ---
 type: decision
 title: "CPU Execution Provider SessionOptions & Threading Rationale"
-description: "Empirical rationale across five CPU architectures and 2x2 CCD/grain-size isolation for configuring ONNX Runtime CPU SessionOptions (ORT_SEQUENTIAL, allow_spinning=0/1, and min(8, logical_cores // 2) intra-op threads)."
+description: "Empirical rationale across five CPU architectures, 2x2 CCD/grain-size isolation, and per-channel QUInt8 embedder dynamic quantization for configuring ONNX Runtime CPUExecutionProvider."
 tags: [cpu, onnxruntime, session-options, threading, benchmark, performance]
 timestamp: 2026-12-24T00:00:00Z
 ---
@@ -79,7 +79,20 @@ Two independent ceilings converge at `8`:
 
 ---
 
-## 5. Why Alternatives Were Rejected
+## 5. Per-Channel `QUInt8` Embedder Dynamic Quantization on `CPUExecutionProvider`
+
+On `CPUExecutionProvider`, `resolve_or_build_cpu_embedder_payload()` in `backend/vcclient/device/providers/cpu.py` dynamically quantizes constant-weight Transformer `MatMul` nodes in HuBERT/ContentVec embedders (`contentvec-f.onnx`, `rinna_hubert_base-f.onnx`) using `op_types_to_quantize=["MatMul"]`, `per_channel=True`, and `weight_type=QuantType.QUInt8`.
+
+- **Shared cache & scope**: Derived files are stored under `<tempdir>/vcclient/cpu_onnx_cache/embedder_quint8_<hash>.onnx` (`CpuOnnxCacheDir`, `CPU_EMBEDDER_QUANT_VERSION = "v1"`, LRU `CPU_EMBEDDER_CACHE_MAX_ENTRIES = 2`), keeping canonical `.onnx` assets in `modules/` untouched FP32. `feature_extractor` CNN layers, `InstanceNormalization`, pitch estimators (`RMVPE` / `FCPE`), and `RVC` synthesis remain in `FLOAT32`. The same cache is reused across Standard Mode (`DeviceConfig.create_session(..., patch_type="embedder")`, including GPU-to-CPU fallback) and CPU Boost Mode (`_build_boost_fused_file(..., apply_cpu_embedder_quant=True)`, `BOOST_RECIPE_VERSION = "v11"`).
+- **Compatibility & standalone latency** (Ryzen 9 7950X, `intra=8`, `allow_spinning="1"`, `10,080`-sample `jvs003.wav` window): Quantization takes `5.5–9.9 s` once per embedder (`378.6 -> 122.6 MB`). Both `onnxruntime 1.32.0` (`ContentVec unit12`: `16.92 -> 12.10 ms`; `units9`: `16.82 -> 12.40 ms`; `rinna_hubert unit12`: `17.10 -> 12.76 ms`) and Windows `standard` edition `onnxruntime-directml 1.24.4` (`16.87 -> 11.16 ms`, `17.28 -> 11.26 ms`, `17.49 -> 11.58 ms`) execute `per_channel=True` `QUInt8` models cleanly on `CPUExecutionProvider`.
+- **Feature, FAISS & audio fidelity**:
+  - Across `jvs001`–`jvs003.wav` (`848` active 50-fps frames), `per_channel=True` avoids the accuracy drop seen with `per_channel=False` (`0.8758` single-window cosine), yielding raw feature cosine `mean 0.9854–0.9928` (`p50 0.9906–0.9971`). FAISS top-1 exact ID agreement was `61.91%` (`525/848`, `ContentVec unit12` + `つくよみちゃん`), `82.90%` (`703/848`, `ContentVec units9` + `棗イロハ`), and `84.91%` (`720/848`, `rinna_hubert unit12` + `minagi_v2_jp`), with `0.5`-blended feature cosine `mean 0.9624–0.9803` (`p50 0.9958–0.9991`).
+  - End-to-end streaming `RVCPipeline` (`chunk = 0.08 s`, `extra = 0.50 s`, `jvs003.wav`, `intra=8`) reduced `80 ms` paced `p50` by `-4.16` to `-5.14 ms` across all 6 tested scenarios (`amitaro` `RMVPE` Boost `55.09 -> 50.30 ms`, `minagi` `rinna+FCPE` Boost `46.18 -> 41.50 ms`, `minagi` `rinna+FCPE` Standard `idx=0.6` `101.64 -> 97.48 ms`, `棗イロハ` `v1` Boost `53.49 -> 48.85 ms`, `棗イロハ` `v1` Standard `idx=0.5` `109.29 -> 104.15 ms`, `SARASARA` `noF0` Boost `39.38 -> 34.47 ms`).
+  - Deterministic RNG-zeroed error was `LSD = 2.015 dB` / `MelCos = 0.996478` (`amitaro` `RMVPE`) and `LSD = 1.908 dB` / `MelCos = 0.993957` (`minagi` `rinna+FCPE`). On `noF0` models where pitch derives solely from ContentVec features, larger F0 variation appeared (`SARASARA`: `p50 = 29.64 cent`, `p95 = 107.34 cent`, `MelCos = 0.938603`). Subjective listening comparisons across all 6 scenarios showed no perceptible degradation.
+
+---
+
+## 6. Why Alternatives Were Rejected
 
 - **`session.intra_op.spin_duration_us="100"`**:
   - Binary inspection of `onnxruntime-directml 1.24.4` (locked for Windows `standard` editions) confirmed `spin_duration_us` is absent and ignored; results stayed near `s1` (`822.06 ms` at `i0` and `887.04 ms` at `i8` on Core Ultra 7 268V; `792.79 ms` at `i0` and `637.92 ms` at `i12` on Core i7-12700H).
@@ -94,7 +107,7 @@ Two independent ceilings converge at `8`:
 
 ---
 
-## 6. Known Trade-Offs and Re-Evaluation Triggers
+## 7. Known Trade-Offs and Re-Evaluation Triggers
 
 - **Non-SMT low-core symmetric CPUs** (e.g., 4C/4T N100 or older 6C/6T desktops): `logical // 2` halves available threads (`2` or `3`), which would reduce throughput. These processors are already below practical real-time CPU RVC budgets and are outside target CPU hardware.
 - **Unmeasured CPU topologies**: E-core-heavy Intel desktops (e.g., Core i9-14900K, Core Ultra 9 285K) and high-core-count workstations (32+ physical cores) have not been measured. If oversubscription or E-core straggling appears on such hardware, `get_default_cpu_intra_op_num_threads()` isolates any future adjustment to one function.
