@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -239,11 +240,19 @@ def test_uncatalogued_gpu_with_placeholder_id_zero_is_not_cpu(
         assert so.execution_mode == ort.ExecutionMode.ORT_SEQUENTIAL
 
 
-def _build_hubert_like_embedder(path: Path, *, seed: int = 0) -> Path:
+def _build_hubert_like_embedder(
+    path: Path,
+    *,
+    seed: int = 0,
+    zero_col: bool = False,
+    shared_qkv: bool = False,
+) -> Path:
     rng = np.random.default_rng(seed)
     fe_w = rng.standard_normal((4, 1, 3), dtype=np.float32) * 0.1
     mm0_w = rng.standard_normal((4, 4), dtype=np.float32) * 0.2
     mm1_w = rng.standard_normal((4, 4), dtype=np.float32) * 0.2
+    if zero_col:
+        mm0_w[:, 0] = 0.0
     in_scale = np.ones((4,), dtype=np.float32)
     in_bias = np.zeros((4,), dtype=np.float32)
 
@@ -275,14 +284,27 @@ def _build_hubert_like_embedder(path: Path, *, seed: int = 0) -> Path:
         numpy_helper.from_array(mm0_w, name="mm0_w"),
         numpy_helper.from_array(mm1_w, name="mm1_w"),
     ]
+    if shared_qkv:
+        qkv_w = rng.standard_normal((4, 4), dtype=np.float32) * 0.2
+        nodes.append(
+            helper.make_node("MatMul", ["enc_in", "qkv_w"], ["qkv_out"], name="/hubert/encoder/layers.0/MatMul_qkv")
+        )
+        inits.append(numpy_helper.from_array(qkv_w, name="qkv_w"))
+        outputs = [
+            helper.make_tensor_value_info("units9", TensorProto.FLOAT, [1, "frames", 4]),
+            helper.make_tensor_value_info("unit12", TensorProto.FLOAT, [1, "frames", 4]),
+            helper.make_tensor_value_info("qkv_out", TensorProto.FLOAT, [1, "frames", 4]),
+        ]
+    else:
+        outputs = [
+            helper.make_tensor_value_info("units9", TensorProto.FLOAT, [1, "frames", 4]),
+            helper.make_tensor_value_info("unit12", TensorProto.FLOAT, [1, "frames", 4]),
+        ]
     graph = helper.make_graph(
         nodes,
         "hubert_like_cpu_q8",
         [helper.make_tensor_value_info("audio", TensorProto.FLOAT, [1, "samples"])],
-        [
-            helper.make_tensor_value_info("units9", TensorProto.FLOAT, [1, "frames", 4]),
-            helper.make_tensor_value_info("unit12", TensorProto.FLOAT, [1, "frames", 4]),
-        ],
+        outputs,
         initializer=inits,
     )
     model = helper.make_model(graph, ir_version=8, opset_imports=[helper.make_opsetid("", 17)])
@@ -320,6 +342,8 @@ def test_resolve_or_build_cpu_embedder_payload_quantizes_caches_and_evicts(tmp_p
     e3 = _build_hubert_like_embedder(tmp_path / "e3.onnx", seed=3)
 
     c1 = resolve_or_build_cpu_embedder_payload(e1, cache_dir=cache_dir, max_entries=2)
+    assert "torch" not in sys.modules
+    assert "onnxruntime.quantization" not in sys.modules
     assert isinstance(c1, Path) and c1.is_file() and c1.parent == cache_dir
     assert resolve_or_build_cpu_embedder_payload(e1, cache_dir=cache_dir, max_entries=2) == c1
 
@@ -394,3 +418,36 @@ def test_create_session_cpu_embedder_uses_quint8_cache_and_skips_rvc(
     monkeypatch.setattr(cpu_mod, "CpuOnnxCacheDir", other_cache)
     device.create_session(emb_path, patch_type="rvc")
     assert not other_cache.exists()
+
+
+def test_resolve_or_build_cpu_embedder_payload_handles_shared_activation_and_zero_column(tmp_path: Path) -> None:
+    cache_dir = tmp_path / "cpu_edge_cache"
+    emb_path = _build_hubert_like_embedder(tmp_path / "emb_edge.onnx", seed=11, zero_col=True, shared_qkv=True)
+
+    q_path = resolve_or_build_cpu_embedder_payload(emb_path, cache_dir=cache_dir)
+    assert "torch" not in sys.modules
+    assert "onnxruntime.quantization" not in sys.modules
+    assert isinstance(q_path, Path) and q_path.is_file()
+
+    q_model = onnx.load(str(q_path))
+    onnx.checker.check_model(q_model)
+
+    dql_for_enc_in = [n for n in q_model.graph.node if n.op_type == "DynamicQuantizeLinear" and n.input[0] == "enc_in"]
+    assert len(dql_for_enc_in) == 1
+
+    init_map = {init.name: numpy_helper.to_array(init) for init in q_model.graph.initializer}
+    mm0_scale = init_map["mm0_w_scale"]
+    mm0_zp = init_map["mm0_w_zero_point"]
+    assert np.isfinite(mm0_scale).all()
+    assert mm0_scale[0] == np.float32(1.0)
+    assert mm0_zp[0] == np.uint8(0)
+
+    audio = np.random.default_rng(23).uniform(-0.3, 0.3, (1, 160)).astype(np.float32)
+    ref_outs = ort.InferenceSession(str(emb_path), providers=["CPUExecutionProvider"]).run(
+        ["units9", "unit12", "qkv_out"], {"audio": audio}
+    )
+    q_outs = ort.InferenceSession(str(q_path), providers=["CPUExecutionProvider"]).run(
+        ["units9", "unit12", "qkv_out"], {"audio": audio}
+    )
+    for ref_out, q_out in zip(ref_outs, q_outs, strict=True):
+        np.testing.assert_allclose(q_out, ref_out, atol=5e-2, rtol=5e-2)
