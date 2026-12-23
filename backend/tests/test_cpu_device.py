@@ -10,6 +10,7 @@ from onnx import TensorProto, helper
 
 from vcclient.device.data_types import DeviceConfig
 from vcclient.device.providers.cpu import (
+    MAX_CPU_INTRA_OP_THREADS,
     configure_cpu_session_options,
     get_default_cpu_intra_op_num_threads,
     resolve_cpu_provider,
@@ -36,9 +37,11 @@ def test_resolve_cpu_provider() -> None:
         (2, 1),
         (4, 2),
         (8, 4),
+        (12, 6),
         (16, 8),
-        (20, 10),
-        (32, 16),
+        (20, MAX_CPU_INTRA_OP_THREADS),
+        (32, MAX_CPU_INTRA_OP_THREADS),
+        (64, MAX_CPU_INTRA_OP_THREADS),
     ],
 )
 def test_get_default_cpu_intra_op_num_threads(
@@ -59,8 +62,14 @@ def test_configure_cpu_session_options(monkeypatch: pytest.MonkeyPatch) -> None:
     configure_cpu_session_options(so)
 
     assert so.execution_mode == ort.ExecutionMode.ORT_SEQUENTIAL
-    assert so.intra_op_num_threads == 10
+    assert so.intra_op_num_threads == MAX_CPU_INTRA_OP_THREADS
     assert so.get_session_config_entry("session.intra_op.allow_spinning") == "0"
+
+    so_spin = ort.SessionOptions()
+    configure_cpu_session_options(so_spin, allow_spinning=True)
+    assert so_spin.execution_mode == ort.ExecutionMode.ORT_SEQUENTIAL
+    assert so_spin.intra_op_num_threads == MAX_CPU_INTRA_OP_THREADS
+    assert so_spin.get_session_config_entry("session.intra_op.allow_spinning") == "1"
 
 
 @pytest.mark.parametrize(
@@ -128,12 +137,12 @@ def test_device_config_configure_session_options_cpu_and_fallback(
     providers_list: list[str] | None,
     expect_cpu_opts: bool,
 ) -> None:
-    monkeypatch.setattr(os, "cpu_count", lambda: 16)
+    monkeypatch.setattr(os, "cpu_count", lambda: 32)
     so = device._configure_session_options(providers_list=providers_list)
 
     if expect_cpu_opts:
         assert so.execution_mode == ort.ExecutionMode.ORT_SEQUENTIAL
-        assert so.intra_op_num_threads == 8
+        assert so.intra_op_num_threads == MAX_CPU_INTRA_OP_THREADS
         assert so.get_session_config_entry("session.intra_op.allow_spinning") == "0"
         if device.provider == "directml":
             assert so.enable_mem_pattern is True

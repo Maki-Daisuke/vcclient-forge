@@ -5,10 +5,16 @@ from typing import Any
 
 import onnxruntime
 
+MAX_CPU_INTRA_OP_THREADS = 8
+
 
 def get_default_cpu_intra_op_num_threads() -> int:
-    """Return default intra-op thread count for CPUExecutionProvider sessions."""
-    return max(1, (os.cpu_count() or 2) // 2)
+    """Return default intra-op thread count for CPUExecutionProvider sessions.
+
+    Capped at `MAX_CPU_INTRA_OP_THREADS` (`8`), where RVC's `batch=1` fine-grained operator
+    parallelism saturates and client CPU single-L3 / P-core clusters peak.
+    """
+    return max(1, min(MAX_CPU_INTRA_OP_THREADS, (os.cpu_count() or 2) // 2))
 
 
 def configure_cpu_session_options(
@@ -25,3 +31,11 @@ def configure_cpu_session_options(
 def resolve_cpu_provider() -> tuple[list[str], list[dict[str, Any]]]:
     """Return default CPUExecutionProvider configuration."""
     return ["CPUExecutionProvider"], [{}]
+
+
+__all__ = [
+    "MAX_CPU_INTRA_OP_THREADS",
+    "configure_cpu_session_options",
+    "get_default_cpu_intra_op_num_threads",
+    "resolve_cpu_provider",
+]

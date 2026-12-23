@@ -1,9 +1,9 @@
 ---
 type: decision
 title: "CPU Execution Provider SessionOptions & Threading Rationale"
-description: "Empirical rationale across five CPU architectures for configuring ONNX Runtime CPU SessionOptions (ORT_SEQUENTIAL, allow_spinning=0, and logical_cores // 2 intra-op threads) and moving settings out of ignored provider_options."
+description: "Empirical rationale across five CPU architectures and 2x2 CCD/grain-size isolation for configuring ONNX Runtime CPU SessionOptions (ORT_SEQUENTIAL, allow_spinning=0/1, and min(8, logical_cores // 2) intra-op threads)."
 tags: [cpu, onnxruntime, session-options, threading, benchmark, performance]
-timestamp: 2026-12-22T00:00:00Z
+timestamp: 2026-12-24T00:00:00Z
 ---
 
 # CPU Execution Provider SessionOptions & Threading Rationale
@@ -13,10 +13,10 @@ timestamp: 2026-12-22T00:00:00Z
 Forge configures `CPUExecutionProvider` sessions via `onnxruntime.SessionOptions` in `backend/vcclient/device/providers/cpu.py` (`get_default_cpu_intra_op_num_threads`, `configure_cpu_session_options`, `resolve_cpu_provider`) and applies those settings from `DeviceConfig._configure_session_options()` and `DeviceConfig.create_session()` in `backend/vcclient/device/data_types.py`:
 
 - `resolve_cpu_provider()` returns `(["CPUExecutionProvider"], [{}])`, removing previously ignored keys from `provider_options`.
-- When `self.is_cpu()` or `providers_list == ["CPUExecutionProvider"]` (covering both direct CPU selection and GPU/NPU fallback to CPU), `configure_cpu_session_options(so)` sets:
+- When `self.is_cpu()` or `providers_list == ["CPUExecutionProvider"]` (covering both direct CPU selection and GPU/NPU fallback to CPU), `configure_cpu_session_options(so, allow_spinning=...)` sets:
   - `so.execution_mode = onnxruntime.ExecutionMode.ORT_SEQUENTIAL`
-  - `so.intra_op_num_threads = max(1, (os.cpu_count() or 2) // 2)`
-  - `so.add_session_config_entry("session.intra_op.allow_spinning", "0")`
+  - `so.intra_op_num_threads = max(1, min(MAX_CPU_INTRA_OP_THREADS, (os.cpu_count() or 2) // 2))` (`MAX_CPU_INTRA_OP_THREADS = 8`)
+  - `so.add_session_config_entry("session.intra_op.allow_spinning", "1" if allow_spinning else "0")` (`"0"` in Standard Mode; `"1"` when `patch_type == "rvc_boost_fused"`)
 
 ---
 
@@ -61,19 +61,40 @@ Key observations across the five hosts:
 
 ---
 
-## 4. Why Alternatives Were Rejected
+## 4. Why `MAX_CPU_INTRA_OP_THREADS = 8` Caps `logical // 2`
+
+Initial 5-architecture sweeps showed `logical // 2` tracking fast cores well without OS-specific topology detection, but subsequent profiling after progressive context trimming (`rvc_trim_patch.py`) showed that `intra=16` regressed on multi-CCD Ryzen 9 7950X (`2 × 8-core CCDs`). To separate hardware CCD topology from RVC's structural parallelism limit, a 2×2 thread/CCD factorial experiment ran on Ryzen 9 7950X (`onnxruntime 1.32.0`, Boost Mode `F0 + RMVPE`, `amitaro` 768-ch v2, `chunk = 0.08 s`, `extra = 0.50 s`):
+
+| Thread Count & Physical Core Placement | Unpaced `p50` | `80 ms` Paced `p50 / p95` | Observation |
+| --- | ---: | ---: | --- |
+| **`8T` (`1 CCD`: `8 + 0` physical cores)** | **`47.04 ms`** | **`47.29 / 50.82 ms`** | Fastest single-L3 (`32 MB`) latency |
+| **`8T` (OS default, unpinned)** | **`48.46 ms`** | **`48.45 / 53.22 ms`** | OS scheduler keeps `<= 8T` within one CCD automatically |
+| `8T` (`2 CCDs`: `4 + 4` physical cores) | `57.09 ms` | `56.64 / 57.71 ms` | `+9.4–10.1 ms` cross-CCD Infinity Fabric barrier penalty at equal thread count |
+| `16T` (`2 CCDs`: `8 + 8` physical cores) | `64.41 ms` | `60.28 / 63.73 ms` | `+3.6–7.3 ms` slower than `8T` even when both span 2 CCDs |
+
+Two independent ceilings converge at `8`:
+
+1. **Structural `batch=1` operator grain-size saturation**: With progressive context trimming, the pipeline executes `1,031–1,372` sequential operators in `~47 ms` (`~34 µs` per node on average) at fixed `batch=1` with narrow parallel dimensions (`ContentVec`: `31` frames × `768` dims = `6–12` MLAS tiles; `RVC TextEncoder`: `2` heads, `192` channels; trimmed `HiFi-GAN`: `14–16` frames, `32–64` channels in later upsampling blocks). Beyond `8` threads, per-thread work slices shrink to single-digit microseconds and per-node barrier synchronization outweighs compute reduction. On **NVIDIA GB10** (`10` homogeneous Cortex-X925 cores sharing one L3), `i8` (`201.87 / 211.16 ms`, `4.89c`) and `i10` (`201.08 / 212.63 ms`, `5.58c`) differed by `0.39%` (`+0.79 ms`) at `p50` while `i8` lowered `p99` (`-1.47 ms`) and CPU core usage (`-0.69c`).
+2. **Client CPU single-L3 / P-core cluster ceiling**: AMD Zen 2/3/4/5 CCDs group at most `8` physical cores per L3 cache, and Intel Core / Core Ultra client lineups expose at most `8` P-cores (`4, 6, 8`). Capping `logical // 2` at `8` avoids cross-CCD spills on multi-CCD Ryzen (`80 ms` paced Boost on 7950X: `F0+RMVPE` `extra=0.50 s` `68.28 / 72.53 ms` at `15.82c` -> `54.99 / 60.39 ms` at `7.63c`; `noF0` `49.22 / 51.81 ms` at `14.83c` -> `38.42 / 42.50 ms` at `6.19c`; `F0+RMVPE` `extra=2.0 s` `116.90 / 122.74 -> 100.81 / 113.58 ms`; Standard Mode `F0+RMVPE` `64.33 / 67.44 ms` at `6.27c` -> `59.40 / 64.48 ms` at `3.57c`) and reduces E-core spillover on hybrid Intel (`Core i7-12700H`: `i10` `96.64 / 105.57 ms` at `6.06c` -> `i8` `95.42 / 102.92 ms` at `5.59c`), while leaving `Core Ultra 7 268V` (`i4`) and `Apple M2` (`i4`) unchanged.
+
+---
+
+## 5. Why Alternatives Were Rejected
 
 - **`session.intra_op.spin_duration_us="100"`**:
   - Binary inspection of `onnxruntime-directml 1.24.4` (locked for Windows `standard` editions) confirmed `spin_duration_us` is absent and ignored; results stayed near `s1` (`822.06 ms` at `i0` and `887.04 ms` at `i8` on Core Ultra 7 268V; `792.79 ms` at `i0` and `637.92 ms` at `i12` on Core i7-12700H).
   - Even on `onnxruntime 1.32.0`, `u100` was slower than `s0` on Ryzen 9 7950X at 200 ms (`95.49` vs `84.79 ms`), on NVIDIA GB10 (`727.22` vs `353.56 ms` at 200 ms; `426.29–586.95 ms` at `intra >= 12` and `729.21 ms` at `i0` at 80 ms), and on Apple M2 at `i8` (`116.44 / 134.68 ms` vs `112.08 / 117.93 ms`).
 - **`ORT_PARALLEL` (`inter=2`)**: Slower than `ORT_SEQUENTIAL` on all five hosts (`+9.15 ms` on Ryzen 9 7950X, `+20.82 ms` on Core i7-12700H, `+14.47 ms` on Core Ultra 7 268V, `2.91x` on NVIDIA GB10, `+29.49 ms` on Apple M2).
 - **`session.set_denormal_as_zero="1"`**: No meaningful improvement across the five hosts (`+7.24 ms` on 7950X, `-0.44 ms` on i7-12700H, `+4.75 ms` on 268V, `2.80x` on GB10, `+1.77 ms` on M2).
-- **OS-specific `fast_physical_cores` detection and hardcoded thread caps**: ONNX Runtime's Python API (`get_ep_devices()`, `capi._pybind_state`) exposes only the CPU description string, not core counts or P/E topology. A hardcoded cap such as `10` reflects a single host (GB10) rather than a general property. Across the five tested hosts, `max(1, (os.cpu_count() or 2) // 2)` matched `fast_physical_cores` on four hosts (`16, 4, 10, 4`) and stayed within `1.52 ms` `p50` (with lower `p99`: `105.57` vs `111.38 ms`) on Core i7-12700H (`i10` vs `i6`), avoiding per-OS `ctypes` / `sysctl` / `/sys` detection code.
-- **Manual UI thread-count setting**: Omitted to avoid adding configuration burden when a single automatic rule stays within `0–8.2 ms` of the best swept `s0` value on all five tested hosts.
+- **OS-specific `fast_physical_cores` detection and host-specific caps**: ONNX Runtime's Python API (`get_ep_devices()`, `capi._pybind_state`) exposes only the CPU description string, not core counts or P/E topology. A host-specific cap such as `10` reflects a single machine (GB10) rather than a general property, whereas `MAX_CPU_INTRA_OP_THREADS = 8` reflects both RVC's `batch=1` operator grain-size saturation and the single-L3 / P-core cluster ceiling across client CPUs (§4) without per-OS `ctypes` / `sysctl` / `/sys` detection code.
+- **Shared global spinning thread pool in Standard Mode (`set_global_thread_pool_sizes(8, 1)` + `so.use_per_session_threads = False`)**: Reduced Standard Mode `F0+RMVPE` `80 ms` paced latency on Ryzen 9 7950X from `59.40 / 64.48 ms` (`3.57c`) to `51.88 / 57.53 ms`, but kept worker threads spinning at `7.49c`, reducing CPU headroom for concurrent applications. Standard Mode retains `allow_spinning="0"` for cooperative CPU sharing while Boost Mode (`allow_spinning="1"`) serves latency-priority workloads.
+- **Manual `session.intra_op_thread_affinities` pinning**: Pinning 8 threads to specific logical processors degraded `noF0` `80 ms` paced `p95` from `42.50` to `59.24 ms` due to collisions with other OS threads, whereas unpinned `intra=8` stayed within 1 CCD via the OS scheduler (`48.45` vs `47.29 ms`).
+- **Selective FP16 (`fp16_patch.py`) on x86-64 `CPUExecutionProvider`**: Slowed Boost Mode `1.6–1.8x` on Ryzen 9 7950X (`F0+RMVPE` `57.99 -> 91.05 ms`; `noF0` `49.69 -> 87.47 ms` unpaced) because `CPUExecutionProvider` lacks x86-64 FP16 `Conv`/`Gemm`/`LeakyRelu` kernels, inserting `342–356` `Cast` nodes, dropping `FusedConv` fusions (`44 -> 7`), and decomposing `LeakyRelu` into `Where` (`26–33 ms`).
+- **Manual UI thread-count setting**: Omitted to avoid adding configuration burden when a single automatic rule stays near the best swept `s0` value on all five tested hosts.
 
 ---
 
-## 5. Known Trade-Offs and Re-Evaluation Triggers
+## 6. Known Trade-Offs and Re-Evaluation Triggers
 
 - **Non-SMT low-core symmetric CPUs** (e.g., 4C/4T N100 or older 6C/6T desktops): `logical // 2` halves available threads (`2` or `3`), which would reduce throughput. These processors are already below practical real-time CPU RVC budgets and are outside target CPU hardware.
 - **Unmeasured CPU topologies**: E-core-heavy Intel desktops (e.g., Core i9-14900K, Core Ultra 9 285K) and high-core-count workstations (32+ physical cores) have not been measured. If oversubscription or E-core straggling appears on such hardware, `get_default_cpu_intra_op_num_threads()` isolates any future adjustment to one function.
