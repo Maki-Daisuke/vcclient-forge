@@ -253,7 +253,7 @@ Cached derived Boost graphs live under `<tempdir>/vcclient/boost_onnx_cache/` (`
 
 ## 5. UI & Session API Contract
 
-- **`boost_mode: bool = False`**: Added to `UserSettings` (`/api/settings`), `VoiceChangerConfiguration`, and `SessionSnapshot` (`/api/session`, listed in `LOCKED_SESSION_FIELDS`). Staged in `Controls.svelte` while stopped and disabled while running.
+- **`boost_mode: bool = False`**: Added to `UserSettings` (`/api/settings`), `VoiceChangerConfiguration`, and `SessionSnapshot` (`/api/session`, listed in `LOCKED_SESSION_FIELDS`). Staged in `Controls.svelte` while stopped and disabled while running. Hidden in the UI when connected to a macOS backend (`coreml` compute catalog or `Core Audio` host API), where the frontend forces effective `boost_mode = false` pending dedicated macOS acceleration work.
 - **`Index Rate`**: Disabled in `VoiceControls.svelte` whenever `boost_mode` is ON (stopped or running). The model's saved `index_ratio` in `params.json` is preserved; `RVCPipeline` skips loading `index_file` (`index_data = None`) and forces effective `index_ratio = 0.0`.
 - **`Formant Shift`**: Editable while stopped so Boost Mode builds exact static `FormantWarpSpec` and `dec_frames` (omitting the `+3` semitone live reserve when `formant_shift == 0.0`), and locked while starting/running (`SessionState.locked_fields` includes `"formant_shift"`; `PUT /api/session` returns `409 session_rebuild_required` with `conflicting_fields: ["formant_shift"]`).
 - **Live pitch controls**: `pitch_shift` and `input_pitch_shift` remain live-adjustable during conversion.

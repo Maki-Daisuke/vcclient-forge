@@ -222,6 +222,10 @@ export class NativeSession {
     return this.sessionState?.status === 'starting';
   }
 
+  get boostModeSupported() {
+    return this.catalog.boostModeSupported;
+  }
+
   get settings(): ConfigurationSnapshot | null {
     const persisted = this.catalog.settings;
     if (!persisted) return null;
@@ -229,11 +233,12 @@ export class NativeSession {
     const base: ConfigurationSnapshot = sessionSnap
       ? { ...persisted, ...sessionSnap, defaultChunkSeconds: persisted.defaultChunkSeconds }
       : { ...persisted, passThrough: false, recording: false };
-    return {
+    const merged: ConfigurationSnapshot = {
       ...base,
       ...(this.active !== true ? this.stagedConfiguration : {}),
       ...this.draft,
     };
+    return this.catalog.isMacBackend && !sessionSnap ? { ...merged, boostMode: false } : merged;
   }
 
   get currentModelId() {
@@ -848,7 +853,7 @@ export class NativeSession {
   }
 
   setBoostMode(enabled: boolean) {
-    if (!this.canConfigure || !this.settings?.inputMode || this.settings.boostMode === enabled) return;
+    if (!this.boostModeSupported || !this.canConfigure || !this.settings?.inputMode || this.settings.boostMode === enabled) return;
     this.edit({ boostMode: enabled }, true);
   }
 
@@ -1176,6 +1181,14 @@ export class NativeSession {
         }
 
         this.warmingUp = true;
+        if (this.catalog.isMacBackend) {
+          if (this.catalog.settings?.boostMode === true) {
+            this.stagedConfiguration = { ...this.stagedConfiguration, boostMode: false };
+          } else if (this.stagedConfiguration.boostMode !== undefined) {
+            const { boostMode: _ignored, ...rest } = this.stagedConfiguration;
+            this.stagedConfiguration = rest;
+          }
+        }
         await this.applyStagedSettings();
         if (this.disposed) return;
 
@@ -1186,7 +1199,7 @@ export class NativeSession {
           base,
           this.currentModelId,
           model.settings,
-          {},
+          this.catalog.isMacBackend ? { boostMode: false } : {},
           this.recordingArmed,
         );
 

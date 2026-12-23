@@ -451,7 +451,7 @@ export async function loadAudioOutputRates(
   return [...new Set(rates)].sort((a, b) => a - b);
 }
 
-export interface ComputeDevice { id: number; name: string }
+export interface ComputeDevice { id: number; name: string; provider?: string }
 export interface ComputeDeviceRecommendation extends ComputeDevice { recommendedChunkSeconds: number }
 
 export async function autoSelectComputeDevice(signal: AbortSignal): Promise<ComputeDeviceRecommendation> {
@@ -474,9 +474,11 @@ export async function loadComputeDevices(signal: AbortSignal): Promise<ComputeDe
     const device = object(item);
     if (!Number.isSafeInteger(device.id) || (device.id as number) < 0 || ids.has(device.id as number)) invalidResponse();
     if (typeof device.name !== 'string' || !device.name.trim()) invalidResponse();
+    if (device.provider !== undefined && typeof device.provider !== 'string') invalidResponse();
     const id = device.id as number;
     ids.add(id);
-    return { id, name: device.name };
+    const provider = typeof device.provider === 'string' && device.provider ? device.provider : undefined;
+    return provider ? { id, name: device.name, provider } : { id, name: device.name };
   });
 }
 
