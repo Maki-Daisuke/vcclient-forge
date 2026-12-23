@@ -153,7 +153,6 @@ def test_resolve_cuda_device_provider_options(
     [
         (None, False),
         ("rvc", False),
-        ("rvc_boost_2x", False),
         ("rvc_boost_fused", True),
     ],
 )
@@ -190,3 +189,29 @@ def test_cuda_create_session_enables_cuda_graph_only_for_boost_fused(
     _sess, _provs, opts = dev.create_session(b"dummy", patch_type=patch_type)
     assert seen_flags == [expected_cuda_graph]
     assert ("enable_cuda_graph" in opts[0]) is expected_cuda_graph
+
+
+def test_get_cudart_memcpy_d2d_caches_and_checks_return_code(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import MagicMock
+
+    calls: list[tuple[int, int, int, int]] = []
+
+    def _fake_cuda_memcpy(dst: int, src: int, nbytes: int, kind: int) -> int:
+        calls.append((dst, src, nbytes, kind))
+        return 0 if dst != 0 else 1
+
+    fake_lib = MagicMock()
+    fake_lib.cudaMemcpy = _fake_cuda_memcpy
+    monkeypatch.setattr(cuda_module, "_cudart_memcpy_d2d_resolved", False)
+    monkeypatch.setattr(cuda_module, "_cudart_memcpy_d2d_fn", None)
+    monkeypatch.setattr(cuda_module, "setup_cuda_runtime", lambda: None)
+    monkeypatch.setattr(cuda_module, "_iter_cudart_candidates", lambda: ["fake_cudart.dll"])
+    monkeypatch.setattr("ctypes.CDLL", lambda _name: fake_lib)
+
+    fn = cuda_module.get_cudart_memcpy_d2d()
+    assert fn is not None
+    assert cuda_module.get_cudart_memcpy_d2d() is fn
+    fn(200, 100, 192)
+    assert calls == [(200, 100, 192, cuda_module._CUDA_MEMCPY_DEVICE_TO_DEVICE)]
+    with pytest.raises(RuntimeError, match="cudaMemcpy\\(DeviceToDevice\\) failed"):
+        fn(0, 100, 192)

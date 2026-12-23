@@ -124,7 +124,7 @@ def prepare_coreml_model(
     model_format = "NeuralNetwork"
     require_static_shapes = False
 
-    if patch_type in ("rvc", "rvc_boost_fused", "rvc_boost_2x") and target_frames is not None:
+    if patch_type in ("rvc", "rvc_boost_fused") and target_frames is not None:
         from ..coreml_patch import COREML_CONV_MEMORY_LIMIT, patch_rvc_model_for_coreml
 
         effective_dec_frames = dec_frames if (dec_frames is not None and dec_frames < target_frames) else target_frames

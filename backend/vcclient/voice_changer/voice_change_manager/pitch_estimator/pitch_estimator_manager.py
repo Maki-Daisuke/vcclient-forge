@@ -16,11 +16,10 @@ class PitchEstimatorManager:
         device: DeviceConfig | int | None = None,
         *,
         device_id: DeviceConfig | int | None = None,
-        rmvpe_samples: int | None = None,
     ) -> PitchEstimator:
         target = device if device is not None else (device_id if device_id is not None else 0)
         try:
-            return cls.load_pitch_estimator(pitch_estimator_type, target, rmvpe_samples=rmvpe_samples)
+            return cls.load_pitch_estimator(pitch_estimator_type, target)
         except Exception as e:
             raise RuntimeError(e)
 
@@ -31,7 +30,6 @@ class PitchEstimatorManager:
         device: DeviceConfig | int | None = None,
         *,
         device_id: DeviceConfig | int | None = None,
-        rmvpe_samples: int | None = None,
     ) -> PitchEstimator:
         target = device if device is not None else (device_id if device_id is not None else 0)
         if pitch_estimator_type == "fcpe":
@@ -47,4 +45,4 @@ class PitchEstimatorManager:
         from .onnxrmvpe_pitch_estimator import RMVPEOnnxPitchEstimator
 
         path = get_module_filepath("rmvpe_20231006.onnx")
-        return RMVPEOnnxPitchEstimator("rmvpe", path, target, rmvpe_samples=rmvpe_samples)
+        return RMVPEOnnxPitchEstimator("rmvpe", path, target)

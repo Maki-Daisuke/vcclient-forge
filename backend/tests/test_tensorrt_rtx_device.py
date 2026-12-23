@@ -11,7 +11,7 @@ import pytest
 from onnx import TensorProto, numpy_helper
 from onnx.helper import make_graph, make_model, make_node, make_opsetid, make_tensor_value_info
 
-from tests.conftest import MinimalRvcOnnxModels, build_synthetic_rmvpe_onnx
+from tests.conftest import build_synthetic_rmvpe_onnx
 from vcclient.device.data_types import DeviceConfig
 from vcclient.device.device_manager import find_tensorrt_rtx_ep_device, reload_device_catalog
 from vcclient.device.providers.tensorrt_rtx import (
@@ -24,12 +24,6 @@ from vcclient.device.tensorrt_rtx_patch import (
     patch_rmvpe_model_for_tensorrt_rtx,
     resolve_or_build_trt_rtx_rmvpe_payload,
 )
-from vcclient.voice_changer.data_types.slot_manager_data_types import RVCSlotInfo
-from vcclient.voice_changer.session_manager.data_types import SessionSnapshot
-from vcclient.voice_changer.voice_change_manager.pitch_estimator.onnxrmvpe_pitch_estimator import (
-    RMVPEOnnxPitchEstimator,
-)
-from vcclient.voice_changer.voice_change_manager.vc_pipelines.rvc_pipeline import RVCPipeline
 
 
 def _fake_ep_device(
@@ -338,10 +332,8 @@ def _build_structured_rmvpe_onnx(path: Path) -> Path:
     return path
 
 
-@pytest.mark.parametrize("static_samples", [None, 4960], ids=["standard_dynamic", "boost_static"])
 def test_trt_rtx_rmvpe_patch_converts_only_resunet_to_fp16_and_caches(
     tmp_path: Path,
-    static_samples: int | None,
 ) -> None:
     rmvpe_path = _build_structured_rmvpe_onnx(tmp_path / "rmvpe_struct.onnx")
     cache_dir = tmp_path / "trt_cache"
@@ -349,29 +341,15 @@ def test_trt_rtx_rmvpe_patch_converts_only_resunet_to_fp16_and_caches(
     stale = cache_dir / "rmvpe_unet_fp16_0000000000000000.onnx"
     stale.write_bytes(b"stale")
 
-    payload, is_static = resolve_or_build_trt_rtx_rmvpe_payload(
-        rmvpe_path,
-        cache_dir=cache_dir,
-        static_samples=static_samples,
-    )
+    payload = resolve_or_build_trt_rtx_rmvpe_payload(rmvpe_path, cache_dir=cache_dir)
     cached_files = sorted(p.name for p in cache_dir.glob("rmvpe_unet_fp16_*.onnx"))
     assert len(cached_files) == 1
     assert not stale.exists()
 
-    if static_samples is None:
-        assert isinstance(payload, Path)
-        assert is_static is False
-        patched = onnx.load(str(payload))
-        wf_dim = patched.graph.input[0].type.tensor_type.shape.dim[1]
-        assert wf_dim.dim_param == "samples"
-    else:
-        assert isinstance(payload, bytes)
-        assert is_static is True
-        patched = onnx.load_model_from_string(payload)
-        wf_dim = patched.graph.input[0].type.tensor_type.shape.dim[1]
-        out_dim = patched.graph.output[0].type.tensor_type.shape.dim[1]
-        assert wf_dim.dim_value == static_samples
-        assert out_dim.dim_value == static_samples // 160 + 1
+    assert isinstance(payload, Path)
+    patched = onnx.load(str(payload))
+    wf_dim = patched.graph.input[0].type.tensor_type.shape.dim[1]
+    assert wf_dim.dim_param == "samples"
 
     onnx.checker.check_model(patched)
     node_names = {n.name for n in patched.graph.node}
@@ -387,65 +365,39 @@ def test_trt_rtx_rmvpe_patch_converts_only_resunet_to_fp16_and_caches(
     assert inits["pad_prefix5"] == TensorProto.INT64
 
     # Validate numerical agreement against FP32 CPU reference.
-    n_test = static_samples if static_samples is not None else 4960
-    wav = np.random.default_rng(1).standard_normal((1, n_test), dtype=np.float32) * 0.1
+    wav = np.random.default_rng(1).standard_normal((1, 4960), dtype=np.float32) * 0.1
     th = np.array([0.3], dtype=np.float32)
     ref_out = ort.InferenceSession(str(rmvpe_path), providers=["CPUExecutionProvider"]).run(
         ["pitchf"], {"waveform": wav, "threshold": th}
     )[0]
-    pat_src = str(payload) if isinstance(payload, Path) else payload
-    pat_out = ort.InferenceSession(pat_src, providers=["CPUExecutionProvider"]).run(
+    pat_out = ort.InferenceSession(str(payload), providers=["CPUExecutionProvider"]).run(
         ["pitchf"], {"waveform": wav, "threshold": th}
     )[0]
     np.testing.assert_allclose(pat_out, ref_out, rtol=1e-2, atol=1e-2)
-
-    # Confirm second static call reuses the single cached base file without creating extra files.
-    if static_samples is not None:
-        payload2, is_static2 = resolve_or_build_trt_rtx_rmvpe_payload(
-            rmvpe_path, cache_dir=cache_dir, static_samples=10080
-        )
-        assert isinstance(payload2, bytes) and is_static2 is True
-        assert sorted(p.name for p in cache_dir.glob("rmvpe_unet_fp16_*.onnx")) == cached_files
-        assert len(patch_rmvpe_model_for_tensorrt_rtx(rmvpe_path, static_samples=4960)) > 0
+    assert len(patch_rmvpe_model_for_tensorrt_rtx(rmvpe_path)) > 0
 
 
 def test_trt_rtx_rmvpe_patch_leaves_synthetic_non_resunet_graph_valid(tmp_path: Path) -> None:
     synth_path = build_synthetic_rmvpe_onnx(tmp_path / "synth_rmvpe.onnx")
     cache_dir = tmp_path / "trt_cache"
 
-    payload_dyn, is_static_dyn = resolve_or_build_trt_rtx_rmvpe_payload(
-        synth_path, cache_dir=cache_dir, static_samples=None
-    )
+    payload_dyn = resolve_or_build_trt_rtx_rmvpe_payload(synth_path, cache_dir=cache_dir)
     assert payload_dyn == synth_path
-    assert is_static_dyn is False
     assert list(cache_dir.glob("rmvpe_unet_fp16_*.onnx")) == []
-
-    payload_st, is_static_st = resolve_or_build_trt_rtx_rmvpe_payload(
-        synth_path, cache_dir=cache_dir, static_samples=4960
-    )
-    assert isinstance(payload_st, bytes) and is_static_st is True
-    assert list(cache_dir.glob("rmvpe_unet_fp16_*.onnx")) == []
-    wav = np.full((1, 4960), 0.1, dtype=np.float32)
-    out = ort.InferenceSession(payload_st, providers=["CPUExecutionProvider"]).run(
-        ["pitchf"], {"waveform": wav, "threshold": np.array([0.3], dtype=np.float32)}
-    )[0]
-    assert out.shape == (1, 31)
 
 
 @pytest.mark.parametrize(
-    ("trt_available", "rmvpe_samples", "expect_dynamic_profile", "expect_fp16_cast"),
+    ("trt_available", "expect_dynamic_profile", "expect_fp16_cast"),
     [
-        (True, None, True, True),
-        (True, 4960, False, True),
-        (False, 4960, False, False),
+        (True, True, True),
+        (False, False, False),
     ],
-    ids=["trt_standard_dynamic", "trt_boost_static", "trt_unavailable_cpu_fallback"],
+    ids=["trt_standard_dynamic", "trt_unavailable_cpu_fallback"],
 )
 def test_device_config_create_session_rmvpe_tensorrt_rtx_options(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     trt_available: bool,
-    rmvpe_samples: int | None,
     expect_dynamic_profile: bool,
     expect_fp16_cast: bool,
 ) -> None:
@@ -474,7 +426,7 @@ def test_device_config_create_session_rmvpe_tensorrt_rtx_options(
     )
 
     with patch("onnxruntime.InferenceSession", return_value=mock_session) as mock_cls:
-        dev.create_session(rmvpe_path, patch_type="rmvpe", so=mock_so, rmvpe_samples=rmvpe_samples)
+        dev.create_session(rmvpe_path, patch_type="rmvpe", so=mock_so)
 
     loaded_arg = mock_cls.call_args.args[0]
     if trt_available:
@@ -487,107 +439,8 @@ def test_device_config_create_session_rmvpe_tensorrt_rtx_options(
         assert list(cache_dir.glob("rmvpe_unet_fp16_*.onnx")) == []
 
 
-@pytest.mark.parametrize("input_len", [3000, 4960, 8480], ids=["short_pad", "exact", "long_slice"])
-def test_rmvpe_estimator_fixed_samples_pads_or_slices(
-    tmp_path: Path,
-    input_len: int,
-) -> None:
-    rmvpe_path = build_synthetic_rmvpe_onnx(tmp_path / "rmvpe_fixed.onnx")
-    cpu_dev = DeviceConfig(id=0, canonical_id="cpu", provider="cpu", device_index=0, device_type="CPU", name="CPU")
-    estimator = RMVPEOnnxPitchEstimator("rmvpe", rmvpe_path, device=cpu_dev, rmvpe_samples=4960)
-    captured_shapes: list[tuple[int, ...]] = []
-    orig_run = estimator.onnx_session.run
-
-    def spy_run(output_names, input_feed, run_options=None):
-        captured_shapes.append(tuple(input_feed["waveform"].shape))
-        return orig_run(output_names, input_feed, run_options)
-
-    estimator._ort_runner = None
-    with patch.object(estimator.onnx_session, "run", side_effect=spy_run):
-        audio = np.full(input_len, 0.2, dtype=np.float32)
-        f0 = estimator.estimate_raw(audio, sample_rate=16000, window_length=160, silence_front_sec=0.40)
-
-    assert captured_shapes == [(1, 4960)]
-    assert f0.shape[0] == min(input_len // 160, 4960 // 160)
-
-
-@pytest.mark.parametrize(
-    ("provider", "boost_mode", "is_f0", "pitch_estimator", "expect_fixed"),
-    [
-        ("tensorrt_rtx", True, True, "rmvpe", True),
-        ("tensorrt_rtx", False, True, "rmvpe", False),
-        ("tensorrt_rtx", True, False, "rmvpe", False),
-        ("tensorrt_rtx", True, True, "fcpe", False),
-        ("cuda", True, True, "rmvpe", False),
-    ],
-    ids=["trt_boost_f0_rmvpe", "trt_std", "trt_boost_nof0", "trt_boost_fcpe", "cuda_boost_rmvpe"],
-)
-def test_rvc_pipeline_requests_static_rmvpe_samples_only_for_trt_rtx_boost_rmvpe(
-    synthetic_rvc_modules: MinimalRvcOnnxModels,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    provider: str,
-    boost_mode: bool,
-    is_f0: bool,
-    pitch_estimator: str,
-    expect_fixed: bool,
-) -> None:
-    from vcclient.device import rvc_boost
-
-    monkeypatch.setattr(rvc_boost, "BoostOnnxCacheDir", tmp_path / "boost_cache")
-    captured_rmvpe_samples: list[int | None] = []
-    cpu_dev = DeviceConfig(id=0, canonical_id="cpu", provider="cpu", device_index=0, device_type="CPU", name="CPU")
-    target_dev = DeviceConfig(
-        id=1,
-        canonical_id=f"{provider}:0",
-        provider=provider,  # type: ignore[arg-type]
-        device_index=0,
-        device_type="GPU",
-        name=f"[{provider}] Mock GPU",
-    )
-
-    orig_create_session = DeviceConfig.create_session
-
-    def fake_create_session(self, model_payload, patch_type=None, so=None, **kwargs):
-        if patch_type == "rmvpe":
-            captured_rmvpe_samples.append(kwargs.get("rmvpe_samples"))
-        return orig_create_session(cpu_dev, model_payload, patch_type=patch_type, so=so, **kwargs)
-
-    monkeypatch.setattr(DeviceConfig, "create_session", fake_create_session)
-    slot = RVCSlotInfo(
-        slot_index=0,
-        model_id="trt_rmvpe_gate",
-        voice_changer_type="RVC",
-        inferencer_type="onnxRVC" if is_f0 else "onnxRVCNono",
-        model_file=synthetic_rvc_modules.rvc_f0_768 if is_f0 else synthetic_rvc_modules.rvc_nof0_768,
-        is_f0=is_f0,
-        sample_rate=40000,
-        emb_channels=768,
-        chunk_sec=0.08,
-        pitch_estimator=pitch_estimator,  # type: ignore[arg-type]
-        index_ratio=0.0,
-        formant_shift=0.0,
-    )
-    snap = SessionSnapshot(
-        model_id="trt_rmvpe_gate",
-        chunk_sec=0.08,
-        extra_frame_sec=0.40,
-        boost_mode=boost_mode,
-        index_ratio=0.0,
-        formant_shift=0.0,
-        pitch_estimator=pitch_estimator,  # type: ignore[arg-type]
-    )
-    RVCPipeline(slot, device=target_dev, extra_frame_sec=0.40, snapshot_getter=lambda: snap)
-    if pitch_estimator == "fcpe":
-        assert captured_rmvpe_samples == []
-    elif expect_fixed:
-        assert captured_rmvpe_samples == [4960]
-    else:
-        assert captured_rmvpe_samples == [None]
-
-
 @pytest.mark.skipif(not is_tensorrt_rtx_available(), reason="TensorRT-RTX EP device not available")
-def test_tensorrt_rtx_real_rmvpe_fp16_resunet_standard_and_boost(
+def test_tensorrt_rtx_real_rmvpe_fp16_resunet_standard(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -617,19 +470,6 @@ def test_tensorrt_rtx_real_rmvpe_fp16_resunet_standard_and_boost(
             np.testing.assert_allclose(actual, expected, rtol=1e-2, atol=0.5)
     finally:
         del std_sess
-
-    # Boost Mode: static 4960 shape reuses the cached FP16-ResUNet graph without dynamic profiles.
-    boost_sess, _, _ = dev.create_session(rmvpe_path, patch_type="rmvpe", rmvpe_samples=4960)
-    try:
-        assert TENSORRT_RTX_EP_NAME in boost_sess.get_providers()
-        boost_sess.disable_fallback()
-        x = voiced_wave[:4960].reshape(1, 4960)
-        actual = boost_sess.run(["pitchf"], {"waveform": x, "threshold": th})[0]
-        expected = cpu_ref.run(["pitchf"], {"waveform": x, "threshold": th})[0]
-        assert actual.shape == expected.shape
-        np.testing.assert_allclose(actual, expected, rtol=1e-2, atol=0.5)
-    finally:
-        del boost_sess
 
 
 def test_prepare_tensorrt_rtx_model_routes_embedder_to_fp16_cache(

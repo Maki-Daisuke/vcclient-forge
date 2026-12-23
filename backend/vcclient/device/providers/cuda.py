@@ -22,8 +22,11 @@ if TYPE_CHECKING:
 
 _cuda_runtime_initialized = False
 _CUDA_MEMCPY_DEVICE_TO_HOST = 2
+_CUDA_MEMCPY_DEVICE_TO_DEVICE = 3
 _cudart_memcpy_d2h_resolved = False
 _cudart_memcpy_d2h_fn: Callable[[int, int, int], None] | None = None
+_cudart_memcpy_d2d_resolved = False
+_cudart_memcpy_d2d_fn: Callable[[int, int, int], None] | None = None
 
 
 def _iter_cudart_candidates() -> list[str]:
@@ -87,6 +90,36 @@ def get_cudart_memcpy_d2h() -> Callable[[int, int, int], None] | None:
             continue
 
     logger.debug("cudart shared library not found; Boost CUDA Graph runner will use OrtValue.numpy() for D2H copy.")
+    return None
+
+
+def get_cudart_memcpy_d2d() -> Callable[[int, int, int], None] | None:
+    """Return a cached `cudaMemcpy(dst, src, nbytes, D2D)` callable, or `None` if unavailable."""
+    global _cudart_memcpy_d2d_resolved, _cudart_memcpy_d2d_fn
+    if _cudart_memcpy_d2d_resolved:
+        return _cudart_memcpy_d2d_fn
+
+    setup_cuda_runtime()
+    _cudart_memcpy_d2d_resolved = True
+    for candidate in _iter_cudart_candidates():
+        try:
+            lib = ctypes.CDLL(candidate)
+            func = lib.cudaMemcpy
+            func.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+            func.restype = ctypes.c_int
+
+            def _memcpy_d2d(dst_ptr: int, src_ptr: int, nbytes: int, _func: Any = func) -> None:
+                rc = int(_func(dst_ptr, src_ptr, nbytes, _CUDA_MEMCPY_DEVICE_TO_DEVICE))
+                if rc != 0:
+                    raise RuntimeError(f"cudaMemcpy(DeviceToDevice) failed with cudaError_t={rc}")
+
+            _cudart_memcpy_d2d_fn = _memcpy_d2d
+            logger.debug("Loaded cudart cudaMemcpy D2D helper from %s", candidate)
+            return _cudart_memcpy_d2d_fn
+        except OSError, AttributeError:
+            continue
+
+    logger.debug("cudart shared library not found; Boost TRT-RTX runner will copy pitchf history via host.")
     return None
 
 

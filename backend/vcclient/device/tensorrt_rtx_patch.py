@@ -17,7 +17,6 @@ from vcclient.logger import logger
 
 TRT_RTX_RMVPE_PATCH_VERSION = "v1"
 _RMVPE_MEL_LOG_OUT = "/rmvpe/mel_extractor/Log_output_0"
-_RMVPE_HOP_SAMPLES = 160
 
 
 def _convert_rmvpe_resunet_to_fp16(model: onnx.ModelProto) -> tuple[onnx.ModelProto, int]:
@@ -156,72 +155,17 @@ def _convert_rmvpe_resunet_to_fp16(model: onnx.ModelProto) -> tuple[onnx.ModelPr
     return model, len(float_unet_idxs)
 
 
-def _stamp_rmvpe_static_waveform_inplace(
-    model: onnx.ModelProto,
-    static_samples: int,
-    *,
-    set_centered_stft_output_frames: bool,
-) -> bool:
-    """Stamp static `[1, static_samples]` shape onto RMVPE `waveform` input (and `pitchf` output)."""
-    waveform_info = next(
-        (
-            inp
-            for inp in model.graph.input
-            if inp.name == "waveform" and inp.type.HasField("tensor_type") and len(inp.type.tensor_type.shape.dim) == 2
-        ),
-        None,
-    )
-    if waveform_info is None:
-        return False
-
-    waveform_dims = waveform_info.type.tensor_type.shape.dim
-    waveform_dims[0].ClearField("dim_param")
-    waveform_dims[0].dim_value = 1
-    waveform_dims[1].ClearField("dim_param")
-    waveform_dims[1].dim_value = int(static_samples)
-
-    for out_info in model.graph.output:
-        if (
-            out_info.name == "pitchf"
-            and out_info.type.HasField("tensor_type")
-            and len(out_info.type.tensor_type.shape.dim) == 2
-        ):
-            out_dims = out_info.type.tensor_type.shape.dim
-            out_dims[0].ClearField("dim_param")
-            out_dims[0].dim_value = 1
-            out_dims[1].ClearField("dim_param")
-            if set_centered_stft_output_frames:
-                out_dims[1].dim_value = int(static_samples) // _RMVPE_HOP_SAMPLES + 1
-            else:
-                out_dims[1].ClearField("dim_value")
-
-    del model.graph.value_info[:]
-    return True
-
-
 def patch_rmvpe_model_for_tensorrt_rtx(
     model_source: Path | str | bytes,
-    *,
-    static_samples: int | None = None,
 ) -> bytes:
-    """Convert RMVPE's ResU-Net subgraph to FP16 and optionally stamp a static waveform length."""
+    """Convert RMVPE's ResU-Net subgraph to FP16 for TensorRT-RTX."""
     if isinstance(model_source, bytes):
         model = onnx.load_model_from_string(model_source)
     else:
         model = onnx.load(str(model_source), load_external_data=False)
 
     model, converted_nodes = _convert_rmvpe_resunet_to_fp16(model)
-    is_static = False
-    if static_samples is not None and static_samples > 0:
-        is_static = _stamp_rmvpe_static_waveform_inplace(
-            model,
-            static_samples,
-            set_centered_stft_output_frames=(converted_nodes > 0),
-        )
-        if is_static:
-            model = shape_inference.infer_shapes(model)
-
-    if converted_nodes == 0 and not is_static:
+    if converted_nodes == 0:
         if isinstance(model_source, bytes):
             return model_source
         return Path(model_source).read_bytes()
@@ -247,37 +191,19 @@ def resolve_or_build_trt_rtx_rmvpe_payload(
     model_source: Path | str | bytes,
     *,
     cache_dir: Path,
-    static_samples: int | None = None,
-) -> tuple[Path | str | bytes, bool]:
-    """Return `(model_payload, is_static_waveform)` for TensorRT-RTX RMVPE execution.
-
-    Caches a single shared FP16-ResUNet ONNX file under `cache_dir` for file-backed standard RMVPE
-    models. When `static_samples` is provided (Boost Mode), stamps static input/output shapes in
-    memory from the cached file without writing extra disk entries.
-    """
-    want_static = static_samples is not None and static_samples > 0
-
+) -> Path | str | bytes:
+    """Return a cached dynamic FP16-ResUNet ONNX path for standard RMVPE execution on TensorRT-RTX."""
     if isinstance(model_source, bytes):
         model = onnx.load_model_from_string(model_source)
         model, converted_nodes = _convert_rmvpe_resunet_to_fp16(model)
-        is_static = False
-        if want_static:
-            assert static_samples is not None
-            is_static = _stamp_rmvpe_static_waveform_inplace(
-                model,
-                static_samples,
-                set_centered_stft_output_frames=(converted_nodes > 0),
-            )
-            if is_static:
-                model = shape_inference.infer_shapes(model)
-        if converted_nodes == 0 and not is_static:
-            return model_source, False
+        if converted_nodes == 0:
+            return model_source
         onnx.checker.check_model(model)
-        return model.SerializeToString(), is_static
+        return model.SerializeToString()
 
     src_path = Path(model_source)
     if not src_path.is_file():
-        return model_source, False
+        return model_source
 
     st = src_path.stat()
     key_payload = [str(src_path.resolve()), int(st.st_size), int(st.st_mtime_ns), TRT_RTX_RMVPE_PATCH_VERSION]
@@ -288,18 +214,7 @@ def resolve_or_build_trt_rtx_rmvpe_payload(
         model = onnx.load(str(src_path), load_external_data=False)
         model, converted_nodes = _convert_rmvpe_resunet_to_fp16(model)
         if converted_nodes == 0:
-            if want_static:
-                assert static_samples is not None
-                is_static = _stamp_rmvpe_static_waveform_inplace(
-                    model,
-                    static_samples,
-                    set_centered_stft_output_frames=False,
-                )
-                if is_static:
-                    model = shape_inference.infer_shapes(model)
-                    onnx.checker.check_model(model)
-                    return model.SerializeToString(), True
-            return model_source, False
+            return model_source
 
         cache_dir.mkdir(parents=True, exist_ok=True)
         tmp_path = cache_dir / f".{base_cache_path.name}.{uuid.uuid4().hex}.tmp"
@@ -320,17 +235,7 @@ def resolve_or_build_trt_rtx_rmvpe_payload(
             converted_nodes,
         )
 
-    if not want_static:
-        return base_cache_path, False
-
-    assert static_samples is not None
-    cached_model = onnx.load(str(base_cache_path), load_external_data=False)
-    is_static = _stamp_rmvpe_static_waveform_inplace(
-        cached_model,
-        static_samples,
-        set_centered_stft_output_frames=True,
-    )
-    return cached_model.SerializeToString(), is_static
+    return base_cache_path
 
 
 __all__ = [

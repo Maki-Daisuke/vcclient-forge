@@ -266,7 +266,7 @@ def prepare_openvino_model(
         target_device = get_device(0)
         return target_device, model_payload
 
-    if patch_type in ("rvc", "rvc_boost_2x"):
+    if patch_type == "rvc":
         from ..openvino_patch import patch_rvc_model_for_openvino
 
         model_payload = patch_rvc_model_for_openvino(model_payload)

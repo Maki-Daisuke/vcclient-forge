@@ -429,7 +429,8 @@ def _flatten_rvc_output_to_1d(src_path: Path, dst_path: Path) -> Path:
         (3, False),
     ],
 )
-def test_boost_rvc_2x_normalizes_1d_and_3d_rvc_outputs(
+def test_boost_fused_normalizes_1d_and_3d_rvc_outputs(
+    synthetic_rvc_modules: MinimalRvcOnnxModels,
     tmp_path: Path,
     output_rank: int,
     is_f0: bool,
@@ -447,53 +448,67 @@ def test_boost_rvc_2x_normalizes_1d_and_3d_rvc_outputs(
         else base_3d
     )
     trim_plan = calculate_rvc_trim_plan(0.08, 0.40, max_formant_shift=0.0)
-    emb_out_frames = 26
+    convert_size = 8480
+    hop_frames = 8
 
-    out_path = tmp_path / f"rvc2x_r{output_rank}_{'f0' if is_f0 else 'nof0'}.onnx"
-    ref_path = tmp_path / f"rvc2x_ref_{'f0' if is_f0 else 'nof0'}.onnx"
-    out_samples = rvc_boost._build_boost_rvc_2x_file(
+    out_path = tmp_path / f"fused_r{output_rank}_{'f0' if is_f0 else 'nof0'}.onnx"
+    ref_path = tmp_path / f"fused_ref_{'f0' if is_f0 else 'nof0'}.onnx"
+    up_out, out_samples = rvc_boost._build_boost_fused_file(
         out_path,
+        embedder_path=synthetic_rvc_modules.embedder,
+        embedder_output_name="unit12",
+        emb_channels=768,
+        pitch_path=synthetic_rvc_modules.rmvpe if is_f0 else None,
+        pitch_estimator_type="rmvpe" if is_f0 else None,
         rvc_path=model_path,
         is_f0=is_f0,
-        emb_out_frames=emb_out_frames,
-        emb_channels=768,
+        convert_size=convert_size,
+        hop_frames=hop_frames,
+        extra_frame_sec=0.40,
         trim_plan=trim_plan,
         formant_shift=0.0,
         apply_openvino_patch=False,
     )
-    ref_samples = rvc_boost._build_boost_rvc_2x_file(
+    up_ref, ref_samples = rvc_boost._build_boost_fused_file(
         ref_path,
+        embedder_path=synthetic_rvc_modules.embedder,
+        embedder_output_name="unit12",
+        emb_channels=768,
+        pitch_path=synthetic_rvc_modules.rmvpe if is_f0 else None,
+        pitch_estimator_type="rmvpe" if is_f0 else None,
         rvc_path=base_3d,
         is_f0=is_f0,
-        emb_out_frames=emb_out_frames,
-        emb_channels=768,
+        convert_size=convert_size,
+        hop_frames=hop_frames,
+        extra_frame_sec=0.40,
         trim_plan=trim_plan,
         formant_shift=0.0,
         apply_openvino_patch=False,
     )
+    assert up_out == up_ref > 0
     assert out_samples == ref_samples > 0
     onnx.checker.check_model(str(out_path))
 
     rng = np.random.default_rng(1234)
-    feats_50 = rng.standard_normal((1, emb_out_frames, 768), dtype=np.float32)
+    audio = rng.standard_normal((1, convert_size), dtype=np.float32) * 0.1
     p_len = np.array([trim_plan.enc_frames], dtype=np.int64)
-    pitch = np.full((1, trim_plan.enc_frames), 120, dtype=np.int64)
-    pitchf = np.full((1, trim_plan.enc_frames), 220.0, dtype=np.float32)
+    prev_pf = np.zeros((1, up_out), dtype=np.float32)
+    pitch_scale = np.array([1.0], dtype=np.float32)
 
     def _run_1d(onnx_file: Path) -> np.ndarray:
         sess = ort.InferenceSession(str(onnx_file), providers=["CPUExecutionProvider"])
         out_meta = sess.get_outputs()
-        assert len(out_meta) == 1
         assert out_meta[0].name == "audio_out"
         assert list(out_meta[0].shape) == [out_samples]
         out_buf = np.empty((out_samples,), dtype=np.float32)
         ov_out = ort.OrtValue.ortvalue_from_numpy(out_buf)
         io = sess.io_binding()
-        io.bind_cpu_input("feats_50", feats_50)
+        io.bind_cpu_input("audio", audio)
         io.bind_cpu_input("p_len", p_len)
         if is_f0:
-            io.bind_cpu_input("pitch", pitch)
-            io.bind_cpu_input("pitchf", pitchf)
+            io.bind_cpu_input("prev_pitchf", prev_pf)
+            io.bind_cpu_input("pitch_scale", pitch_scale)
+            io.bind_ortvalue_output("next_pitchf", ort.OrtValue.ortvalue_from_numpy(np.empty((1, up_out), np.float32)))
         io.bind_ortvalue_output("audio_out", ov_out)
         sess.run_with_iobinding(io)
         io.synchronize_outputs()
@@ -661,28 +676,195 @@ def test_boost_fcpe_conformer_glu_split_rewritten_for_directml(
         np.testing.assert_allclose(dml_pf, cpu_pf, atol=5e-2, rtol=1e-3)
 
 
-@pytest.mark.parametrize(
-    ("provider", "expected"),
-    [
-        ("tensorrt_rtx", True),
-        ("cuda", False),
-        ("directml", False),
-        ("cpu", False),
-        ("openvino", False),
-        ("coreml", False),
-        ("webgpu", False),
-    ],
-)
-def test_should_use_boost_gpu_chain_only_for_tensorrt_rtx(provider: str, expected: bool) -> None:
-    dev = DeviceConfig(
-        id=1,
-        canonical_id=f"{provider}:0",
-        provider=provider,  # type: ignore[arg-type]
+def test_boost_fused_runner_fixed_gpu_iobinding_d2d_and_silence_update(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import MagicMock
+
+    from vcclient.device.providers import cuda as cuda_mod
+
+    class _FakeGpuValue:
+        def __init__(self, shape: list[int], dtype: type, ptr: int) -> None:
+            self.arr = np.zeros(shape, dtype=dtype)
+            self._ptr = ptr
+
+        def update_inplace(self, arr: np.ndarray) -> None:
+            np.copyto(self.arr, arr)
+
+        def data_ptr(self) -> int:
+            return self._ptr
+
+        def numpy(self) -> np.ndarray:
+            return self.arr.copy()
+
+    created: list[_FakeGpuValue] = []
+    next_ptr = [1000]
+
+    def _fake_alloc(shape: list[int], dtype: type, device_type: str, device_id: int) -> _FakeGpuValue:
+        assert device_type == "cuda" and device_id == 0
+        val = _FakeGpuValue(shape, dtype, next_ptr[0])
+        next_ptr[0] += 100
+        created.append(val)
+        return val
+
+    d2h_calls: list[tuple[int, int, int]] = []
+    d2d_calls: list[tuple[int, int, int]] = []
+
+    def _fake_d2h(dst: int, src: int, nbytes: int) -> None:
+        import ctypes
+
+        d2h_calls.append((dst, src, nbytes))
+        src_ov = next(ov for ov in created if ov.data_ptr() == src)
+        ctypes.memmove(dst, src_ov.arr.ctypes.data, nbytes)
+
+    def _fake_d2d(dst: int, src: int, nbytes: int) -> None:
+        d2d_calls.append((dst, src, nbytes))
+        src_ov = next(ov for ov in created if ov.data_ptr() == src)
+        dst_ov = next(ov for ov in created if ov.data_ptr() == dst)
+        np.copyto(dst_ov.arr, src_ov.arr)
+
+    fake_io = MagicMock()
+    bound_inputs: dict[str, _FakeGpuValue] = {}
+    bound_outputs: dict[str, _FakeGpuValue] = {}
+    fake_io.bind_ortvalue_input.side_effect = lambda name, val: bound_inputs.__setitem__(name, val)
+    fake_io.bind_ortvalue_output.side_effect = lambda name, val: bound_outputs.__setitem__(name, val)
+
+    fake_sess = MagicMock()
+    fake_sess.io_binding.return_value = fake_io
+
+    def _fake_run_with_iobinding(io: object) -> None:
+        assert io is fake_io
+        bound_outputs["next_pitchf"].arr.fill(220.0)
+        bound_outputs["audio_out"].arr.fill(0.25)
+
+    fake_sess.run_with_iobinding.side_effect = _fake_run_with_iobinding
+
+    monkeypatch.setattr(ort.OrtValue, "ortvalue_from_shape_and_type", _fake_alloc)
+    monkeypatch.setattr(cuda_mod, "get_cudart_memcpy_d2h", lambda: _fake_d2h)
+    monkeypatch.setattr(cuda_mod, "get_cudart_memcpy_d2d", lambda: _fake_d2d)
+
+    runner = rvc_boost.BoostFusedRunner(
+        session=fake_sess,
+        providers_list=["NvTensorRTRTXExecutionProvider", "CPUExecutionProvider"],
+        provider_options=[{}, {}],
+        cache_path=Path("dummy.onnx"),
+        convert_size=32,
+        enc_frames=8,
+        up_frames=6,
+        out_samples=16,
+        is_f0=True,
+        cuda_graph_enabled=False,
+        fixed_gpu_iobinding=True,
         device_index=0,
-        device_type="CPU" if provider == "cpu" else "GPU",
-        name=provider,
     )
-    assert rvc_boost.should_use_boost_gpu_chain(dev) is expected
+    assert runner._fixed_gpu_iobinding is True
+    assert runner._io_bindings[0] is runner._io_bindings[1]
+    assert set(bound_inputs) == {"audio", "p_len", "prev_pitchf", "pitch_scale"}
+    assert set(bound_outputs) == {"audio_out", "next_pitchf"}
+
+    audio = np.ones((32,), dtype=np.float32) * 0.1
+    runner.run(audio, pitch_shift=0)
+    pf_prev, pf_next = bound_inputs["prev_pitchf"], bound_outputs["next_pitchf"]
+    assert d2d_calls == [(pf_prev.data_ptr(), pf_next.data_ptr(), 6 * 4)]
+    assert np.all(pf_prev.arr == 220.0)
+    assert len(d2h_calls) == 2
+
+    # Advance silence on both slot=1 and slot=0: fixed GPU mode must always update pf_prev (_gpu_pitchf[0]).
+    runner.advance_pitch_history_silence(2)
+    assert np.array_equal(pf_prev.arr, np.array([[220.0, 220.0, 220.0, 220.0, 0.0, 0.0]], dtype=np.float32))
+    runner.advance_pitch_history_silence(2)
+    assert np.array_equal(pf_prev.arr, np.array([[220.0, 220.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32))
+    runner.advance_pitch_history_silence(6)
+    assert not np.any(pf_prev.arr)
+
+
+def test_boost_fused_runner_fixed_gpu_iobinding_falls_back_to_host_when_cuda_alloc_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import MagicMock
+
+    def _raise_no_cuda(*_args, **_kwargs):
+        raise RuntimeError("CUDA allocator unavailable")
+
+    fake_sess = MagicMock()
+    fake_sess.io_binding.side_effect = lambda: MagicMock()
+    monkeypatch.setattr(ort.OrtValue, "ortvalue_from_shape_and_type", _raise_no_cuda)
+
+    runner = rvc_boost.BoostFusedRunner(
+        session=fake_sess,
+        providers_list=["NvTensorRTRTXExecutionProvider", "CPUExecutionProvider"],
+        provider_options=[{}, {}],
+        cache_path=Path("dummy.onnx"),
+        convert_size=32,
+        enc_frames=8,
+        up_frames=6,
+        out_samples=16,
+        is_f0=True,
+        cuda_graph_enabled=False,
+        fixed_gpu_iobinding=True,
+        device_index=0,
+    )
+    assert runner._fixed_gpu_iobinding is False
+    assert runner._ov_out is not None
+    assert runner._ov_pitchf is not None
+
+
+def test_try_build_boost_fused_runner_trt_rtx_sets_fp16_and_checks_provider(
+    synthetic_rvc_modules: MinimalRvcOnnxModels,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import MagicMock
+
+    from vcclient.device.rvc_trim_patch import calculate_rvc_trim_plan
+
+    seen_keys: list[dict[str, object]] = []
+    fake_cache = tmp_path / "trt_fused.onnx"
+    fake_cache.write_bytes(b"placeholder")
+
+    def _fake_resolve(key_payload, _builder_fn, **_kwargs):
+        seen_keys.append(dict(key_payload))
+        return fake_cache
+
+    fake_sess = MagicMock()
+    fake_sess.get_providers.return_value = ["CPUExecutionProvider"]
+    fake_out = MagicMock()
+    fake_out.shape = [5600]
+    fake_sess.get_outputs.return_value = [fake_out]
+
+    trt_dev = DeviceConfig(
+        id=1,
+        canonical_id="tensorrt_rtx:0",
+        provider="tensorrt_rtx",
+        device_index=0,
+        device_type="GPU",
+        name="[TensorRT-RTX] Mock GPU",
+    )
+    monkeypatch.setattr(rvc_boost, "resolve_or_build_cached_onnx", _fake_resolve)
+    monkeypatch.setattr(
+        DeviceConfig, "create_session", lambda *_args, **_kwargs: (fake_sess, ["NvTensorRTRTXExecutionProvider"], [{}])
+    )
+
+    runner = rvc_boost.try_build_boost_fused_runner(
+        device=trt_dev,
+        embedder_path=synthetic_rvc_modules.embedder,
+        embedder_output_name="unit12",
+        emb_channels=768,
+        pitch_path=None,
+        pitch_estimator_type=None,
+        rvc_path=synthetic_rvc_modules.rvc_nof0_768,
+        is_f0=False,
+        convert_size=8480,
+        hop_frames=8,
+        extra_frame_sec=0.40,
+        sample_rate=40000,
+        trim_plan=calculate_rvc_trim_plan(0.08, 0.40, max_formant_shift=0.0),
+        formant_shift=0.0,
+    )
+    assert runner is None
+    assert len(seen_keys) == 1
+    assert seen_keys[0]["fp16"] is True
+    assert seen_keys[0]["cuda_cg"] is False
 
 
 def _build_stft_test_model(*, window_source: str, onesided: int = 1, n_fft: int = 64, hop: int = 16) -> onnx.ModelProto:
@@ -1021,10 +1203,10 @@ def test_boost_fused_cuda_graph_end_to_end_pipeline_and_zero_alloc(
 
 @pytest.mark.skipif(
     "CUDAExecutionProvider" not in ort.get_available_providers(),
-    reason="CUDAExecutionProvider not available for TensorRT-RTX GPU OrtValue chaining",
+    reason="CUDAExecutionProvider not available for TensorRT-RTX fixed GPU IOBinding",
 )
 @pytest.mark.parametrize("is_f0", [True, False], ids=["f0_rmvpe", "nof0"])
-def test_boost_gpu_chain_tensorrt_rtx_end_to_end_and_zero_alloc(
+def test_boost_fused_tensorrt_rtx_end_to_end_and_zero_alloc(
     synthetic_rvc_modules: MinimalRvcOnnxModels,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1039,7 +1221,7 @@ def test_boost_gpu_chain_tensorrt_rtx_end_to_end_and_zero_alloc(
     if not is_tensorrt_rtx_available():
         pytest.skip("TensorRT-RTX EP device not available")
 
-    monkeypatch.setattr(rvc_boost, "BoostOnnxCacheDir", tmp_path / "trt_chain_cache")
+    monkeypatch.setattr(rvc_boost, "BoostOnnxCacheDir", tmp_path / "trt_fused_cache")
     monkeypatch.setattr("vcclient.device.providers.tensorrt_rtx.TensorrtRtxCacheDir", tmp_path / "trt_rt_cache")
     catalog = reload_device_catalog()
     trt_dev = next((d for d in catalog if d.provider == "tensorrt_rtx"), None)
@@ -1051,7 +1233,7 @@ def test_boost_gpu_chain_tensorrt_rtx_end_to_end_and_zero_alloc(
     )
     slot = RVCSlotInfo(
         slot_index=0,
-        model_id="trt_chain_e2e",
+        model_id="trt_fused_e2e",
         voice_changer_type="RVC",
         inferencer_type="onnxRVC" if is_f0 else "onnxRVCNono",
         model_file=rvc_path,
@@ -1065,7 +1247,7 @@ def test_boost_gpu_chain_tensorrt_rtx_end_to_end_and_zero_alloc(
     )
     snap = [
         SessionSnapshot(
-            model_id="trt_chain_e2e",
+            model_id="trt_fused_e2e",
             chunk_sec=0.08,
             extra_frame_sec=0.40,
             boost_mode=True,
@@ -1077,7 +1259,9 @@ def test_boost_gpu_chain_tensorrt_rtx_end_to_end_and_zero_alloc(
         )
     ]
     pipe = RVCPipeline(slot, device=trt_dev.id, extra_frame_sec=0.40, snapshot_getter=lambda: snap[0])
-    assert pipe._boost_gpu_chain_runner is not None
+    assert pipe._boost_fused_runner is not None
+    assert pipe._boost_fused_runner._fixed_gpu_iobinding is True
+    assert len(pipe.get_onnx_sessions()) == 1
     assert TENSORRT_RTX_EP_NAME in pipe.get_pipeline_info().inferencer_info.onnx_providers
 
     rng = np.random.default_rng(88)
@@ -1107,4 +1291,4 @@ def test_boost_gpu_chain_tensorrt_rtx_end_to_end_and_zero_alloc(
     finally:
         tracemalloc.stop()
         gc.enable()
-    assert peak < 4096, f"Expected TRT-RTX Boost GPU-chain steady-state peak < 4096 B, got {peak} B"
+    assert peak < 4096, f"Expected TRT-RTX Boost fused steady-state peak < 4096 B, got {peak} B"

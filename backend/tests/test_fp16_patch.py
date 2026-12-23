@@ -17,7 +17,7 @@ from vcclient.device.fp16_patch import (
     convert_rvc_to_selective_fp16,
     resolve_or_build_trt_rtx_embedder_payload,
 )
-from vcclient.device.rvc_boost import _build_boost_fused_file, _build_boost_rvc_2x_file
+from vcclient.device.rvc_boost import _build_boost_fused_file
 from vcclient.device.rvc_trim_patch import calculate_rvc_trim_plan
 
 
@@ -183,36 +183,6 @@ def test_boost_builders_preserve_trimmed_length_with_selective_fp16(
         upsample_rate=400,
     )
     trim_plan = calculate_rvc_trim_plan(0.08, 0.40, max_formant_shift=0.0)
-
-    rvc2x_fp32 = tmp_path / "rvc2x_fp32.onnx"
-    rvc2x_fp16 = tmp_path / "rvc2x_fp16.onnx"
-    n32 = _build_boost_rvc_2x_file(
-        rvc2x_fp32,
-        rvc_path=rvc_path,
-        is_f0=is_f0,
-        emb_out_frames=26,
-        emb_channels=768,
-        trim_plan=trim_plan,
-        formant_shift=0.0,
-        apply_openvino_patch=False,
-        apply_fp16_patch=False,
-    )
-    n16 = _build_boost_rvc_2x_file(
-        rvc2x_fp16,
-        rvc_path=rvc_path,
-        is_f0=is_f0,
-        emb_out_frames=26,
-        emb_channels=768,
-        trim_plan=trim_plan,
-        formant_shift=0.0,
-        apply_openvino_patch=False,
-        apply_fp16_patch=True,
-    )
-    assert n16 == n32 == trim_plan.dec_frames * 400
-    m2x = onnx.load(str(rvc2x_fp16))
-    onnx.checker.check_model(m2x)
-    assert any(dt == TensorProto.FLOAT16 for dt in _init_dtype_map(m2x).values())
-    assert m2x.graph.output[0].type.tensor_type.elem_type == TensorProto.FLOAT
 
     fused_fp32 = tmp_path / "fused_fp32.onnx"
     fused_fp16 = tmp_path / "fused_fp16.onnx"

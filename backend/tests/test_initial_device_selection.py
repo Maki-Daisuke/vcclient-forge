@@ -432,11 +432,3 @@ def test_verify_device_sessions_supports_boost_fused_and_gpu_chain_pipelines(
     device_selector._verify_device_sessions(fused_pipeline, _device(0, "cpu", device_type="CPU"))
     with pytest.raises(RuntimeError, match="CUDAExecutionProvider"):
         device_selector._verify_device_sessions(fused_pipeline, _device(1, "cuda"))
-
-    std_pipeline = RVCPipeline(slot, device=0, extra_frame_sec=0.1, boost_mode=False)
-    fake_gpu_runner = MagicMock()
-    fake_gpu_runner.onnx_session = std_pipeline.rvc.onnx_session
-    del std_pipeline.rvc
-    std_pipeline._boost_gpu_chain_runner = fake_gpu_runner
-    assert len(std_pipeline.get_onnx_sessions()) == 3
-    device_selector._verify_device_sessions(std_pipeline, _device(0, "cpu", device_type="CPU"))

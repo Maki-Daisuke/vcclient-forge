@@ -12,15 +12,11 @@ import samplerate as sr
 
 from vcclient.device import (
     BoostFusedRunner,
-    BoostGpuChainRunner,
     DeviceConfig,
     RvcTrimPlan,
     calculate_rvc_trim_plan,
-    compute_rmvpe_window_spec,
     get_device,
-    should_use_boost_gpu_chain,
     try_build_boost_fused_runner,
-    try_build_boost_gpu_chain_runner,
 )
 from vcclient.logger import logger
 
@@ -149,7 +145,6 @@ class RVCPipeline(VCPipeline):
     boost_mode: bool = False
     _fixed_formant_shift: float = 0.0
     _boost_fused_runner: BoostFusedRunner | None = None
-    _boost_gpu_chain_runner: BoostGpuChainRunner | None = None
     _boost_embedder_path: Path | None = None
     _boost_pitch_path: Path | None = None
     _boost_rvc_path: Path | None = None
@@ -166,21 +161,6 @@ class RVCPipeline(VCPipeline):
         if hop_mod != 0:
             convert_size += embedder_hop_size - hop_mod
         return convert_size
-
-    def _resolve_boost_trt_rmvpe_samples(
-        self,
-        pitch_estimator_type: PitchEstimatorType,
-        convert_size: int,
-        extra_frame_sec: float,
-    ) -> int | None:
-        if (
-            self.boost_mode
-            and self.device.provider == "tensorrt_rtx"
-            and self._slot_info.is_f0
-            and pitch_estimator_type == "rmvpe"
-        ):
-            return compute_rmvpe_window_spec(convert_size, extra_frame_sec, self.get_input_sample_rate())[1]
-        return None
 
     def _resolve_extra_frame_sec(self) -> float:
         fixed_extra = getattr(self, "_fixed_extra_frame_sec", None)
@@ -281,13 +261,12 @@ class RVCPipeline(VCPipeline):
         )
 
         self._boost_fused_runner = None
-        self._boost_gpu_chain_runner = None
         self._boost_embedder_path = get_module_filepath(_EMBEDDER_MODULE_FILES[resolved.embedder])
         self._boost_pitch_path = self._resolve_pitch_module_path(slot_info.pitch_estimator) if slot_info.is_f0 else None
         layer, _ = get_channel_layer_config(emb_channels)
         embedder_output_name = "units9" if layer == 9 else "unit12"
 
-        if self.boost_mode and not should_use_boost_gpu_chain(self.device):
+        if self.boost_mode:
             resolved_extra = self._resolve_extra_frame_sec()
             chunk_sec = self.get_chunk_sec()
             convert_size = self._calculate_convert_size(chunk_sec, resolved_extra)
@@ -319,57 +298,23 @@ class RVCPipeline(VCPipeline):
                 self._boost_fused_runner = None
 
         if self._boost_fused_runner is None:
-            resolved_extra = self._resolve_extra_frame_sec()
-            convert_size = self._calculate_convert_size(self.get_chunk_sec(), resolved_extra)
-            rmvpe_samples = self._resolve_boost_trt_rmvpe_samples(
-                slot_info.pitch_estimator, convert_size, resolved_extra
-            )
             self.pitch_estimator = PitchEstimatorManager.get_pitch_estimator(
                 slot_info.pitch_estimator,
                 self.device,
-                rmvpe_samples=rmvpe_samples,
             )
             self.embedder = EmbedderManager.get_embedder(resolved.embedder, self.device, emb_channels=emb_channels)
-
-            if self.boost_mode and should_use_boost_gpu_chain(self.device):
-                embedder_sess = getattr(self.embedder, "onnx_session", None)
-                if embedder_sess is not None:
-                    try:
-                        self._boost_gpu_chain_runner = try_build_boost_gpu_chain_runner(
-                            device=self.device,
-                            embedder_session=embedder_sess,
-                            embedder_path=self._boost_embedder_path,
-                            embedder_output_name=embedder_output_name,
-                            emb_channels=emb_channels,
-                            rvc_path=model_path,
-                            is_f0=slot_info.is_f0,
-                            convert_size=convert_size,
-                            sample_rate=self.get_output_sample_rate(),
-                            trim_plan=trim_plan,
-                            formant_shift=self._fixed_formant_shift,
-                        )
-                    except Exception as exc:
-                        logger.warning(
-                            "Boost GPU-chain initialization failed for %s (%s); falling back to standard RVC session.",
-                            model_path.name,
-                            exc,
-                            exc_info=True,
-                        )
-                        self._boost_gpu_chain_runner = None
-
-            if self._boost_gpu_chain_runner is None:
-                self.rvc = cast(
-                    RVCInferencer,
-                    InferencerManager.get_inferencer(
-                        slot_info.inferencer_type,
-                        model_path,
-                        self.device,
-                        inferencer_type_version=cast(RVCInferencerOnnxVersion, slot_info.version),
-                        target_frames=trim_plan.enc_frames,
-                        sample_rate=self.get_output_sample_rate(),
-                        trim_plan=trim_plan,
-                    ),
-                )
+            self.rvc = cast(
+                RVCInferencer,
+                InferencerManager.get_inferencer(
+                    slot_info.inferencer_type,
+                    model_path,
+                    self.device,
+                    inferencer_type_version=cast(RVCInferencerOnnxVersion, slot_info.version),
+                    target_frames=trim_plan.enc_frames,
+                    sample_rate=self.get_output_sample_rate(),
+                    trim_plan=trim_plan,
+                ),
+            )
 
         if self.boost_mode:
             self.index_data = None
@@ -398,8 +343,6 @@ class RVCPipeline(VCPipeline):
             self.pitchf_buffer = self._boost_fused_runner.pitchf_buffer
         else:
             self.pitchf_buffer = np.zeros((1, 1), dtype=np.float32)
-        if self._boost_gpu_chain_runner is not None:
-            self._boost_gpu_chain_runner.reset_buffers()
         self._pitchf_bufs = None
         self._pitchf_slot = 0
         emb_channels = getattr(self, "emb_channels", None)
@@ -605,13 +548,9 @@ class RVCPipeline(VCPipeline):
         if self._boost_fused_runner is not None:
             raise RuntimeError("Cannot change pitch estimator on an active fused Boost pipeline.")
         target = self.device if hasattr(self, "device") else self.gpu_device_id
-        resolved_extra = self._resolve_extra_frame_sec()
-        convert_size = self._calculate_convert_size(self.get_chunk_sec(), resolved_extra)
-        rmvpe_samples = self._resolve_boost_trt_rmvpe_samples(pitch_estimator_type, convert_size, resolved_extra)
         self.pitch_estimator = PitchEstimatorManager.get_pitch_estimator(
             pitch_estimator_type,
             target,
-            rmvpe_samples=rmvpe_samples,
         )
         self.pitch_estimator_type = pitch_estimator_type
         if hasattr(self, "_slot_info") and self._slot_info is not None:
@@ -1115,40 +1054,6 @@ class RVCPipeline(VCPipeline):
         if self._boost_fused_runner is not None:
             converted = extract_onnx_audio_output(self._boost_fused_runner.run(audio, pitch_shift))
             self.pitchf_buffer = self._boost_fused_runner.pitchf_buffer
-        elif self._boost_gpu_chain_runner is not None:
-            gpu_runner = self._boost_gpu_chain_runner
-            gpu_runner.run_embedder_to_gpu(audio)
-            if is_f0:
-                raw_f0_tail = self.pitch_estimator.estimate_raw(
-                    audio,
-                    self.get_input_sample_rate(),
-                    self.processing_window,
-                    extra_frame_sec,
-                )
-                pitch_coarse, pitch = self._update_rolling_f0(
-                    raw_f0_tail, gpu_runner.up_frames, hop_frames, pitch_shift
-                )
-                if apply_formant_shift:
-                    pitch_coarse_in, pitch_in = self._warp_formant_f0_into(pitch, formant_shift, gpu_runner.enc_frames)
-                elif gpu_runner.up_frames == gpu_runner.enc_frames:
-                    pitch_coarse_in, pitch_in = pitch_coarse, pitch
-                elif gpu_runner.up_frames > gpu_runner.enc_frames:
-                    start = gpu_runner.up_frames - gpu_runner.enc_frames
-                    pitch_coarse_in, pitch_in = pitch_coarse[:, start:], pitch[:, start:]
-                else:
-                    pad = gpu_runner.enc_frames - gpu_runner.up_frames
-                    if self._aligned_pitch_buf is None or self._aligned_pitch_buf.shape != (1, gpu_runner.enc_frames):
-                        self._aligned_pitch_buf = np.empty((1, gpu_runner.enc_frames), dtype=np.float32)
-                        self._aligned_coarse_buf = np.empty((1, gpu_runner.enc_frames), dtype=np.int64)
-                    assert self._aligned_coarse_buf is not None
-                    self._aligned_pitch_buf[0, :pad] = pitch[0, 0]
-                    np.copyto(self._aligned_pitch_buf[0, pad:], pitch[0], casting="unsafe")
-                    self._aligned_coarse_buf[0, :pad] = pitch_coarse[0, 0]
-                    np.copyto(self._aligned_coarse_buf[0, pad:], pitch_coarse[0], casting="unsafe")
-                    pitch_coarse_in, pitch_in = self._aligned_coarse_buf, self._aligned_pitch_buf
-                converted = extract_onnx_audio_output(gpu_runner.run_rvc(pitch_coarse_in, pitch_in))
-            else:
-                converted = extract_onnx_audio_output(gpu_runner.run_rvc(None, None))
         else:
             feats = self.embedder.extract_features(audio)
             if index_data is not None and index_ratio > 0 and feats.shape[1] > 0 and index_data.ntotal > 0:
@@ -1238,12 +1143,6 @@ class RVCPipeline(VCPipeline):
         """Return active ONNX Runtime sessions across Standard and Boost execution paths."""
         if self._boost_fused_runner is not None:
             return [self._boost_fused_runner.onnx_session]
-        if self._boost_gpu_chain_runner is not None:
-            return [
-                getattr(self.pitch_estimator, "onnx_session"),
-                getattr(self.embedder, "onnx_session"),
-                self._boost_gpu_chain_runner.onnx_session,
-            ]
         return [
             getattr(self.pitch_estimator, "onnx_session"),
             getattr(self.embedder, "onnx_session"),
@@ -1292,20 +1191,6 @@ class RVCPipeline(VCPipeline):
                     onnx_provider_options=provider_opts,
                 ),
             )
-        if self._boost_gpu_chain_runner is not None:
-            gpu = self._boost_gpu_chain_runner
-            assert self._boost_rvc_path is not None
-            inferencer_info = RVCInferencerInfo(
-                inferencer_type=self._slot_info.inferencer_type,
-                model_file=self._boost_rvc_path,
-                device_id=self.gpu_device_id,
-                candidate_onnx_providers=gpu.candidate_onnx_providers,
-                candidate_onnx_provider_options=str(gpu.candidate_onnx_provider_options),
-                onnx_providers=gpu.onnx_session.get_providers(),
-                onnx_provider_options=str(gpu.onnx_session.get_provider_options()),
-            )
-        else:
-            inferencer_info = self.rvc.get_info()
         return RVCPipelineInfo(
             slot_index=self.slot_index,
             model_id=getattr(self, "model_id", None),
@@ -1315,5 +1200,5 @@ class RVCPipeline(VCPipeline):
             slot_info=self.slot_info.model_dump(),
             embedder_info=self.embedder.get_info(),
             pitch_estimator_info=self.pitch_estimator.get_info(),
-            inferencer_info=inferencer_info,
+            inferencer_info=self.rvc.get_info(),
         )
