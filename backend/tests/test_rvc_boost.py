@@ -865,6 +865,7 @@ def test_try_build_boost_fused_runner_trt_rtx_sets_fp16_and_checks_provider(
     assert len(seen_keys) == 1
     assert seen_keys[0]["fp16"] is True
     assert "fcpe_fp16" not in seen_keys[0]
+    assert seen_keys[0]["cpu_emb_q8"] is None
     assert seen_keys[0]["cuda_cg"] is False
 
 
@@ -1827,6 +1828,7 @@ def test_try_build_boost_fused_runner_openvino_and_directml_enable_fp16_and_bake
     assert seen_keys[0]["rewrite_stft"] is expected_rewrite_stft
     assert seen_keys[0]["promote_ct2d"] is (provider == "openvino" and is_f0 and pitch_estimator_type == "rmvpe")
     assert "fcpe_fp16" not in seen_keys[0]
+    assert seen_keys[0]["cpu_emb_q8"] is None
     assert seen_keys[0]["cuda_cg"] is (provider == "cuda")
     assert seen_keys[0]["ov_patch"] is (provider == "openvino")
     assert runner._has_p_len_input is (provider == "tensorrt_rtx")
@@ -1916,3 +1918,172 @@ def test_boost_fused_intel_arc_directml_and_openvino_end_to_end(
         tracemalloc.stop()
         gc.enable()
     assert peak < 4096, f"Expected {provider} Boost steady-state peak < 4096 B, got {peak} B"
+
+
+def _build_hubert_like_boost_embedder(path: Path) -> Path:
+    """Build a minimal HuBERT-compatible embedder with `feature_extractor` and 256/768-ch MatMul heads."""
+    from onnx import numpy_helper
+
+    rng = np.random.default_rng(41)
+    fe_w = rng.standard_normal((4, 1, 320), dtype=np.float32) * 0.01
+    in_scale = np.ones((4,), dtype=np.float32)
+    in_bias = np.zeros((4,), dtype=np.float32)
+    w9 = rng.standard_normal((4, 256), dtype=np.float32) * 0.02
+    w12 = rng.standard_normal((256, 768), dtype=np.float32) * 0.02
+
+    nodes = [
+        helper.make_node("Unsqueeze", ["audio", "ax1"], ["aud_3d"], name="/hubert/feature_extractor/Unsqueeze"),
+        helper.make_node(
+            "Conv",
+            ["aud_3d", "fe_w"],
+            ["fe_conv"],
+            name="/hubert/feature_extractor/conv_layers.0/conv/Conv",
+            kernel_shape=[320],
+            strides=[320],
+        ),
+        helper.make_node(
+            "InstanceNormalization",
+            ["fe_conv", "in_scale", "in_bias"],
+            ["fe_norm"],
+            name="/hubert/feature_extractor/conv_layers.0/layer_norm/InstanceNorm",
+        ),
+        helper.make_node("Transpose", ["fe_norm"], ["enc_in"], name="/hubert/encoder/Transpose", perm=[0, 2, 1]),
+        helper.make_node("MatMul", ["enc_in", "w9"], ["units9"], name="/hubert/encoder/layers.8/MatMul"),
+        helper.make_node("MatMul", ["units9", "w12"], ["unit12"], name="/hubert/encoder/layers.11/MatMul"),
+    ]
+    inits = [
+        numpy_helper.from_array(np.array([1], dtype=np.int64), name="ax1"),
+        numpy_helper.from_array(fe_w, name="fe_w"),
+        numpy_helper.from_array(in_scale, name="in_scale"),
+        numpy_helper.from_array(in_bias, name="in_bias"),
+        numpy_helper.from_array(w9, name="w9"),
+        numpy_helper.from_array(w12, name="w12"),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        "hubert_boost_q8",
+        [helper.make_tensor_value_info("audio", TensorProto.FLOAT, [1, "samples"])],
+        [
+            helper.make_tensor_value_info("units9", TensorProto.FLOAT, [1, "frames", 256]),
+            helper.make_tensor_value_info("unit12", TensorProto.FLOAT, [1, "frames", 768]),
+        ],
+        initializer=inits,
+    )
+    model = helper.make_model(graph, ir_version=8, opset_imports=[helper.make_opsetid("", 17)])
+    onnx.checker.check_model(model)
+    onnx.save(model, str(path))
+    return path
+
+
+@pytest.mark.parametrize(
+    ("embedder_output_name", "emb_channels"),
+    [
+        ("unit12", 768),
+        ("units9", 256),
+    ],
+)
+def test_try_build_boost_fused_runner_cpu_uses_shared_quint8_embedder_cache(
+    synthetic_rvc_modules: MinimalRvcOnnxModels,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    embedder_output_name: str,
+    emb_channels: int,
+) -> None:
+    from vcclient.device.providers import cpu as cpu_mod
+    from vcclient.device.rvc_trim_patch import calculate_rvc_trim_plan
+
+    cpu_cache = tmp_path / "cpu_q8_cache"
+    boost_cache = tmp_path / "boost_cache"
+    monkeypatch.setattr(cpu_mod, "CpuOnnxCacheDir", cpu_cache)
+    monkeypatch.setattr(rvc_boost, "BoostOnnxCacheDir", boost_cache)
+
+    emb_path = _build_hubert_like_boost_embedder(tmp_path / "hubert_boost.onnx")
+    rvc_path = _build_structured_rvc_for_boost(
+        tmp_path / f"cpu_q8_rvc_{emb_channels}.onnx", is_f0=False, emb_channels=emb_channels
+    )
+    trim_plan = calculate_rvc_trim_plan(0.08, 0.40, max_formant_shift=0.0)
+    cpu_dev = DeviceConfig(id=0, canonical_id="cpu", provider="cpu", device_type="CPU", name="CPU")
+
+    runner = rvc_boost.try_build_boost_fused_runner(
+        device=cpu_dev,
+        embedder_path=emb_path,
+        embedder_output_name=embedder_output_name,
+        emb_channels=emb_channels,
+        pitch_path=None,
+        pitch_estimator_type=None,
+        rvc_path=rvc_path,
+        is_f0=False,
+        convert_size=8480,
+        hop_frames=8,
+        extra_frame_sec=0.40,
+        sample_rate=40000,
+        trim_plan=trim_plan,
+        formant_shift=0.0,
+    )
+    assert runner is not None
+    cached_embs = list(cpu_cache.glob("embedder_quint8_*.onnx"))
+    assert len(cached_embs) == 1
+    first_mtime = cached_embs[0].stat().st_mtime_ns
+
+    fused_model = onnx.load(str(runner.cache_path))
+    onnx.checker.check_model(fused_model)
+    op_types = {n.op_type for n in fused_model.graph.node}
+    assert "DynamicQuantizeLinear" in op_types
+    assert "MatMulInteger" in op_types
+    node_names = [n.name or "" for n in fused_model.graph.node]
+    if embedder_output_name == "units9":
+        assert not any("layers.11" in name for name in node_names)
+    else:
+        assert any("layers.11" in name for name in node_names)
+
+    # Rebuild with a separate Boost cache directory to verify CpuOnnxCacheDir reuse without re-quantizing.
+    boost_cache_2 = tmp_path / "boost_cache_2"
+    monkeypatch.setattr(rvc_boost, "BoostOnnxCacheDir", boost_cache_2)
+    runner_2 = rvc_boost.try_build_boost_fused_runner(
+        device=cpu_dev,
+        embedder_path=emb_path,
+        embedder_output_name=embedder_output_name,
+        emb_channels=emb_channels,
+        pitch_path=None,
+        pitch_estimator_type=None,
+        rvc_path=rvc_path,
+        is_f0=False,
+        convert_size=8480,
+        hop_frames=8,
+        extra_frame_sec=0.40,
+        sample_rate=40000,
+        trim_plan=trim_plan,
+        formant_shift=0.0,
+    )
+    assert runner_2 is not None
+    cached_embs_after = list(cpu_cache.glob("embedder_quint8_*.onnx"))
+    assert len(cached_embs_after) == 1
+    assert cached_embs_after[0].name == cached_embs[0].name
+    assert cached_embs_after[0].stat().st_mtime_ns >= first_mtime
+
+    # Compare quantized Boost runner output against an FP32 Boost fused build on CPU.
+    fp32_fused = tmp_path / f"cpu_fp32_fused_{emb_channels}.onnx"
+    rvc_boost._build_boost_fused_file(
+        fp32_fused,
+        embedder_path=emb_path,
+        embedder_output_name=embedder_output_name,
+        emb_channels=emb_channels,
+        pitch_path=None,
+        pitch_estimator_type=None,
+        rvc_path=rvc_path,
+        is_f0=False,
+        convert_size=8480,
+        hop_frames=8,
+        extra_frame_sec=0.40,
+        trim_plan=trim_plan,
+        formant_shift=0.0,
+        apply_openvino_patch=False,
+        apply_cpu_embedder_quant=False,
+    )
+    audio = np.random.default_rng(53).uniform(-0.2, 0.2, (8480,)).astype(np.float32)
+    q_out = runner.run(audio, pitch_shift=0)
+    ref_out = ort.InferenceSession(str(fp32_fused), providers=["CPUExecutionProvider"]).run(
+        None, {"audio": audio.reshape(1, 8480), "p_len": np.array([trim_plan.enc_frames], dtype=np.int64)}
+    )[0]
+    assert np.all(np.isfinite(q_out))
+    np.testing.assert_allclose(q_out, ref_out, atol=5e-2, rtol=5e-2)

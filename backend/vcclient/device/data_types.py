@@ -243,6 +243,10 @@ class DeviceConfig(BaseModel):
 
         # 2. Resolve provider options and configure session options
         providers_list, provider_options = target_device._resolve_provider(**extra_resolve_kwargs)
+        if patch_type == "embedder" and (target_device.is_cpu() or providers_list == ["CPUExecutionProvider"]):
+            from .providers.cpu import prepare_cpu_model
+
+            model_payload = prepare_cpu_model(model_payload, patch_type)
         so = target_device._configure_session_options(so, patch_type=patch_type, providers_list=providers_list)
 
         # 3. Instantiate InferenceSession
