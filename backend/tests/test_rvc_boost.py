@@ -864,7 +864,7 @@ def test_try_build_boost_fused_runner_trt_rtx_sets_fp16_and_checks_provider(
     assert runner is None
     assert len(seen_keys) == 1
     assert seen_keys[0]["fp16"] is True
-    assert seen_keys[0]["fcpe_fp16"] is False
+    assert "fcpe_fp16" not in seen_keys[0]
     assert seen_keys[0]["cuda_cg"] is False
 
 
@@ -1102,12 +1102,17 @@ def test_boost_fused_cuda_graph_patch_bakes_plen_and_rewrites_stft(
     "CUDAExecutionProvider" not in ort.get_available_providers(),
     reason="CUDAExecutionProvider not available in current ONNX Runtime environment",
 )
-@pytest.mark.parametrize("is_f0", [True, False], ids=["f0_rmvpe_stft", "nof0"])
+@pytest.mark.parametrize(
+    ("is_f0", "pitch_estimator_type"),
+    [(True, "rmvpe"), (True, "fcpe"), (False, None)],
+    ids=["f0_rmvpe_stft", "f0_fcpe_if_stft", "nof0"],
+)
 def test_boost_fused_cuda_graph_end_to_end_pipeline_and_zero_alloc(
     synthetic_rvc_modules: MinimalRvcOnnxModels,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     is_f0: bool,
+    pitch_estimator_type: str | None,
 ) -> None:
     import tracemalloc
 
@@ -1115,11 +1120,18 @@ def test_boost_fused_cuda_graph_end_to_end_pipeline_and_zero_alloc(
     from vcclient.voice_changer.module_manager import module_manager as mm_mod
 
     monkeypatch.setattr(rvc_boost, "BoostOnnxCacheDir", tmp_path / "cuda_cg_cache")
-    if is_f0:
+    if is_f0 and pitch_estimator_type == "rmvpe":
         stft_rmvpe = _build_stft_pitch_onnx(tmp_path / "rmvpe_stft.onnx", estimator_type="rmvpe")
         patched_modules = [
             m.model_copy(update={"save_to": stft_rmvpe}) if m.id == "rmvpe_20231006.onnx" else m
             for m in mm_mod.REGISTERED_MODULES
+        ]
+        monkeypatch.setattr(mm_mod, "REGISTERED_MODULES", patched_modules)
+        monkeypatch.setattr(mm_mod, "_status_initialized", False)
+    elif is_f0 and pitch_estimator_type == "fcpe":
+        fcpe_stft = _build_fcpe_conformer_if_stft_onnx(tmp_path / "fcpe_if_stft.onnx")
+        patched_modules = [
+            m.model_copy(update={"save_to": fcpe_stft}) if m.id == "fcpe.onnx" else m for m in mm_mod.REGISTERED_MODULES
         ]
         monkeypatch.setattr(mm_mod, "REGISTERED_MODULES", patched_modules)
         monkeypatch.setattr(mm_mod, "_status_initialized", False)
@@ -1129,6 +1141,7 @@ def test_boost_fused_cuda_graph_end_to_end_pipeline_and_zero_alloc(
     if cuda_dev is None:
         pytest.skip("No CUDA device detected in device catalog")
 
+    pitch_name = pitch_estimator_type or "rmvpe"
     rvc_path = _build_structured_rvc_for_boost(
         tmp_path / f"cuda_rvc_{'f0' if is_f0 else 'nof0'}.onnx", is_f0=is_f0, emb_channels=768
     )
@@ -1142,7 +1155,7 @@ def test_boost_fused_cuda_graph_end_to_end_pipeline_and_zero_alloc(
         sample_rate=40000,
         emb_channels=768,
         chunk_sec=0.08,
-        pitch_estimator="rmvpe",
+        pitch_estimator=pitch_name,
         index_ratio=0.0,
         formant_shift=0.0,
     )
@@ -1156,7 +1169,7 @@ def test_boost_fused_cuda_graph_end_to_end_pipeline_and_zero_alloc(
             pitch_shift=0,
             index_ratio=0.0,
             formant_shift=0.0,
-            pitch_estimator="rmvpe",
+            pitch_estimator=pitch_name,
         )
     ]
     cuda_snap = [cpu_snap[0].model_copy()]
@@ -1169,6 +1182,10 @@ def test_boost_fused_cuda_graph_end_to_end_pipeline_and_zero_alloc(
     assert "CUDAExecutionProvider" in cuda_pipe.get_pipeline_info().inferencer_info.onnx_providers
     fused_model = onnx.load(str(cuda_pipe._boost_fused_runner.cache_path))
     assert any(init.data_type == TensorProto.FLOAT16 for init in fused_model.graph.initializer)
+    if pitch_estimator_type == "fcpe":
+        assert not any(n.op_type == "If" for n in fused_model.graph.node)
+        assert not any(n.op_type == "STFT" for n in fused_model.graph.node)
+        assert "f0_w_net__fp16" in {init.name for init in fused_model.graph.initializer}
 
     rng = np.random.default_rng(77)
     active = [rng.uniform(0.05, 0.3, 1280).astype(np.float32) for _ in range(6)]
@@ -1206,29 +1223,44 @@ def test_boost_fused_cuda_graph_end_to_end_pipeline_and_zero_alloc(
     "CUDAExecutionProvider" not in ort.get_available_providers(),
     reason="CUDAExecutionProvider not available for TensorRT-RTX fixed GPU IOBinding",
 )
-@pytest.mark.parametrize("is_f0", [True, False], ids=["f0_rmvpe", "nof0"])
+@pytest.mark.parametrize(
+    ("is_f0", "pitch_estimator_type"),
+    [(True, "rmvpe"), (True, "fcpe"), (False, None)],
+    ids=["f0_rmvpe", "f0_fcpe_if_stft", "nof0"],
+)
 def test_boost_fused_tensorrt_rtx_end_to_end_and_zero_alloc(
     synthetic_rvc_modules: MinimalRvcOnnxModels,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     is_f0: bool,
+    pitch_estimator_type: str | None,
 ) -> None:
     import gc
     import tracemalloc
 
     from vcclient.device import is_tensorrt_rtx_available, reload_device_catalog
     from vcclient.device.providers.tensorrt_rtx import TENSORRT_RTX_EP_NAME
+    from vcclient.voice_changer.module_manager import module_manager as mm_mod
 
     if not is_tensorrt_rtx_available():
         pytest.skip("TensorRT-RTX EP device not available")
 
     monkeypatch.setattr(rvc_boost, "BoostOnnxCacheDir", tmp_path / "trt_fused_cache")
     monkeypatch.setattr("vcclient.device.providers.tensorrt_rtx.TensorrtRtxCacheDir", tmp_path / "trt_rt_cache")
+    if is_f0 and pitch_estimator_type == "fcpe":
+        fcpe_stft = _build_fcpe_conformer_if_stft_onnx(tmp_path / "trt_fcpe_if_stft.onnx")
+        patched_modules = [
+            m.model_copy(update={"save_to": fcpe_stft}) if m.id == "fcpe.onnx" else m for m in mm_mod.REGISTERED_MODULES
+        ]
+        monkeypatch.setattr(mm_mod, "REGISTERED_MODULES", patched_modules)
+        monkeypatch.setattr(mm_mod, "_status_initialized", False)
+
     catalog = reload_device_catalog()
     trt_dev = next((d for d in catalog if d.provider == "tensorrt_rtx"), None)
     if trt_dev is None:
         pytest.skip("No TensorRT-RTX device detected in device catalog")
 
+    pitch_name = pitch_estimator_type or "rmvpe"
     rvc_path = _build_structured_rvc_for_boost(
         tmp_path / f"trt_rvc_{'f0' if is_f0 else 'nof0'}.onnx", is_f0=is_f0, emb_channels=768
     )
@@ -1242,7 +1274,7 @@ def test_boost_fused_tensorrt_rtx_end_to_end_and_zero_alloc(
         sample_rate=40000,
         emb_channels=768,
         chunk_sec=0.08,
-        pitch_estimator="rmvpe",
+        pitch_estimator=pitch_name,
         index_ratio=0.0,
         formant_shift=0.0,
     )
@@ -1256,7 +1288,7 @@ def test_boost_fused_tensorrt_rtx_end_to_end_and_zero_alloc(
             pitch_shift=0,
             index_ratio=0.0,
             formant_shift=0.0,
-            pitch_estimator="rmvpe",
+            pitch_estimator=pitch_name,
         )
     ]
     pipe = RVCPipeline(slot, device=trt_dev.id, extra_frame_sec=0.40, snapshot_getter=lambda: snap[0])
@@ -1264,6 +1296,10 @@ def test_boost_fused_tensorrt_rtx_end_to_end_and_zero_alloc(
     assert pipe._boost_fused_runner._fixed_gpu_iobinding is True
     assert len(pipe.get_onnx_sessions()) == 1
     assert TENSORRT_RTX_EP_NAME in pipe.get_pipeline_info().inferencer_info.onnx_providers
+    if pitch_estimator_type == "fcpe":
+        fused_model = onnx.load(str(pipe._boost_fused_runner.cache_path))
+        assert not any(n.op_type == "If" for n in fused_model.graph.node)
+        assert "f0_w_net__fp16" in {init.name for init in fused_model.graph.initializer}
 
     rng = np.random.default_rng(88)
     active = [rng.uniform(0.05, 0.3, 1280).astype(np.float32) for _ in range(5)]
@@ -1383,6 +1419,190 @@ def test_boost_fused_bake_p_len_without_stft_rewrite(
     baked_res = ort.InferenceSession(str(baked_out), providers=["CPUExecutionProvider"]).run(None, baked_feed)
     for actual, expected in zip(baked_res, stock_res):
         np.testing.assert_allclose(actual, expected, atol=2e-4, rtol=1e-4)
+
+
+def _build_fcpe_conformer_if_stft_onnx(path: Path) -> Path:
+    """Build a minimal FCPE-compatible graph with reflect-pad `/model/If`, `STFT`, and Conformer prefixes."""
+    from onnx import numpy_helper
+
+    n_fft = 64
+    freq_bins = n_fft // 2 + 1
+    hop = 160
+    rng = np.random.default_rng(29)
+    hann = np.hanning(n_fft).astype(np.float64)
+    w_in = rng.standard_normal((4, freq_bins, 3), dtype=np.float32) * 0.05
+    w_net = rng.standard_normal((4, 4), dtype=np.float32) * 0.05
+    w_out = rng.standard_normal((4, 4), dtype=np.float32) * 0.05
+    w_dec = rng.standard_normal((4, 1), dtype=np.float32) * 0.05
+
+    then_graph = helper.make_graph(
+        [
+            helper.make_node(
+                "Constant",
+                [],
+                ["sq_ax"],
+                name="/model/Constant_14",
+                value=numpy_helper.from_array(np.array([1], dtype=np.int64), name="sq_ax_t"),
+            ),
+            helper.make_node("Squeeze", ["padded", "sq_ax"], ["then_out"], name="/model/Squeeze_1"),
+        ],
+        "then_branch",
+        [],
+        [helper.make_tensor_value_info("then_out", TensorProto.FLOAT, None)],
+    )
+    else_graph = helper.make_graph(
+        [helper.make_node("Identity", ["padded"], ["else_out"], name="/model/Identity")],
+        "else_branch",
+        [],
+        [helper.make_tensor_value_info("else_out", TensorProto.FLOAT, None)],
+    )
+    nodes = [
+        helper.make_node("Reshape", ["audio", "shape_2d"], ["audio_2d"], name="/model/Reshape_in"),
+        helper.make_node("Unsqueeze", ["audio_2d", "ax1"], ["unsq"], name="/model/Unsqueeze"),
+        helper.make_node("Pad", ["unsq", "pads"], ["padded"], name="/model/Pad", mode="reflect"),
+        helper.make_node("Shape", ["padded"], ["shp"], name="/model/Shape"),
+        helper.make_node("Gather", ["shp", "ax1"], ["dim1"], name="/model/Gather"),
+        helper.make_node("Equal", ["dim1", "one"], ["cond"], name="/model/Equal"),
+        helper.make_node(
+            "If",
+            ["cond"],
+            ["sig_2d"],
+            name="/model/If",
+            then_branch=then_graph,
+            else_branch=else_graph,
+        ),
+        helper.make_node(
+            "Constant",
+            [],
+            ["win_f64"],
+            name="/model/win_const",
+            value=numpy_helper.from_array(hann, name="win_f64_t"),
+        ),
+        helper.make_node("Cast", ["win_f64"], ["win_f32"], name="/model/win_cast", to=TensorProto.FLOAT),
+        helper.make_node("STFT", ["sig_2d", "hop", "win_f32"], ["spec"], name="/model/pitch_stft", onesided=1),
+        helper.make_node("Abs", ["spec"], ["spec_abs"], name="/model/spec_abs"),
+        helper.make_node("ReduceMean", ["spec_abs"], ["mag"], name="/model/rm_ri", axes=[3], keepdims=0),
+        helper.make_node("Transpose", ["mag"], ["mag_cft"], name="/model/mel_t", perm=[0, 2, 1]),
+        helper.make_node(
+            "Conv",
+            ["mag_cft", "w_in"],
+            ["in_h"],
+            name="/model/input_stack/0/Conv",
+            kernel_shape=[3],
+            pads=[1, 1],
+        ),
+        helper.make_node("Transpose", ["in_h"], ["in_t"], name="/model/net/Transpose", perm=[0, 2, 1]),
+        helper.make_node("MatMul", ["in_t", "w_net"], ["net_h"], name="/model/net/layers.0/MatMul"),
+        helper.make_node("MatMul", ["net_h", "w_out"], ["logits"], name="/model/output_proj/MatMul"),
+        helper.make_node("MatMul", ["logits", "w_dec"], ["f0_raw"], name="/model/Mul_decode"),
+        helper.make_node("Abs", ["f0_raw"], ["f0_abs"], name="/model/f0_abs"),
+        helper.make_node("Add", ["f0_abs", "f0_base"], ["f0_hz"], name="/model/f0_add"),
+    ]
+    inits = [
+        helper.make_tensor("shape_2d", TensorProto.INT64, [2], [1, -1]),
+        helper.make_tensor("ax1", TensorProto.INT64, [1], [1]),
+        helper.make_tensor("one", TensorProto.INT64, [1], [1]),
+        helper.make_tensor("pads", TensorProto.INT64, [6], [0, 0, n_fft // 2, 0, 0, n_fft // 2]),
+        helper.make_tensor("hop", TensorProto.INT64, [], [hop]),
+        helper.make_tensor("f0_base", TensorProto.FLOAT, [], [200.0]),
+        numpy_helper.from_array(w_in, name="w_in"),
+        numpy_helper.from_array(w_net, name="w_net"),
+        numpy_helper.from_array(w_out, name="w_out"),
+        numpy_helper.from_array(w_dec, name="w_dec"),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        "fcpe_conformer_if_stft",
+        [helper.make_tensor_value_info("audio", TensorProto.FLOAT, [1, "samples", 1])],
+        [helper.make_tensor_value_info("f0_hz", TensorProto.FLOAT, [1, "frames", 1])],
+        initializer=inits,
+    )
+    model = helper.make_model(graph, ir_version=8, opset_imports=[helper.make_opsetid("", 17)])
+    onnx.checker.check_model(model)
+    onnx.save(model, str(path))
+    return path
+
+
+@pytest.mark.parametrize("apply_cuda_graph_patch", [False, True], ids=["stock_stft", "conv1d_stft"])
+def test_boost_fused_fcpe_fp16_folds_if_and_converts_backbone_only(
+    synthetic_rvc_modules: MinimalRvcOnnxModels,
+    tmp_path: Path,
+    apply_cuda_graph_patch: bool,
+) -> None:
+    from vcclient.device.rvc_trim_patch import calculate_rvc_trim_plan
+
+    rvc_path = _build_structured_rvc_for_boost(tmp_path / "fcpe_fp16_rvc.onnx", is_f0=True, emb_channels=768)
+    pitch_path = _build_fcpe_conformer_if_stft_onnx(tmp_path / "fcpe_if_stft.onnx")
+    trim_plan = calculate_rvc_trim_plan(0.08, 0.40, max_formant_shift=0.0)
+    fp32_out = tmp_path / "fcpe_fused_fp32.onnx"
+    fp16_out = tmp_path / "fcpe_fused_fp16.onnx"
+
+    up32, samples32 = rvc_boost._build_boost_fused_file(
+        fp32_out,
+        embedder_path=synthetic_rvc_modules.embedder,
+        embedder_output_name="unit12",
+        emb_channels=768,
+        pitch_path=pitch_path,
+        pitch_estimator_type="fcpe",
+        rvc_path=rvc_path,
+        is_f0=True,
+        convert_size=8480,
+        hop_frames=8,
+        extra_frame_sec=0.40,
+        trim_plan=trim_plan,
+        formant_shift=0.0,
+        apply_openvino_patch=False,
+        apply_cuda_graph_patch=apply_cuda_graph_patch,
+        apply_fp16_patch=False,
+    )
+    up16, samples16 = rvc_boost._build_boost_fused_file(
+        fp16_out,
+        embedder_path=synthetic_rvc_modules.embedder,
+        embedder_output_name="unit12",
+        emb_channels=768,
+        pitch_path=pitch_path,
+        pitch_estimator_type="fcpe",
+        rvc_path=rvc_path,
+        is_f0=True,
+        convert_size=8480,
+        hop_frames=8,
+        extra_frame_sec=0.40,
+        trim_plan=trim_plan,
+        formant_shift=0.0,
+        apply_openvino_patch=False,
+        apply_cuda_graph_patch=apply_cuda_graph_patch,
+        apply_fp16_patch=True,
+    )
+    assert (up16, samples16) == (up32, samples32)
+    onnx.checker.check_model(str(fp16_out))
+    model16 = onnx.load(str(fp16_out))
+    assert not any(n.op_type == "If" for n in model16.graph.node)
+    if apply_cuda_graph_patch:
+        assert not any(n.op_type == "STFT" for n in model16.graph.node)
+    else:
+        assert any(n.op_type == "STFT" for n in model16.graph.node)
+
+    init_dtypes = {init.name: int(init.data_type) for init in model16.graph.initializer}
+    assert init_dtypes["f0_w_in__fp16"] == TensorProto.FLOAT16
+    assert init_dtypes["f0_w_net__fp16"] == TensorProto.FLOAT16
+    assert init_dtypes["f0_w_out__fp16"] == TensorProto.FLOAT16
+    assert init_dtypes["f0_w_dec"] == TensorProto.FLOAT
+    assert "f0_w_dec__fp16" not in init_dtypes
+
+    rng = np.random.default_rng(131)
+    audio = rng.uniform(-0.2, 0.2, (1, 8480)).astype(np.float32)
+    feed: dict[str, np.ndarray] = {
+        "audio": audio,
+        "prev_pitchf": np.zeros((1, up16), dtype=np.float32),
+        "pitch_scale": np.array([1.0], dtype=np.float32),
+    }
+    if not apply_cuda_graph_patch:
+        feed["p_len"] = np.array([trim_plan.enc_frames], dtype=np.int64)
+
+    ref_res = ort.InferenceSession(str(fp32_out), providers=["CPUExecutionProvider"]).run(None, feed)
+    fp16_res = ort.InferenceSession(str(fp16_out), providers=["CPUExecutionProvider"]).run(None, feed)
+    for actual, expected in zip(fp16_res, ref_res):
+        np.testing.assert_allclose(actual, expected, atol=1e-2, rtol=1e-2)
 
 
 def test_fold_fcpe_squeeze_if_folds_reflect_pad_guard_and_matches_ort() -> None:
@@ -1606,9 +1826,7 @@ def test_try_build_boost_fused_runner_openvino_and_directml_enable_fp16_and_bake
     assert seen_keys[0]["bake_p_len"] is (provider in ("cuda", "openvino", "directml"))
     assert seen_keys[0]["rewrite_stft"] is expected_rewrite_stft
     assert seen_keys[0]["promote_ct2d"] is (provider == "openvino" and is_f0 and pitch_estimator_type == "rmvpe")
-    assert seen_keys[0]["fcpe_fp16"] is (
-        provider in ("openvino", "directml") and is_f0 and pitch_estimator_type == "fcpe"
-    )
+    assert "fcpe_fp16" not in seen_keys[0]
     assert seen_keys[0]["cuda_cg"] is (provider == "cuda")
     assert seen_keys[0]["ov_patch"] is (provider == "openvino")
     assert runner._has_p_len_input is (provider == "tensorrt_rtx")

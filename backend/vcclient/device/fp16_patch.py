@@ -290,8 +290,9 @@ def convert_embedder_to_selective_fp16(model: onnx.ModelProto) -> tuple[onnx.Mod
 def convert_fcpe_to_selective_fp16(model: onnx.ModelProto) -> tuple[onnx.ModelProto, int]:
     """Convert FCPE Conformer backbone nodes to FP16 while keeping STFT/Mel and pitch decode FP32.
 
-    Targeting `/model/input_stack/`, `/model/net/`, and `/model/output_proj/` accelerates OpenVINO
-    and DirectML execution while preserving sub-0.1 cent F0 parity against FP32.
+    Targeting `/model/input_stack/`, `/model/net/`, and `/model/output_proj/` accelerates GPU
+    execution (CUDA, TensorRT-RTX, OpenVINO, and DirectML) while preserving sub-0.1 cent median
+    F0 parity against FP32.
     """
     backbone_prefixes = ("/model/input_stack/", "/model/net/", "/model/output_proj/")
     has_backbone_compute = any(

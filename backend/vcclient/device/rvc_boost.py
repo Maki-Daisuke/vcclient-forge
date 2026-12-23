@@ -3,14 +3,15 @@
 Fuses embedder, pitch estimation (`RMVPE` / `FCPE`), rolling raw-Hz F0 update, optional fixed
 formant warping, Mel quantization, and progressively trimmed RVC into one static-shape ONNX session
 (`BoostFusedRunner`) across all supported EPs while keeping canonical `.onnx` assets device-agnostic:
-- `tensorrt_rtx`: selective FP16, runtime `p_len`, and fixed `"cuda"` `OrtValue` `IOBinding` with
-  `cudart` D2D pitch-history copy (`next_pitchf -> prev_pitchf`) to avoid CUDA Graph pointer-swap misses.
-- `cuda`: selective FP16, baked `rvc_p_len`, `STFT -> Conv1D` DFT rewrite, and `enable_cuda_graph=1`
-  with dual `gpu_graph_id` ping-pong capture.
-- `openvino` GPU, `directml`: selective FP16 (including FCPE Conformer backbone after folding the
-  redundant `/model/If` squeeze guard) and baked `rvc_p_len` (plus `STFT -> Conv1D` rewrite for
-  `openvino` GPU `FCPE` and 1D->2D `ConvTranspose` promotion for `openvino` GPU `RMVPE`) with
-  double-buffered host `IOBinding`.
+- `tensorrt_rtx`: selective FP16 (embedder, `RMVPE` ResU-Net / `FCPE` Conformer backbone after folding
+  the redundant `/model/If` squeeze guard, and trimmed `RVC`), runtime `p_len`, and fixed `"cuda"`
+  `OrtValue` `IOBinding` with `cudart` D2D pitch-history copy (`next_pitchf -> prev_pitchf`) to avoid
+  CUDA Graph pointer-swap misses.
+- `cuda`: selective FP16 (same components), baked `rvc_p_len`, `STFT -> Conv1D` DFT rewrite, and
+  `enable_cuda_graph=1` with dual `gpu_graph_id` ping-pong capture.
+- `openvino` GPU, `directml`: selective FP16 (same components) and baked `rvc_p_len` (plus
+  `STFT -> Conv1D` rewrite for `openvino` GPU `FCPE` and 1D->2D `ConvTranspose` promotion for
+  `openvino` GPU `RMVPE`) with double-buffered host `IOBinding`.
 - `cpu`, `coreml`, `webgpu`, and CPU fallback: double-buffered host `IOBinding`.
 """
 
@@ -46,7 +47,7 @@ from .tensorrt_rtx_patch import _convert_rmvpe_resunet_to_fp16
 
 BoostOnnxCacheDir = Path(tempfile.gettempdir()) / "vcclient" / "boost_onnx_cache"
 BOOST_CACHE_MAX_ENTRIES = 2
-BOOST_RECIPE_VERSION = "v9"
+BOOST_RECIPE_VERSION = "v10"
 
 _RMVPE_HOP_SAMPLES = 160
 _RMVPE_BLOCK_FRAMES = 32
@@ -1133,7 +1134,6 @@ def _build_boost_fused_file(
     apply_openvino_patch: bool,
     apply_cuda_graph_patch: bool = False,
     apply_fp16_patch: bool = False,
-    apply_fcpe_fp16_patch: bool = False,
     bake_p_len: bool = False,
     rewrite_stft: bool = False,
     promote_conv_transpose_2d: bool = False,
@@ -1271,7 +1271,7 @@ def _build_boost_fused_file(
                     "Rewrote %d FCPE Split node(s) to Slice for DirectML static-shape compatibility.",
                     rewritten_splits,
                 )
-            if apply_fcpe_fp16_patch:
+            if apply_fp16_patch:
                 folded_ifs = fold_fcpe_squeeze_if(pitch_model.graph)
                 if folded_ifs > 0:
                     logger.info("Folded %d FCPE Squeeze If guard(s) for selective FP16.", folded_ifs)
@@ -1872,7 +1872,6 @@ def try_build_boost_fused_runner(
     rewrite_stft = apply_cuda_cg or (apply_ov and is_f0 and pitch_estimator_type == "fcpe")
     promote_conv_transpose_2d = apply_ov and is_f0 and pitch_estimator_type == "rmvpe"
     apply_fp16 = device.provider in ("cuda", "tensorrt_rtx", "openvino", "directml")
-    apply_fcpe_fp16 = device.provider in ("openvino", "directml") and is_f0 and pitch_estimator_type == "fcpe"
     formant_key = round(float(formant_shift), 4) if (is_f0 and abs(formant_shift) >= 1e-6) else 0.0
     key_payload: dict[str, Any] = {
         "kind": "fused",
@@ -1900,7 +1899,6 @@ def try_build_boost_fused_runner(
         "rewrite_stft": rewrite_stft,
         "promote_ct2d": promote_conv_transpose_2d,
         "fp16": apply_fp16,
-        "fcpe_fp16": apply_fcpe_fp16,
     }
 
     build_meta: dict[str, int] = {}
@@ -1923,7 +1921,6 @@ def try_build_boost_fused_runner(
             apply_openvino_patch=apply_ov,
             apply_cuda_graph_patch=apply_cuda_cg,
             apply_fp16_patch=apply_fp16,
-            apply_fcpe_fp16_patch=apply_fcpe_fp16,
             bake_p_len=bake_p_len,
             rewrite_stft=rewrite_stft,
             promote_conv_transpose_2d=promote_conv_transpose_2d,
