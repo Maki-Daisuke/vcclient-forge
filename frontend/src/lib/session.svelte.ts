@@ -1070,10 +1070,16 @@ export class NativeSession {
     while (!this.disposed) {
       const current = this.sessionState;
       if (current && current.status !== 'starting') return current;
-      if (Date.now() >= deadline) throw new ApiError('timeout');
-      await new Promise(resolve => setTimeout(resolve, startupPollIntervalMs));
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) throw new ApiError('timeout');
+      await new Promise(resolve => setTimeout(resolve, Math.min(startupPollIntervalMs, remainingMs)));
       if (this.disposed) throw new DOMException('Disposed', 'AbortError');
-      const confirmed = await this.request(readSessionState, 8_000);
+      const pollTimeoutMs = deadline - Date.now();
+      if (pollTimeoutMs <= 0) throw new ApiError('timeout');
+      // ONNX Runtime holds the Python GIL while compiling fused Boost Mode sessions,
+      // which can block GET /api/session past 8s. Bound each poll by the remaining
+      // startupTimeoutMs budget rather than a short fixed timeout.
+      const confirmed = await this.request(readSessionState, pollTimeoutMs);
       if (this.disposed) throw new DOMException('Disposed', 'AbortError');
       this.applySessionConfirmed(confirmed);
       if (confirmed.session.status !== 'starting') return confirmed.session;

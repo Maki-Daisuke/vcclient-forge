@@ -65,6 +65,8 @@ export async function mockSession(page: Page, options: { expandSections?: boolea
     gate: null as Promise<void> | null,
     modelGate: null as Promise<void> | null,
     sessionGate: null as Promise<void> | null,
+    sessionGetGate: null as Promise<void> | null,
+    startupPollCount: 0,
     asyncStartError: null as { code: string; message: string; details?: Record<string, unknown> } | null,
     modelStatus: 200,
     writes: [] as Record<string, unknown>[],
@@ -240,6 +242,10 @@ export async function mockSession(page: Page, options: { expandSections?: boolea
       --state.inFlight;
     } else if (path === '/api/session') {
       if (request.method() === 'GET') {
+        if (startingFlag && state.sessionGetGate) {
+          state.startupPollCount += 1;
+          await state.sessionGetGate;
+        }
         if (state.infoFail) {
           return route.fulfill({ status: 503, json: { code: 'internal_error', message: 'Session status unavailable' } });
         }
