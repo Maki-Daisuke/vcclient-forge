@@ -287,6 +287,25 @@ def convert_embedder_to_selective_fp16(model: onnx.ModelProto) -> tuple[onnx.Mod
     )
 
 
+def convert_fcpe_to_selective_fp16(model: onnx.ModelProto) -> tuple[onnx.ModelProto, int]:
+    """Convert FCPE Conformer backbone nodes to FP16 while keeping STFT/Mel and pitch decode FP32.
+
+    Targeting `/model/input_stack/`, `/model/net/`, and `/model/output_proj/` accelerates OpenVINO
+    and DirectML execution while preserving sub-0.1 cent F0 parity against FP32.
+    """
+    backbone_prefixes = ("/model/input_stack/", "/model/net/", "/model/output_proj/")
+    has_backbone_compute = any(
+        n.op_type in ("Conv", "MatMul") and (n.name or "").startswith(backbone_prefixes) for n in model.graph.node
+    )
+    if not has_backbone_compute:
+        return model, 0
+    return convert_graph_selective_fp16(
+        model,
+        fp32_op_types=RVC_FP32_OPS,
+        include_prefixes=backbone_prefixes,
+    )
+
+
 def convert_rvc_to_selective_fp16(
     model: onnx.ModelProto,
     *,
@@ -392,6 +411,7 @@ __all__ = [
     "FP16_PATCH_VERSION",
     "RVC_FP32_OPS",
     "convert_embedder_to_selective_fp16",
+    "convert_fcpe_to_selective_fp16",
     "convert_graph_selective_fp16",
     "convert_rvc_to_selective_fp16",
     "resolve_or_build_trt_rtx_embedder_payload",

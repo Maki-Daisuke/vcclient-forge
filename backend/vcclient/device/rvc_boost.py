@@ -7,7 +7,8 @@ formant warping, Mel quantization, and progressively trimmed RVC into one static
   `cudart` D2D pitch-history copy (`next_pitchf -> prev_pitchf`) to avoid CUDA Graph pointer-swap misses.
 - `cuda`: selective FP16, baked `rvc_p_len`, `STFT -> Conv1D` DFT rewrite, and `enable_cuda_graph=1`
   with dual `gpu_graph_id` ping-pong capture.
-- `openvino` GPU, `directml`: selective FP16 and baked `rvc_p_len` (plus `STFT -> Conv1D` rewrite for
+- `openvino` GPU, `directml`: selective FP16 (including FCPE Conformer backbone after folding the
+  redundant `/model/If` squeeze guard) and baked `rvc_p_len` (plus `STFT -> Conv1D` rewrite for
   `openvino` GPU `FCPE` and 1D->2D `ConvTranspose` promotion for `openvino` GPU `RMVPE`) with
   double-buffered host `IOBinding`.
 - `cpu`, `coreml`, `webgpu`, and CPU fallback: double-buffered host `IOBinding`.
@@ -34,14 +35,18 @@ from onnx import TensorProto, helper, numpy_helper
 from vcclient.logger import logger
 
 from .data_types import DeviceConfig
-from .fp16_patch import convert_embedder_to_selective_fp16, convert_rvc_to_selective_fp16
+from .fp16_patch import (
+    convert_embedder_to_selective_fp16,
+    convert_fcpe_to_selective_fp16,
+    convert_rvc_to_selective_fp16,
+)
 from .openvino_patch import patch_rmvpe_model_for_openvino, patch_rvc_model_for_openvino
 from .rvc_trim_patch import RvcTrimPlan, patch_rvc_model_for_progressive_trim
 from .tensorrt_rtx_patch import _convert_rmvpe_resunet_to_fp16
 
 BoostOnnxCacheDir = Path(tempfile.gettempdir()) / "vcclient" / "boost_onnx_cache"
 BOOST_CACHE_MAX_ENTRIES = 2
-BOOST_RECIPE_VERSION = "v8"
+BOOST_RECIPE_VERSION = "v9"
 
 _RMVPE_HOP_SAMPLES = 160
 _RMVPE_BLOCK_FRAMES = 32
@@ -623,6 +628,131 @@ def _append_mel_quantize_nodes(
     )
 
 
+def fold_fcpe_squeeze_if(graph: onnx.GraphProto) -> int:
+    """Fold PyTorch's exported `If(dim[ax] == 1, Squeeze(X, [ax]), Identity(X))` guard in FCPE.
+
+    `fcpe.onnx` wraps a reflect-padded tensor produced by `Unsqueeze(..., axes=[1]) -> Pad(mode=reflect)`
+    with a runtime `If` guard because `torch.squeeze(1)` is a no-op when axis 1 is not 1. Because
+    ONNX `reflect` padding on a length-1 axis must be 0, the `then_branch` (`Squeeze`) always executes;
+    folding it removes the control-flow subgraph cleanly so selective FP16 can run without type mismatches.
+    """
+    constants = _resolve_graph_constants(graph)
+    producer_by_out = {n.output[0]: n for n in graph.node if len(n.output) == 1 and n.output[0]}
+
+    def _get_unsqueeze_single_axis(node: onnx.NodeProto) -> int | None:
+        if node.op_type != "Unsqueeze":
+            return None
+        if len(node.input) >= 2 and node.input[1] in constants:
+            arr = np.asarray(constants[node.input[1]]).reshape(-1)
+            return int(arr[0]) if arr.size == 1 else None
+        for attr in node.attribute:
+            if attr.name == "axes" and len(attr.ints) == 1:
+                return int(attr.ints[0])
+        return None
+
+    def _is_unit_axis_guaranteed(tensor_name: str, axis: int) -> bool:
+        prod = producer_by_out.get(tensor_name)
+        if prod is None:
+            return False
+        if prod.op_type == "Unsqueeze":
+            return _get_unsqueeze_single_axis(prod) == axis
+        if prod.op_type == "Pad" and prod.input:
+            mode = "constant"
+            for attr in prod.attribute:
+                if attr.name == "mode":
+                    mode = attr.s.decode("utf-8")
+                    break
+            if mode != "reflect":
+                return False
+            upstream = producer_by_out.get(prod.input[0])
+            return upstream is not None and _get_unsqueeze_single_axis(upstream) == axis
+        return False
+
+    new_nodes: list[onnx.NodeProto] = []
+    new_inits: list[onnx.TensorProto] = []
+    folded = 0
+
+    for idx, node in enumerate(graph.node):
+        if node.op_type != "If" or len(node.output) != 1 or not node.output[0]:
+            new_nodes.append(node)
+            continue
+        then_graph: onnx.GraphProto | None = None
+        else_graph: onnx.GraphProto | None = None
+        for attr in node.attribute:
+            if attr.name == "then_branch" and attr.type == onnx.AttributeProto.GRAPH:
+                then_graph = attr.g
+            elif attr.name == "else_branch" and attr.type == onnx.AttributeProto.GRAPH:
+                else_graph = attr.g
+        if then_graph is None or else_graph is None:
+            new_nodes.append(node)
+            continue
+        if len(then_graph.output) != 1 or len(else_graph.output) != 1:
+            new_nodes.append(node)
+            continue
+
+        else_nodes = list(else_graph.node)
+        if (
+            len(else_nodes) != 1
+            or else_nodes[0].op_type != "Identity"
+            or len(else_nodes[0].input) != 1
+            or else_nodes[0].output != [else_graph.output[0].name]
+        ):
+            new_nodes.append(node)
+            continue
+        target_tensor = else_nodes[0].input[0]
+
+        then_consts = _resolve_graph_constants(then_graph)
+        then_non_const = [n for n in then_graph.node if n.op_type != "Constant"]
+        if (
+            len(then_non_const) != 1
+            or then_non_const[0].op_type != "Squeeze"
+            or not then_non_const[0].input
+            or then_non_const[0].input[0] != target_tensor
+            or then_non_const[0].output != [then_graph.output[0].name]
+        ):
+            new_nodes.append(node)
+            continue
+
+        sq = then_non_const[0]
+        sq_axis: int | None = None
+        if len(sq.input) >= 2:
+            ax_arr = then_consts.get(sq.input[1])
+            if ax_arr is None:
+                ax_arr = constants.get(sq.input[1])
+            if ax_arr is not None:
+                flat = np.asarray(ax_arr).reshape(-1)
+                if flat.size == 1:
+                    sq_axis = int(flat[0])
+        else:
+            for attr in sq.attribute:
+                if attr.name == "axes" and len(attr.ints) == 1:
+                    sq_axis = int(attr.ints[0])
+                    break
+
+        if sq_axis is None or not _is_unit_axis_guaranteed(target_tensor, sq_axis):
+            new_nodes.append(node)
+            continue
+
+        ax_init_name = f"__fcpe_fold_sq_ax_{idx}"
+        new_inits.append(helper.make_tensor(ax_init_name, TensorProto.INT64, [1], [sq_axis]))
+        new_nodes.append(
+            helper.make_node(
+                "Squeeze",
+                [target_tensor, ax_init_name],
+                [node.output[0]],
+                name=sq.name or f"{node.name or 'if'}_folded_squeeze",
+            )
+        )
+        folded += 1
+
+    if folded > 0:
+        graph.initializer.extend(new_inits)
+        del graph.node[:]
+        graph.node.extend(new_nodes)
+        prune_dead_nodes(graph)
+    return folded
+
+
 def rewrite_fcpe_splits_to_slices(graph: onnx.GraphProto) -> int:
     """Rewrite `Split` nodes in FCPE graphs to explicit `Slice` nodes along the same axis.
 
@@ -1003,6 +1133,7 @@ def _build_boost_fused_file(
     apply_openvino_patch: bool,
     apply_cuda_graph_patch: bool = False,
     apply_fp16_patch: bool = False,
+    apply_fcpe_fp16_patch: bool = False,
     bake_p_len: bool = False,
     rewrite_stft: bool = False,
     promote_conv_transpose_2d: bool = False,
@@ -1140,6 +1271,13 @@ def _build_boost_fused_file(
                     "Rewrote %d FCPE Split node(s) to Slice for DirectML static-shape compatibility.",
                     rewritten_splits,
                 )
+            if apply_fcpe_fp16_patch:
+                folded_ifs = fold_fcpe_squeeze_if(pitch_model.graph)
+                if folded_ifs > 0:
+                    logger.info("Folded %d FCPE Squeeze If guard(s) for selective FP16.", folded_ifs)
+                pitch_model, n_fcpe_fp16 = convert_fcpe_to_selective_fp16(pitch_model)
+                if n_fcpe_fp16 > 0:
+                    logger.info("Converted %d FCPE Conformer fused node(s) to selective FP16.", n_fcpe_fp16)
         if apply_fp16_patch and pitch_estimator_type == "rmvpe":
             pitch_model, n_rmv_fp16 = _convert_rmvpe_resunet_to_fp16(pitch_model)
             if n_rmv_fp16 > 0:
@@ -1734,6 +1872,7 @@ def try_build_boost_fused_runner(
     rewrite_stft = apply_cuda_cg or (apply_ov and is_f0 and pitch_estimator_type == "fcpe")
     promote_conv_transpose_2d = apply_ov and is_f0 and pitch_estimator_type == "rmvpe"
     apply_fp16 = device.provider in ("cuda", "tensorrt_rtx", "openvino", "directml")
+    apply_fcpe_fp16 = device.provider in ("openvino", "directml") and is_f0 and pitch_estimator_type == "fcpe"
     formant_key = round(float(formant_shift), 4) if (is_f0 and abs(formant_shift) >= 1e-6) else 0.0
     key_payload: dict[str, Any] = {
         "kind": "fused",
@@ -1761,6 +1900,7 @@ def try_build_boost_fused_runner(
         "rewrite_stft": rewrite_stft,
         "promote_ct2d": promote_conv_transpose_2d,
         "fp16": apply_fp16,
+        "fcpe_fp16": apply_fcpe_fp16,
     }
 
     build_meta: dict[str, int] = {}
@@ -1783,6 +1923,7 @@ def try_build_boost_fused_runner(
             apply_openvino_patch=apply_ov,
             apply_cuda_graph_patch=apply_cuda_cg,
             apply_fp16_patch=apply_fp16,
+            apply_fcpe_fp16_patch=apply_fcpe_fp16,
             bake_p_len=bake_p_len,
             rewrite_stft=rewrite_stft,
             promote_conv_transpose_2d=promote_conv_transpose_2d,
@@ -1869,6 +2010,7 @@ __all__ = [
     "FormantWarpSpec",
     "compute_formant_warp_spec",
     "compute_rmvpe_window_spec",
+    "fold_fcpe_squeeze_if",
     "is_standard_boostable_rvc_graph",
     "prefix_graph",
     "prune_dead_nodes",

@@ -14,6 +14,7 @@ from tests.conftest import MinimalRvcOnnxModels
 from tests.test_rvc_progressive_trim import _build_structured_rvc_onnx
 from vcclient.device.fp16_patch import (
     convert_embedder_to_selective_fp16,
+    convert_fcpe_to_selective_fp16,
     convert_rvc_to_selective_fp16,
     resolve_or_build_trt_rtx_embedder_payload,
 )
@@ -277,6 +278,64 @@ def test_convert_rvc_selective_fp16_preserves_speaker_conditioning_convs(tmp_pat
         "x": rng.uniform(-0.2, 0.2, (1, 4, 8)).astype(np.float32),
         "g": rng.uniform(-0.2, 0.2, (1, 4, 1)).astype(np.float32),
     }
+    ref = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, feed)[0]
+    actual = ort.InferenceSession(converted.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, feed)[0]
+    np.testing.assert_allclose(actual, ref, atol=1e-2, rtol=1e-2)
+
+
+def test_convert_fcpe_selective_fp16_converts_backbone_only_and_preserves_decode() -> None:
+    rng = np.random.default_rng(17)
+    w_mel = rng.standard_normal((4, 4, 1), dtype=np.float32) * 0.1
+    w_in = rng.standard_normal((4, 4, 3), dtype=np.float32) * 0.1
+    w_net = rng.standard_normal((4, 4), dtype=np.float32) * 0.15
+    w_out = rng.standard_normal((4, 4), dtype=np.float32) * 0.15
+    w_dec = rng.standard_normal((4, 1), dtype=np.float32) * 0.1
+
+    nodes = [
+        helper.make_node("Conv", ["x", "w_mel"], ["mel"], name="/model/mel/Conv", kernel_shape=[1]),
+        helper.make_node(
+            "Conv",
+            ["mel", "w_in"],
+            ["in_h"],
+            name="/model/input_stack/0/Conv",
+            kernel_shape=[3],
+            pads=[1, 1],
+        ),
+        helper.make_node("Transpose", ["in_h"], ["in_t"], name="/model/net/Transpose", perm=[0, 2, 1]),
+        helper.make_node("MatMul", ["in_t", "w_net"], ["net_h"], name="/model/net/layers.0/MatMul"),
+        helper.make_node("MatMul", ["net_h", "w_out"], ["logits"], name="/model/output_proj/MatMul"),
+        helper.make_node("MatMul", ["logits", "w_dec"], ["f0_hz"], name="/model/Mul_decode"),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        "fcpe_selective_fp16_test",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4, 10])],
+        [helper.make_tensor_value_info("f0_hz", TensorProto.FLOAT, [1, 10, 1])],
+        initializer=[
+            numpy_helper.from_array(w_mel, name="w_mel"),
+            numpy_helper.from_array(w_in, name="w_in"),
+            numpy_helper.from_array(w_net, name="w_net"),
+            numpy_helper.from_array(w_out, name="w_out"),
+            numpy_helper.from_array(w_dec, name="w_dec"),
+        ],
+    )
+    model = helper.make_model(graph, ir_version=8, opset_imports=[helper.make_opsetid("", 17)])
+    onnx.checker.check_model(model)
+
+    converted, count = convert_fcpe_to_selective_fp16(model)
+    assert count == 4
+    onnx.checker.check_model(converted)
+
+    init_dtypes = _init_dtype_map(converted)
+    assert init_dtypes["w_mel"] == TensorProto.FLOAT
+    assert init_dtypes["w_dec"] == TensorProto.FLOAT
+    assert "w_mel__fp16" not in init_dtypes
+    assert "w_dec__fp16" not in init_dtypes
+    assert init_dtypes["w_in__fp16"] == TensorProto.FLOAT16
+    assert init_dtypes["w_net__fp16"] == TensorProto.FLOAT16
+    assert init_dtypes["w_out__fp16"] == TensorProto.FLOAT16
+
+    feed = {"x": rng.uniform(-0.2, 0.2, (1, 4, 10)).astype(np.float32)}
     ref = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, feed)[0]
     actual = ort.InferenceSession(converted.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, feed)[0]
     np.testing.assert_allclose(actual, ref, atol=1e-2, rtol=1e-2)

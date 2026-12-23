@@ -864,6 +864,7 @@ def test_try_build_boost_fused_runner_trt_rtx_sets_fp16_and_checks_provider(
     assert runner is None
     assert len(seen_keys) == 1
     assert seen_keys[0]["fp16"] is True
+    assert seen_keys[0]["fcpe_fp16"] is False
     assert seen_keys[0]["cuda_cg"] is False
 
 
@@ -1384,6 +1385,71 @@ def test_boost_fused_bake_p_len_without_stft_rewrite(
         np.testing.assert_allclose(actual, expected, atol=2e-4, rtol=1e-4)
 
 
+def test_fold_fcpe_squeeze_if_folds_reflect_pad_guard_and_matches_ort() -> None:
+    from onnx import numpy_helper
+
+    then_graph = helper.make_graph(
+        [
+            helper.make_node(
+                "Constant",
+                [],
+                ["sq_ax"],
+                name="/model/Constant_14",
+                value=numpy_helper.from_array(np.array([1], dtype=np.int64), name="sq_ax_t"),
+            ),
+            helper.make_node("Squeeze", ["padded", "sq_ax"], ["then_out"], name="/model/Squeeze_1"),
+        ],
+        "then_branch",
+        [],
+        [helper.make_tensor_value_info("then_out", TensorProto.FLOAT, None)],
+    )
+    else_graph = helper.make_graph(
+        [helper.make_node("Identity", ["padded"], ["else_out"], name="/model/Identity")],
+        "else_branch",
+        [],
+        [helper.make_tensor_value_info("else_out", TensorProto.FLOAT, None)],
+    )
+    graph = helper.make_graph(
+        [
+            helper.make_node("Unsqueeze", ["x", "ax1"], ["unsq"], name="/model/Unsqueeze"),
+            helper.make_node("Pad", ["unsq", "pads"], ["padded"], name="/model/Pad", mode="reflect"),
+            helper.make_node("Shape", ["padded"], ["shp"], name="/model/Shape"),
+            helper.make_node("Gather", ["shp", "ax1"], ["dim1"], name="/model/Gather"),
+            helper.make_node("Equal", ["dim1", "one"], ["cond"], name="/model/Equal"),
+            helper.make_node(
+                "If",
+                ["cond"],
+                ["y"],
+                name="/model/If",
+                then_branch=then_graph,
+                else_branch=else_graph,
+            ),
+        ],
+        "fcpe_if_fold_test",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, "samples"])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, None])],
+        initializer=[
+            helper.make_tensor("ax1", TensorProto.INT64, [1], [1]),
+            helper.make_tensor("one", TensorProto.INT64, [1], [1]),
+            helper.make_tensor("pads", TensorProto.INT64, [6], [0, 0, 2, 0, 0, 2]),
+        ],
+    )
+    model = helper.make_model(graph, ir_version=8, opset_imports=[helper.make_opsetid("", 17)])
+    onnx.checker.check_model(model)
+    ref_bytes = model.SerializeToString()
+
+    folded = rvc_boost.fold_fcpe_squeeze_if(model.graph)
+    assert folded == 1
+    assert not any(n.op_type == "If" for n in model.graph.node)
+    assert not any(n.op_type in ("Shape", "Gather", "Equal") for n in model.graph.node)
+    onnx.checker.check_model(model)
+
+    x = np.arange(1, 9, dtype=np.float32).reshape(1, 8)
+    ref_out = ort.InferenceSession(ref_bytes, providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
+    new_out = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
+    assert np.array_equal(new_out, ref_out)
+
+
 @pytest.mark.parametrize(
     ("strides", "pads", "output_padding"),
     [
@@ -1449,6 +1515,8 @@ def test_rewrite_1d_conv_transpose_to_2d_matches_ort_and_prunes_3d_weights(
         ("openvino", "GPU", "OpenVINOExecutionProvider", True, "fcpe", True),
         ("directml", "GPU", "DmlExecutionProvider", False, None, False),
         ("directml", "GPU", "DmlExecutionProvider", True, "fcpe", False),
+        ("cuda", "GPU", "CUDAExecutionProvider", True, "fcpe", True),
+        ("tensorrt_rtx", "GPU", "NvTensorRTRTXExecutionProvider", True, "fcpe", False),
     ],
 )
 def test_try_build_boost_fused_runner_openvino_and_directml_enable_fp16_and_bake_p_len(
@@ -1503,6 +1571,12 @@ def test_try_build_boost_fused_runner_openvino_and_directml_enable_fp16_and_bake
         "create_session",
         lambda *_args, **_kwargs: (fake_sess, [ep_name, "CPUExecutionProvider"], [{}, {}]),
     )
+    if provider == "cuda":
+        monkeypatch.setattr(
+            rvc_boost,
+            "BoostFusedRunner",
+            lambda **kwargs: MagicMock(_has_p_len_input=not (kwargs["cuda_graph_enabled"] or kwargs["bake_p_len"])),
+        )
 
     rvc_path = synthetic_rvc_modules.rvc_f0_768 if is_f0 else synthetic_rvc_modules.rvc_nof0_768
     pitch_path = (
@@ -1529,16 +1603,20 @@ def test_try_build_boost_fused_runner_openvino_and_directml_enable_fp16_and_bake
     assert runner is not None
     assert len(seen_keys) == 1
     assert seen_keys[0]["fp16"] is True
-    assert seen_keys[0]["bake_p_len"] is True
+    assert seen_keys[0]["bake_p_len"] is (provider in ("cuda", "openvino", "directml"))
     assert seen_keys[0]["rewrite_stft"] is expected_rewrite_stft
     assert seen_keys[0]["promote_ct2d"] is (provider == "openvino" and is_f0 and pitch_estimator_type == "rmvpe")
-    assert seen_keys[0]["cuda_cg"] is False
+    assert seen_keys[0]["fcpe_fp16"] is (
+        provider in ("openvino", "directml") and is_f0 and pitch_estimator_type == "fcpe"
+    )
+    assert seen_keys[0]["cuda_cg"] is (provider == "cuda")
     assert seen_keys[0]["ov_patch"] is (provider == "openvino")
-    assert runner._has_p_len_input is False
+    assert runner._has_p_len_input is (provider == "tensorrt_rtx")
 
-    runner.run(np.zeros(8480, dtype=np.float32), pitch_shift=0)
-    assert "audio" in bound_inputs
-    assert "p_len" not in bound_inputs
+    if provider in ("openvino", "directml"):
+        runner.run(np.zeros(8480, dtype=np.float32), pitch_shift=0)
+        assert "audio" in bound_inputs
+        assert "p_len" not in bound_inputs
 
 
 @pytest.mark.parametrize("provider", ["directml", "openvino"])

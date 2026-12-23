@@ -34,6 +34,7 @@ from .device_selector import (
 )
 from .fp16_patch import (
     convert_embedder_to_selective_fp16,
+    convert_fcpe_to_selective_fp16,
     convert_rvc_to_selective_fp16,
     resolve_or_build_trt_rtx_embedder_payload,
 )
@@ -75,6 +76,7 @@ __all__ = [
     "calculate_target_feats_length",
     "compute_rmvpe_window_spec",
     "convert_embedder_to_selective_fp16",
+    "convert_fcpe_to_selective_fp16",
     "convert_rvc_to_selective_fp16",
     "find_openvino_ep_device",
     "find_tensorrt_rtx_ep_device",
