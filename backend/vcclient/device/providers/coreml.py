@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import tempfile
@@ -76,6 +77,43 @@ def detect_macos_gpus() -> list[GPUInfo]:
     return gpu_list
 
 
+def _tensor_io_signature(
+    value_infos: Any,
+    *,
+    exclude: set[str] | None = None,
+) -> list[tuple[str, int, tuple[int | str, ...]]]:
+    signature: list[tuple[str, int, tuple[int | str, ...]]] = []
+    for vi in value_infos:
+        if exclude and vi.name in exclude:
+            continue
+        dims = tuple(
+            d.dim_value if d.HasField("dim_value") else (d.dim_param or "?") for d in vi.type.tensor_type.shape.dim
+        )
+        signature.append((vi.name, vi.type.tensor_type.elem_type, dims))
+    return signature
+
+
+def _compute_onnx_io_signature_hash(model_payload: str | bytes | Path) -> str | None:
+    """Compute a short deterministic hash of the ONNX graph input/output tensor signature."""
+    try:
+        import onnx
+
+        model = (
+            onnx.load_model_from_string(model_payload)
+            if isinstance(model_payload, bytes)
+            else onnx.load(str(model_payload), load_external_data=False)
+        )
+        init_names = {init.name for init in model.graph.initializer}
+        payload = (
+            _tensor_io_signature(model.graph.input, exclude=init_names),
+            _tensor_io_signature(model.graph.output),
+        )
+        return hashlib.sha256(repr(payload).encode("utf-8")).hexdigest()[:12]
+    except Exception as e:
+        logger.debug("Failed to compute CoreML ONNX I/O signature hash: %s", e)
+        return None
+
+
 def resolve_coreml_device_provider(
     device: DeviceConfig,
     model_format: str = "NeuralNetwork",
@@ -83,6 +121,7 @@ def resolve_coreml_device_provider(
     target_frames: int | None = None,
     flow_frames: int | None = None,
     dec_frames: int | None = None,
+    cache_key_suffix: str | None = None,
 ) -> tuple[list[str], list[dict[str, Any]]]:
     """Resolve CoreMLExecutionProvider options for a typed DeviceConfig."""
     compute_units = device.metadata.get("compute_units", "ALL")
@@ -102,7 +141,10 @@ def resolve_coreml_device_provider(
                 shape_key = f"frames_{target_frames}"
         else:
             shape_key = "dynamic"
-        cache_dir = CoreMLCacheDir / f"{unit_key}_{format_key}_{shape_key}"
+        dir_name = f"{unit_key}_{format_key}_{shape_key}"
+        if cache_key_suffix:
+            dir_name = f"{dir_name}_{cache_key_suffix}"
+        cache_dir = CoreMLCacheDir / dir_name
         cache_dir.mkdir(parents=True, exist_ok=True)
         coreml_options["ModelCacheDirectory"] = str(cache_dir.resolve())
     except Exception as e:
@@ -161,10 +203,13 @@ def prepare_coreml_model(
                 COREML_CONV_MEMORY_LIMIT,
             )
 
+    cache_key_suffix = _compute_onnx_io_signature_hash(model_payload)
+
     return model_payload, {
         "model_format": model_format,
         "require_static_shapes": require_static_shapes,
         "target_frames": target_frames if require_static_shapes else None,
         "flow_frames": flow_frames if require_static_shapes else None,
         "dec_frames": dec_frames if require_static_shapes else None,
+        "cache_key_suffix": cache_key_suffix,
     }

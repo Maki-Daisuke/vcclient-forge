@@ -300,3 +300,97 @@ def test_rvc_inferencer_static_shape_padding_and_slicing(tmp_path: Path) -> None
     out_nof0 = inf_nof0.infer(feats_short, np.array([25]), pitch_short, pitchf_short, np.array([0]))
     assert out_nof0.shape == (20,)
     np.testing.assert_allclose(out_nof0, 0.5)
+
+
+def test_device_config_create_session_coreml_isolates_cache_by_io_shape_signature(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from onnx import TensorProto, helper
+
+    dev = DeviceConfig(
+        id=2,
+        canonical_id="coreml:gpu:0",
+        provider="coreml",
+        device_index=0,
+        device_type="GPU",
+        name="[CoreML] Apple M2 (GPU + CPU)",
+        metadata={"compute_units": "CPUAndGPU"},
+    )
+    monkeypatch.setattr(ort, "get_available_providers", lambda: ["CoreMLExecutionProvider", "CPUExecutionProvider"])
+
+    def build_model(seq_dim: int | str) -> bytes:
+        feats = helper.make_tensor_value_info("feats", TensorProto.FLOAT, [1, seq_dim, 64])
+        scale = helper.make_tensor_value_info("scale", TensorProto.FLOAT, [1])
+        out = helper.make_tensor_value_info("out", TensorProto.FLOAT, [1, seq_dim, 64])
+        nodes = [
+            helper.make_node("Mul", ["feats", "scale"], ["scaled"]),
+            helper.make_node("Add", ["scaled", "feats"], ["out"]),
+        ]
+        graph = helper.make_graph(nodes, "two_input_scale_add", [feats, scale], [out])
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)], ir_version=9)
+        return model.SerializeToString()
+
+    cache_dirs: list[str] = []
+
+    class DummySession:
+        def __init__(self, path_or_bytes, providers=None, provider_options=None, sess_options=None):
+            cache_dirs.append(provider_options[0]["ModelCacheDirectory"])
+
+        def get_providers(self):
+            return ["CoreMLExecutionProvider", "CPUExecutionProvider"]
+
+    monkeypatch.setattr(ort, "InferenceSession", DummySession)
+
+    dev.create_session(build_model(256))
+    dev.create_session(build_model("T"))
+    dev.create_session(build_model(64))
+    dev.create_session(build_model(256))
+
+    assert len(cache_dirs) == 4
+    assert all("dynamic" in path for path in cache_dirs)
+    assert len(set(cache_dirs[:3])) == 3
+    assert cache_dirs[3] == cache_dirs[0]
+
+
+def test_device_config_create_session_coreml_boost_fallback_isolates_cache_by_io_shape(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from onnx import TensorProto, helper
+
+    dev = DeviceConfig(
+        id=2,
+        canonical_id="coreml:gpu:0",
+        provider="coreml",
+        device_index=0,
+        device_type="GPU",
+        name="[CoreML] Apple M2 (GPU + CPU)",
+        metadata={"compute_units": "CPUAndGPU"},
+    )
+    monkeypatch.setattr(ort, "get_available_providers", lambda: ["CoreMLExecutionProvider", "CPUExecutionProvider"])
+
+    def build_model(audio_len: int) -> bytes:
+        audio = helper.make_tensor_value_info("audio", TensorProto.FLOAT, [1, audio_len])
+        out = helper.make_tensor_value_info("out", TensorProto.FLOAT, [1, audio_len])
+        graph = helper.make_graph([helper.make_node("Identity", ["audio"], ["out"])], "boost_fused", [audio], [out])
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)], ir_version=9)
+        return model.SerializeToString()
+
+    recorded_opts: list[dict[str, str]] = []
+
+    class DummySession:
+        def __init__(self, path_or_bytes, providers=None, provider_options=None, sess_options=None):
+            recorded_opts.append(provider_options[0])
+
+        def get_providers(self):
+            return ["CoreMLExecutionProvider", "CPUExecutionProvider"]
+
+    monkeypatch.setattr(ort, "InferenceSession", DummySession)
+
+    dev.create_session(build_model(16000), patch_type="rvc_boost_fused", target_frames=60, upsample_rate=400)
+    dev.create_session(build_model(24000), patch_type="rvc_boost_fused", target_frames=60, upsample_rate=400)
+
+    assert len(recorded_opts) == 2
+    for opts in recorded_opts:
+        assert opts["ModelFormat"] == "NeuralNetwork"
+        assert opts["RequireStaticInputShapes"] == "0"
+    assert recorded_opts[0]["ModelCacheDirectory"] != recorded_opts[1]["ModelCacheDirectory"]
