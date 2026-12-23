@@ -16,7 +16,6 @@ import onnxscript.optimizer
 import pytest
 
 from tests.conftest import BACKEND_DIR, ShrunkRvcPthSuite, build_synthetic_rvc_onnx
-from vcclient.device.coreml_patch import patch_rvc_model_for_coreml
 from vcclient.device.openvino_patch import patch_rvc_model_for_openvino
 from vcclient.logger import logger
 from vcclient.voice_changer.slot_manager.model_importer.rvc_model_estimator.rvc_model_estimator import (
@@ -644,14 +643,3 @@ def test_exported_onnx_is_optimized_and_ep_patch_compatible(
         ov_model = onnx.load_model_from_string(ov_bytes)
         onnx.checker.check_model(ov_model)
         assert len(ov_model.graph.node) > len(exported.graph.node)
-
-    target_frames = 32
-    coreml_bytes = patch_rvc_model_for_coreml(onnx_path, target_frames=target_frames)
-    coreml_model = onnx.load_model_from_string(coreml_bytes)
-    inputs_by_name = {inp.name: inp for inp in coreml_model.graph.input}
-    feats_dims = [d.dim_value for d in inputs_by_name["feats"].type.tensor_type.shape.dim]
-    assert feats_dims == [1, target_frames, emb_channels]
-    if is_f0:
-        for name in ("pitch", "pitchf"):
-            dims = [d.dim_value for d in inputs_by_name[name].type.tensor_type.shape.dim]
-            assert dims == [1, target_frames]

@@ -30,6 +30,8 @@ http://localhost:18888/
 macOS
 -----
 
+* Requirements: Apple Silicon (M-series), macOS 14 (Sonoma) or newer.
+
 [Desktop App (Recommended)]
 
 First Launch: Open Terminal in this folder and run:

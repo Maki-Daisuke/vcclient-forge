@@ -178,13 +178,30 @@ Key findings from Intel Arc 140V diagnosis and A/B testing:
 
 - Note: In `NatsumeIroha` deterministic-RNG parity, `rms_r=1.0002` and `stft_cos=0.99999` on both EPs while `lsd` was `6.50–7.66 dB` (band-level cause not yet isolated). Subjective listening tests and `noF0` measurements on Intel Arc 140V remain pending.
 
+### Apple M2 (`MLXExecutionProvider` vs Retired `CoreMLExecutionProvider`, macOS 15.6 ARM64)
+
+Measured on Apple M2 (`16 GB`, Python `3.14.10`, `onnxruntime 1.32.0`, `onnxruntime-ep-mlx 0.31.2`) with `tsukuyomi_v2_40k_e100_float.onnx` at `chunk_sec = 0.21, extra_frame_sec = 0.30` (`8,960` input samples, `enc_frames = 54`, `dec_frames = 27`):
+
+- **Why `CoreMLExecutionProvider` was retired**:
+  - `ContentVec` `MLProgram` compilation alone incurred `108.3 s` cold compile and `28.8 s` warm reload on every process start (`2.28 GB` `.mlmodelc` cache footprint), and output lengths above `16,384` samples (`chunk_sec >= 0.35 s` on 40 kHz models) hit CoreML's spatial texture limit and fell back to `NeuralNetwork` (`244.7 ms`).
+  - Under real-time `210 ms`-paced periodic bursts, Apple M2 GPU DVFS downclocking slowed CoreML Boost Mode (`F0 + FCPE`) from `56.3 ms` unpaced to `91.12 / 99.95 ms` (`p50 / p95`, excluding `~19 ms` host resampling/DSP).
+- **`MLXExecutionProvider` Standard Mode (selective FP16 + `STFT -> Conv1D` cached in `MlxCacheDir`)**:
+  - `ContentVec` (`convert_embedder_to_selective_fp16`): `init = 245 ms`, `warm0 = 3.46 s` (`104 ms` after Metal shader cache warm), `p50 = 10.54 ms`, `0` CPU fallback nodes (`cos = 0.9999964` vs CPU FP32).
+  - `FCPE` (`fold_fcpe_squeeze_if` + `convert_fcpe_to_selective_fp16` + `rewrite_stft_nodes_to_conv1d`): `init = 28 ms`, `warm0 = 1.73 s`, `p50 = 3.77 ms`, `0` CPU fallback nodes (`max_hz_diff = 0.015 Hz` vs CPU FP32; stock FP32 had `34` CPU fallback nodes at `13.20 ms`).
+  - `RMVPE` (`_convert_rmvpe_resunet_to_fp16` + `rewrite_stft_nodes_to_conv1d`): `init = 171 ms`, `warm0 = 1.25 s`, `p50 = 20.84 ms`, `0` CPU fallback nodes (`max_hz_diff = 0.062 Hz` vs CPU FP32; stock FP32 had `136` CPU fallback nodes at `49.83 ms`).
+  - `RVC` (`convert_rvc_to_selective_fp16` after progressive trim): `37.92 ms` at `0.21 s` chunk and `60.83 ms` at `0.50 s` chunk (no `16,384`-sample spatial limit; deterministic-RNG parity vs CPU FP32: `rms_r = 0.99933, stft_cos = 1.000000, lsd = 0.585 dB`).
+- **`MLXExecutionProvider` Boost Mode (`ep.mlx.wired_limit_bytes = 2 GiB`, `QOS_CLASS_USER_INTERACTIVE`)**:
+  - **`F0 + FCPE`**: Derived ONNX build `3.5 s` (`281.5 MB`), `init = 375 ms + warm0 = 2.41 s`, `0` CPU fallback nodes (`5` MLX subgraphs), **`44.68 / 45.19 ms` (`p50 / p95`) unpaced**, and **`75.52 / 79.30 ms` (`p50 / p95`) at `210 ms` real-time pacing**.
+  - **`F0 + RMVPE`**: Monolithic MLX fusion measured `82.29 ms` unpaced (slower than 3-session Standard Mode at `~69 ms`) because `RMVPE`'s sequential `BiGRU` slows compiled graph fusion. Boost Mode therefore skips monolithic fusion for `mlx` + `rmvpe` and gates F0 Boost Mode to `FCPE` in the macOS UI (`noF0` models contain no pitch estimator and remain eligible).
+- **Thread-affinity constraint (`MlxInferenceSession`)**: `onnxruntime-ep-mlx` binds each `InferenceSession` to the OS thread ID that executes its first `Run()`. `DeviceConfig.create_session()` wraps MLX-backed sessions in `MlxInferenceSession` (`backend/vcclient/device/providers/mlx.py`), dispatching `run()` and `run_with_iobinding()` onto a single persistent `mlx-execution-worker` thread (`QOS_CLASS_USER_INTERACTIVE`) via reusable thread-local slots (`0` steady-state Python heap allocations).
+
 ### Unmeasured Hardware Targets
 
 Performance and runtime behavior have **not** been measured on:
 
 - NVIDIA Turing GPUs (`RTX 20` / `GTX 16`) under `CUDAExecutionProvider` Boost CUDA Graph or `NvTensorRTRTXExecutionProvider` Boost
 - Intel OpenVINO NPU
-- Apple CoreML (Metal / ANE)
+- Apple Silicon variants beyond M2 (M1 / M3 / M4) under `MLXExecutionProvider`
 - AMD Radeon GPUs under DirectML
 - Linux WebGPU
 - `noF0` models and subjective listening tests on Intel Arc 140V
@@ -226,7 +243,7 @@ EP-specific lowering and runtime binding:
 - **`directml`**: Applies selective FP16 (`fp16_patch.py` `v2`, keeping `cond_layer` and `dec/cond` FP32, plus FCPE Conformer-backbone selective FP16 via `fold_fcpe_squeeze_if()` + `convert_fcpe_to_selective_fp16()`), bakes `rvc_p_len` (without `STFT -> Conv1D` rewrite), and applies `rewrite_fcpe_splits_to_slices()` to avoid the `onnxruntime-directml 1.24.4` Conformer GLU `Split(axis=1)` compiler bug that collapses `f0_hz` to `0.0 Hz` (`f0_max_diff = 0.00020 Hz`, `spec_cos = 1.00000` vs CPU after rewrite).
 - **`cpu`**: Enables `allow_spinning="1"` when `patch_type == "rvc_boost_fused"` (Standard multi-session CPU execution keeps `allow_spinning="0"`).
 - **`openvino`**: Pre-applies 4D `Resize` + `Clip` patches during fusion on GPU, keeps `EXECUTION_MODE_HINT="ACCURACY"` (avoiding SineGen `Gather`/`ScatterND` f16/f32 mismatch), bakes `rvc_p_len` (required for oneDNN FP16 Conv primitive selection), applies selective FP16 (`fp16_patch.py` `v2`, keeping `cond_layer` and `dec/cond` FP32 to prevent `+20% to +38%` RMS inflation, plus FCPE Conformer-backbone selective FP16 via `fold_fcpe_squeeze_if()` + `convert_fcpe_to_selective_fp16()`), enables `rewrite_stft_nodes_to_conv1d()` specifically for `FCPE` (cutting `FCPE` latency to `11.83 ms` on `あみたろ` and `21.56 ms` on `NatsumeIroha` unpaced in `v9`), and promotes RVC 1D `ConvTranspose` nodes to 2D (`rewrite_1d_conv_transpose_to_2d()`) specifically for `RMVPE` (preventing oneDNN `conv:any+ocl:ref:any` fallback triggered when RMVPE's `GRU` disables graph-wide `aBcd16b` blocked layouts). Skips monolithic fusion on NPU because the RVC vocoder falls back to CPU.
-- **`coreml`**: Passes pre-specialized `"rvc_boost_fused"` files directly to `MLProgram` (`<= 16,384` output samples).
+- **`mlx`**: Applies selective FP16 (embedder, `FCPE` Conformer backbone via `fold_fcpe_squeeze_if()` + `convert_fcpe_to_selective_fp16()`, and trimmed `RVC`), bakes `rvc_p_len`, and rewrites `FCPE` onesided `STFT` nodes to constant DFT `Conv1D` graphs (`rewrite_stft_nodes_to_conv1d()` with explicit `pads=[0, 0]`). Skips monolithic fusion when `is_f0` and `pitch_estimator_type != "fcpe"`, and falls back to Standard Mode if `MLXExecutionProvider` is absent from the created session.
 - **Non-standard RVC fallback**: `is_standard_boostable_rvc_graph()` skips specialization for graphs with unexpected inputs (such as Applio's `"rate"` input) and falls back to Standard Mode.
 
 ### Standard Mode `TensorRT-RTX` Optimizations (Unchanged)
@@ -243,7 +260,7 @@ When `boost_mode=False`, `TensorRT-RTX` continues to benefit from:
 
 Cached derived Boost graphs live under `<tempdir>/vcclient/boost_onnx_cache/` (`BoostOnnxCacheDir`):
 
-- Content-addressed SHA-256 keys (24 hex chars) include `kind` (`"fused"`), `BOOST_RECIPE_VERSION` (`"v10"`), `ort.__version__`, provider/device type, source model fingerprints (size + mtime + path), `embedder_out`, `emb_channels`, `convert_size`, `hop_frames`, `extra_frame_sec`, `trim_plan` (`enc_frames`, `flow_frames`, `dec_frames`), rounded `formant_shift`, `ov_patch`, `cuda_cg`, `bake_p_len`, `rewrite_stft`, `promote_ct2d`, and `fp16`.
+- Content-addressed SHA-256 keys (24 hex chars) include `kind` (`"fused"`), `BOOST_RECIPE_VERSION` (`"v11"`), `ort.__version__`, provider/device type, source model fingerprints (size + mtime + path), `embedder_out`, `emb_channels`, `convert_size`, `hop_frames`, `extra_frame_sec`, `trim_plan` (`enc_frames`, `flow_frames`, `dec_frames`), rounded `formant_shift`, `ov_patch`, `cuda_cg`, `bake_p_len`, `rewrite_stft`, `promote_ct2d`, and `fp16`.
 - Writes go to a temporary `.tmp` file, pass `onnx.checker.check_model(str(tmp_path))`, and commit via `os.replace()`.
 - Strict LRU eviction keeps at most `BOOST_CACHE_MAX_ENTRIES = 2` derived `.onnx` files to bound temporary disk usage.
 - Static `[out_samples]` dimensions on `audio_out` allow cache hits to read `out_samples` directly from session metadata without re-probing.
@@ -253,7 +270,7 @@ Cached derived Boost graphs live under `<tempdir>/vcclient/boost_onnx_cache/` (`
 
 ## 5. UI & Session API Contract
 
-- **`boost_mode: bool = False`**: Added to `UserSettings` (`/api/settings`), `VoiceChangerConfiguration`, and `SessionSnapshot` (`/api/session`, listed in `LOCKED_SESSION_FIELDS`). Staged in `Controls.svelte` while stopped and disabled while running. Hidden in the UI when connected to a macOS backend (`coreml` compute catalog or `Core Audio` host API), where the frontend forces effective `boost_mode = false` pending dedicated macOS acceleration work.
+- **`boost_mode: bool = False`**: Added to `UserSettings` (`/api/settings`), `VoiceChangerConfiguration`, and `SessionSnapshot` (`/api/session`, listed in `LOCKED_SESSION_FIELDS`). Staged in `Controls.svelte` while stopped and disabled while running. When connected to a macOS backend (`mlx` compute catalog or `Core Audio` host API), Boost Mode is enabled for `FCPE` F0 models and `noF0` models, and disabled with a tooltip when an F0 model uses `RMVPE` (forcing effective `boost_mode = false` in that state).
 - **`Index Rate`**: Disabled in `VoiceControls.svelte` whenever `boost_mode` is ON (stopped or running). The model's saved `index_ratio` in `params.json` is preserved; `RVCPipeline` skips loading `index_file` (`index_data = None`) and forces effective `index_ratio = 0.0`.
 - **`Formant Shift`**: Editable while stopped so Boost Mode builds exact static `FormantWarpSpec` and `dec_frames` (omitting the `+3` semitone live reserve when `formant_shift == 0.0`), and locked while starting/running (`SessionState.locked_fields` includes `"formant_shift"`; `PUT /api/session` returns `409 session_rebuild_required` with `conflicting_fields: ["formant_shift"]`).
 - **Live pitch controls**: `pitch_shift` and `input_pitch_shift` remain live-adjustable during conversion.

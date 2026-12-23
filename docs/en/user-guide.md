@@ -72,11 +72,11 @@ Each section can be expanded or collapsed, and its open/closed state is remember
 
 | Control | Range / Options | Notes |
 | :-- | :-- | :-- |
-| **Preferred Device** | Detected compute devices (for example, `[TensorRT-RTX]`, `[CUDA]`, `[OpenVINO]`, `[DirectML]`, `[WebGPU]`, `[CoreML]`, `CPU`) | Changeable while stopped. |
+| **Preferred Device** | Detected compute devices (for example, `[TensorRT-RTX]`, `[CUDA]`, `[OpenVINO]`, `[DirectML]`, `[WebGPU]`, `[MLX]`, `CPU`) | Changeable while stopped. |
 | **Auto-select** | Action button | Tests available devices against a ready model and chooses a device and recommended chunk size. |
 | **Chunk frames (seconds)** | `0.05`–`1` s (log slider; default `0.5` s) | Audio duration processed per step. Changeable while stopped. |
 | **Extra frames (seconds)** | `0.01`–`2` s (log slider; default `0.5` s) | Additional context passed to conversion. Changeable while stopped. |
-| **Boost Mode** | On / Off (default OFF) | Reduces conversion time by fusing or device-chaining inference stages. Changeable while stopped. While enabled, **Index Rate** is disabled (saved value preserved) and **Formant Shift** is locked during conversion; **Pitch Adjustment** and **Input Pitch Shift** remain live-adjustable. |
+| **Boost Mode** | On / Off (default OFF) | Reduces conversion time by fusing inference stages. Changeable while stopped (on macOS, pitch-enabled models require the **FCPE** pitch estimator). While enabled, **Index Rate** is disabled (saved value preserved) and **Formant Shift** is locked during conversion; **Pitch Adjustment** and **Input Pitch Shift** remain live-adjustable. |
 
 <img width="680" alt="Inference Settings panel" src="https://github.com/user-attachments/assets/2e51f439-b5da-4ad2-99af-0eaabb351063" />
 

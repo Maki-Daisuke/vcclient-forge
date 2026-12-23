@@ -7,7 +7,7 @@ from typing import Any
 from vcclient.logger import logger
 
 from . import providers
-from .data_types import DeviceConfig, DeviceType
+from .data_types import DeviceConfig
 
 # --- Hardware Detection & GPU Device Management ---
 
@@ -54,7 +54,7 @@ def reload_device_catalog() -> list[DeviceConfig]:
                 )
             )
 
-    # 3. DirectML (Windows) / CoreML (macOS)
+    # 4. DirectML (Windows) / MLX (macOS Apple Silicon)
     system = platform.system()
     if system == "Windows" and is_directml_available():
         sys_gpus = providers.directml.detect_windows_gpus()
@@ -71,25 +71,9 @@ def reload_device_catalog() -> list[DeviceConfig]:
                     metadata={"discrete": g.discrete},
                 )
             )
-    elif system == "Darwin":
-        sys_gpus = providers.coreml.detect_macos_gpus()
-        for g in sys_gpus:
-            is_ane = g.device_id_int % 2 == 0
-            compute_units = "ALL" if is_ane else "CPUAndGPU"
-            dtype: DeviceType = "NPU" if is_ane else "GPU"
-            canonical_id = f"coreml:ane:{g.device_id_int // 2}" if is_ane else f"coreml:gpu:{g.device_id_int // 2}"
-            catalog.append(
-                DeviceConfig(
-                    id=len(catalog),
-                    canonical_id=canonical_id,
-                    provider="coreml",
-                    device_index=g.device_id_int,
-                    device_type=dtype,
-                    name=g.name,
-                    adapter_ram=g.adapter_ram,
-                    metadata={"compute_units": compute_units},
-                )
-            )
+    elif system == "Darwin" and is_mlx_available():
+        for dev in providers.mlx.detect_mlx_devices():
+            catalog.append(dev.model_copy(update={"id": len(catalog)}))
 
     # 4. OpenVINO (Windows / Linux)
     if is_openvino_available():
@@ -252,3 +236,13 @@ def is_webgpu_available() -> bool:
 def find_webgpu_ep_device() -> Any | None:
     """Return the registered WebGpuExecutionProvider EP device if available."""
     return providers.webgpu.find_webgpu_ep_device()
+
+
+def is_mlx_available() -> bool:
+    """Check if MLXExecutionProvider is available in the current runtime environment."""
+    return providers.mlx.is_mlx_available()
+
+
+def find_mlx_ep_device(device_index: int = 0) -> Any | None:
+    """Return the registered MLXExecutionProvider EP device if available."""
+    return providers.mlx.find_mlx_ep_device(device_index=device_index)

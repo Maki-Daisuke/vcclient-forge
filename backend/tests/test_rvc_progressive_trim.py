@@ -10,7 +10,6 @@ import pytest
 from onnx import TensorProto, helper
 
 from tests.conftest import MinimalRvcOnnxModels
-from vcclient.device.coreml_patch import patch_rvc_model_for_coreml
 from vcclient.device.openvino_patch import patch_rvc_model_for_openvino
 from vcclient.device.rvc_trim_patch import (
     FLOW_LEFT_RECEPTIVE_FIELD_FRAMES,
@@ -220,8 +219,6 @@ def test_patch_rvc_model_for_progressive_trim_and_ep_coexistence(
         onnx.checker.check_model(onnx.load_model_from_string(payload))
         ov_bytes = patch_rvc_model_for_openvino(payload)
         onnx.checker.check_model(onnx.load_model_from_string(ov_bytes))
-        cm_bytes = patch_rvc_model_for_coreml(payload, target_frames=plan.enc_frames)
-        onnx.checker.check_model(onnx.load_model_from_string(cm_bytes))
 
     so = ort.SessionOptions()
     so.log_severity_level = 3

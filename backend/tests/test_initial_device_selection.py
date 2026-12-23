@@ -55,8 +55,8 @@ def _device(
                 _device(3, "openvino", 0),
                 _device(4, "openvino", 1),
                 _device(5, "openvino", 0, "NPU"),
-                _device(6, "coreml", 1, metadata={"compute_units": "CPUAndGPU"}),
-                _device(7, "coreml", 0, "NPU", {"compute_units": "ALL"}),
+                _device(6, "mlx", 0),
+                _device(7, "mlx", 1),
                 _device(8, "cuda", 0),
                 _device(9, "cuda", 1),
                 _device(10, "webgpu", 1),
@@ -64,7 +64,7 @@ def _device(
                 _device(12, "tensorrt_rtx", 0),
                 _device(13, "tensorrt_rtx", 1),
             ],
-            [13, 12, 9, 8, 7, 4, 3, 2, 1, 11, 10, 0],
+            [13, 12, 9, 8, 7, 6, 4, 3, 2, 1, 11, 10, 0],
         ),
         (
             [

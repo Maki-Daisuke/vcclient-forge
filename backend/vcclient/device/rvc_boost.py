@@ -12,7 +12,9 @@ formant warping, Mel quantization, and progressively trimmed RVC into one static
 - `openvino` GPU, `directml`: selective FP16 (same components) and baked `rvc_p_len` (plus
   `STFT -> Conv1D` rewrite for `openvino` GPU `FCPE` and 1D->2D `ConvTranspose` promotion for
   `openvino` GPU `RMVPE`) with double-buffered host `IOBinding`.
-- `cpu`, `coreml`, `webgpu`, and CPU fallback: double-buffered host `IOBinding`.
+- `mlx`: selective FP16, baked `rvc_p_len`, and `STFT -> Conv1D` rewrite for `FCPE` / `noF0`
+  models with double-buffered host `IOBinding` (`RMVPE` skips monolithic MLX fusion).
+- `cpu`, `webgpu`, and CPU fallback: double-buffered host `IOBinding`.
 """
 
 from __future__ import annotations
@@ -47,7 +49,7 @@ from .tensorrt_rtx_patch import _convert_rmvpe_resunet_to_fp16
 
 BoostOnnxCacheDir = Path(tempfile.gettempdir()) / "vcclient" / "boost_onnx_cache"
 BOOST_CACHE_MAX_ENTRIES = 2
-BOOST_RECIPE_VERSION = "v10"
+BOOST_RECIPE_VERSION = "v11"
 
 _RMVPE_HOP_SAMPLES = 160
 _RMVPE_BLOCK_FRAMES = 32
@@ -989,6 +991,7 @@ def rewrite_stft_nodes_to_conv1d(graph: onnx.GraphProto) -> int:
                     [conv_out],
                     name=f"{base_name}_dft_conv",
                     strides=[hop],
+                    pads=[0, 0],
                 ),
                 helper.make_node("Transpose", [conv_out], [trans_out], name=f"{base_name}_transpose", perm=[0, 2, 1]),
                 helper.make_node(
@@ -1859,6 +1862,12 @@ def try_build_boost_fused_runner(
     if device.provider == "openvino" and device.device_type == "NPU":
         logger.info("Skipping monolithic Boost fusion on OpenVINO NPU (RVC vocoder runs on CPU).")
         return None
+    if device.provider == "mlx" and is_f0 and pitch_estimator_type != "fcpe":
+        logger.info(
+            "Skipping monolithic Boost fusion on MLX for pitch estimator %s (FCPE required).",
+            pitch_estimator_type,
+        )
+        return None
 
     rvc_check = onnx.load(str(rvc_path), load_external_data=False)
     if not is_standard_boostable_rvc_graph(rvc_check, is_f0=is_f0):
@@ -1868,10 +1877,11 @@ def try_build_boost_fused_runner(
     apply_ov = device.provider == "openvino"
     is_trt_rtx = device.provider == "tensorrt_rtx"
     apply_cuda_cg = device.provider == "cuda"
-    bake_p_len = device.provider in ("cuda", "openvino", "directml")
-    rewrite_stft = apply_cuda_cg or (apply_ov and is_f0 and pitch_estimator_type == "fcpe")
+    is_mlx = device.provider == "mlx"
+    bake_p_len = device.provider in ("cuda", "openvino", "directml", "mlx")
+    rewrite_stft = apply_cuda_cg or (is_mlx and is_f0) or (apply_ov and is_f0 and pitch_estimator_type == "fcpe")
     promote_conv_transpose_2d = apply_ov and is_f0 and pitch_estimator_type == "rmvpe"
-    apply_fp16 = device.provider in ("cuda", "tensorrt_rtx", "openvino", "directml")
+    apply_fp16 = device.provider in ("cuda", "tensorrt_rtx", "openvino", "directml", "mlx")
     formant_key = round(float(formant_shift), 4) if (is_f0 and abs(formant_shift) >= 1e-6) else 0.0
     key_payload: dict[str, Any] = {
         "kind": "fused",
@@ -1946,6 +1956,12 @@ def try_build_boost_fused_runner(
     if is_trt_rtx and "NvTensorRTRTXExecutionProvider" not in session.get_providers():
         logger.warning(
             "Boost fused session fell back off NvTensorRTRTXExecutionProvider (%s); disabling TRT-RTX fused runner.",
+            session.get_providers(),
+        )
+        return None
+    if is_mlx and "MLXExecutionProvider" not in session.get_providers():
+        logger.warning(
+            "Boost fused session fell back off MLXExecutionProvider (%s); disabling MLX fused runner.",
             session.get_providers(),
         )
         return None

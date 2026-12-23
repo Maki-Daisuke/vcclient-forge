@@ -198,16 +198,14 @@ test('stages Boost Mode while stopped, locks it while running, and applies it on
   await expect(tooltip).toBeVisible();
 });
 
-test('hides Boost Mode on macOS backends and resets any stale boost_mode flag on start', async ({ page }) => {
+test('gates Boost Mode on macOS F0 models to FCPE while allowing FCPE and noF0 models', async ({ page }) => {
   const state = await mockSession(page);
   state.config.model_id = 'model_a';
   state.config.compute_device_id = 1;
-  state.config.boost_mode = true;
   await page.route('**/api/devices/compute', route => route.fulfill({
     json: [
       { id: 0, provider: 'cpu', name: 'CPU' },
-      { id: 1, provider: 'coreml', name: '[CoreML] Apple M2 (ANE + GPU + CPU)' },
-      { id: 2, provider: 'coreml', name: '[CoreML] Apple M2 (GPU + CPU)' },
+      { id: 1, provider: 'mlx', name: '[MLX] Apple M2' },
     ],
   }));
   await page.route('**/api/devices/audio', route => route.fulfill({
@@ -220,14 +218,51 @@ test('hides Boost Mode on macOS backends and resets any stale boost_mode flag on
   await page.goto('/');
   await openControlSections(page);
 
+  const boost = page.getByRole('checkbox', { name: 'Boost Mode', exact: true });
+  const indexSlider = page.getByRole('slider', { name: 'Index使用率', exact: true });
   await expect(page.getByRole('combobox', { name: '優先デバイス' })).toHaveValue('1');
-  await expect(page.getByRole('checkbox', { name: 'Boost Mode', exact: true })).toHaveCount(0);
-  await expect(page.getByRole('slider', { name: 'Index使用率', exact: true })).toBeEnabled();
-  await expect(page.getByRole('slider', { name: 'フォルマント調整', exact: true })).toBeEnabled();
+
+  // 1. model_a (F0 + FCPE): Boost Mode is enabled and disables Index Rate when checked.
+  await expect(boost).toBeEnabled();
+  await expect(boost).not.toBeChecked();
+  await boost.check();
+  await expect(boost).toBeChecked();
+  await expect(indexSlider).toBeDisabled();
+
+  // 2. Switching model_a to RMVPE unchecks & disables Boost Mode with tooltip and re-enables Index Rate.
+  await page.getByRole('radio', { name: 'RMVPE' }).check();
+  await expect(boost).toBeDisabled();
+  await expect(boost).not.toBeChecked();
+  await expect(indexSlider).toBeEnabled();
+  const group = page.getByRole('group', { name: 'Boost Mode', exact: true });
+  const tooltip = group.getByRole('tooltip', { includeHidden: true });
+  await expect(tooltip).toHaveText('macOSでBoost Modeを使うには、ピッチ推定器にFCPEを選択してください。');
+  await group.hover();
+  await expect(tooltip).toBeVisible();
 
   await page.getByRole('button', { name: '開始', exact: true }).click();
   await expect(page.getByRole('button', { name: '停止', exact: true })).toBeVisible();
   expect(state.config.boost_mode).toBe(false);
   expect(state.sessionWrites[0]?.boost_mode).toBe(false);
-  await expect(page.getByRole('slider', { name: 'フォルマント調整', exact: true })).toBeEnabled();
+
+  // 3. Stop, switch back to FCPE, enable Boost Mode, and verify boost_mode: true is sent on start.
+  await page.getByRole('button', { name: '停止', exact: true }).click();
+  await page.getByRole('radio', { name: 'FCPE' }).check();
+  await expect(boost).toBeEnabled();
+  await expect(boost).not.toBeChecked();
+  await boost.check();
+  await page.getByRole('button', { name: '開始', exact: true }).click();
+  await expect(page.getByRole('button', { name: '停止', exact: true })).toBeVisible();
+  expect(state.config.boost_mode).toBe(true);
+  expect(state.sessionWrites[1]?.boost_mode).toBe(true);
+
+  // 4. Stop and switch to model_b (noF0): Boost Mode stays enabled on macOS even without pitch estimation.
+  await page.getByRole('button', { name: '停止', exact: true }).click();
+  await page.getByRole('button', { name: 'Test model B', exact: true }).click();
+  await expect(boost).toBeEnabled();
+  await expect(boost).toBeChecked();
+  await page.getByRole('button', { name: '開始', exact: true }).click();
+  await expect(page.getByRole('button', { name: '停止', exact: true })).toBeVisible();
+  expect(state.sessionWrites[2]?.model_id).toBe('model_b');
+  expect(state.sessionWrites[2]?.boost_mode).toBe(true);
 });

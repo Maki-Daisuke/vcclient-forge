@@ -48,7 +48,7 @@ If a brief GPU load spike or hiccup causes noticeable voice delay (visible as a 
 
 - **Chunk frames (seconds)** (slider `0.05`–`1` s; auto-adjusted during initial device selection): Controls how much audio is processed per step. Smaller values reduce latency but require faster inference.
 - **Extra frames (seconds)** (slider `0.01`–`2` s; default `0.5` s): Gives the model extra past context for pitch and timbre continuity. Higher values can improve stability and quality at the cost of extra compute per chunk; lower values reduce compute load.
-- **Boost Mode** (default OFF): Uses fused or device-chained inference graphs to lower **Conversion time** without disabling live **Pitch Adjustment** or **Input Pitch Shift**. Set **Formant Shift** before clicking **Start** because it is locked during conversion in Boost Mode, and turn Boost Mode off when you want to use **Index Rate** retrieval.
+- **Boost Mode** (default OFF): Uses fused inference graphs to lower **Conversion time** without disabling live **Pitch Adjustment** or **Input Pitch Shift**. Set **Formant Shift** before clicking **Start** because it is locked during conversion in Boost Mode, and turn Boost Mode off when you want to use **Index Rate** retrieval. On macOS (`[MLX]`), Boost Mode on pitch-enabled models requires selecting **FCPE** as the pitch estimator.
 
 ### RMVPE vs. FCPE Pitch Estimator
 
@@ -59,7 +59,7 @@ In the selected model's controls (changeable while stopped):
 
 ### Let Accelerator Caches Warm Up
 
-The first time you run a model on `[TensorRT-RTX]`, `[OpenVINO]`, or `[CoreML]`, startup takes longer while the runtime prepares optimized graphs for the selected device and chunk size. Those results are cached locally, so later launches with the same settings warm up faster.
+The first time you run a model on `[TensorRT-RTX]`, `[OpenVINO]`, or `[MLX]`, startup takes longer while the runtime prepares optimized graphs for the selected device and chunk size. Those results are cached locally, so later launches with the same settings warm up faster.
 
 Use **Auto-select** in **Inference Settings** after changing hardware or drivers to test available devices and pick a recommended chunk size.
 

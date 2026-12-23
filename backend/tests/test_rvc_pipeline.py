@@ -10,7 +10,7 @@ import pytest
 from onnx import TensorProto, helper
 
 from tests.conftest import MinimalRvcOnnxModels
-from vcclient.device.coreml_patch import calculate_target_feats_length
+from vcclient.device.rvc_trim_patch import calculate_rvc_trim_plan
 from vcclient.voice_changer import voice_changer_const
 from vcclient.voice_changer.data_types.slot_manager_data_types import RVCSlotInfo
 from vcclient.voice_changer.model_catalog import model_catalog_manager
@@ -358,7 +358,7 @@ def test_volume_sqrt_scaling_and_nonfinite_output_sanitization(
 def test_formant_shift_target_frames_and_unwarped_history(
     synthetic_rvc_modules: MinimalRvcOnnxModels,
 ) -> None:
-    assert calculate_target_feats_length(0.5, 0.34, max_formant_shift=MAX_FORMANT_SHIFT) == 88
+    assert calculate_rvc_trim_plan(0.5, 0.34, max_formant_shift=MAX_FORMANT_SHIFT).enc_frames == 88
     chunk = np.full(8000, 0.2, dtype=np.float32)
 
     for shift in (-3.0, 0.0, 3.0):
