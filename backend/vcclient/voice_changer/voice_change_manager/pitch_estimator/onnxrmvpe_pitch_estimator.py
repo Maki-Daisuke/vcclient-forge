@@ -138,7 +138,9 @@ class RMVPEOnnxPitchEstimator(PitchEstimator):
 
             runner = self._ort_runner
             if runner is None:
-                runner = OrtSingleOutputRunner()
+                runner = OrtSingleOutputRunner(
+                    device_index=(self.device.device_index if self.device is not None else 0)
+                )
                 self._ort_runner = runner
             raw_pitch = runner.run(
                 self.onnx_session,

@@ -1616,7 +1616,7 @@ class BoostFusedRunner:
 
 
 class BoostGpuChainRunner:
-    """Device-resident `OrtValue` chaining runner for `tensorrt_rtx`."""
+    """Device-resident `OrtValue` chaining runner with pre-bound GPU `IOBinding` for `tensorrt_rtx`."""
 
     def __init__(
         self,
@@ -1635,6 +1635,8 @@ class BoostGpuChainRunner:
         out_samples: int,
         is_f0: bool,
     ) -> None:
+        from .providers.cuda import get_cudart_memcpy_d2h
+
         self.embedder_session = embedder_session
         self.embedder_output_name = embedder_output_name
         self.onnx_session = rvc_session
@@ -1648,28 +1650,46 @@ class BoostGpuChainRunner:
         self.is_f0 = is_f0
         self._rvc_output_name = rvc_session.get_outputs()[0].name
         self._emb_input_name = embedder_session.get_inputs()[0].name
+        self._cuda_memcpy_d2h = get_cudart_memcpy_d2h()
 
         self._audio_buf = np.empty((1, convert_size), dtype=np.float32)
         self._p_len_buf = np.array([enc_frames], dtype=np.int64)
+        self._out_bufs = (
+            np.empty((out_samples,), dtype=np.float32),
+            np.empty((out_samples,), dtype=np.float32),
+        )
+        self._gpu_audio = ort.OrtValue.ortvalue_from_shape_and_type([1, convert_size], np.float32, "cuda", device_index)
         self._gpu_feats = ort.OrtValue.ortvalue_from_shape_and_type(
             [1, emb_out_frames, emb_channels],
             np.float32,
             "cuda",
             device_index,
         )
-        self._out_bufs = (
-            np.empty((out_samples,), dtype=np.float32),
-            np.empty((out_samples,), dtype=np.float32),
-        )
-        self._ov_out = (
-            ort.OrtValue.ortvalue_from_numpy(self._out_bufs[0]),
-            ort.OrtValue.ortvalue_from_numpy(self._out_bufs[1]),
-        )
+        self._gpu_p_len = ort.OrtValue.ortvalue_from_shape_and_type([1], np.int64, "cuda", device_index)
+        self._gpu_p_len.update_inplace(self._p_len_buf)
+        self._gpu_out = ort.OrtValue.ortvalue_from_shape_and_type([out_samples], np.float32, "cuda", device_index)
+
         self._io_emb = embedder_session.io_binding()
+        self._io_emb.bind_ortvalue_input(self._emb_input_name, self._gpu_audio)
         self._io_emb.bind_ortvalue_output(embedder_output_name, self._gpu_feats)
-        self._io_rvc = (rvc_session.io_binding(), rvc_session.io_binding())
-        self._io_rvc[0].bind_ortvalue_output(self._rvc_output_name, self._ov_out[0])
-        self._io_rvc[1].bind_ortvalue_output(self._rvc_output_name, self._ov_out[1])
+
+        self._io_rvc = rvc_session.io_binding()
+        self._io_rvc.bind_ortvalue_input("feats_50", self._gpu_feats)
+        self._io_rvc.bind_ortvalue_input("p_len", self._gpu_p_len)
+        self._pitch_buf: np.ndarray | None = None
+        self._pitchf_in_buf: np.ndarray | None = None
+        self._gpu_pitch: ort.OrtValue | None = None
+        self._gpu_pitchf: ort.OrtValue | None = None
+        if is_f0:
+            self._pitch_buf = np.empty((1, enc_frames), dtype=np.int64)
+            self._pitchf_in_buf = np.empty((1, enc_frames), dtype=np.float32)
+            self._gpu_pitch = ort.OrtValue.ortvalue_from_shape_and_type([1, enc_frames], np.int64, "cuda", device_index)
+            self._gpu_pitchf = ort.OrtValue.ortvalue_from_shape_and_type(
+                [1, enc_frames], np.float32, "cuda", device_index
+            )
+            self._io_rvc.bind_ortvalue_input("pitch", self._gpu_pitch)
+            self._io_rvc.bind_ortvalue_input("pitchf", self._gpu_pitchf)
+        self._io_rvc.bind_ortvalue_output(self._rvc_output_name, self._gpu_out)
         self._slot = 0
 
     def reset_buffers(self) -> None:
@@ -1681,23 +1701,44 @@ class BoostGpuChainRunner:
         else:
             np.copyto(self._audio_buf[0], audio_1d, casting="unsafe")
             audio_2d = self._audio_buf
-        self._io_emb.clear_binding_inputs()
-        self._io_emb.bind_cpu_input(self._emb_input_name, audio_2d)
+        self._gpu_audio.update_inplace(audio_2d)
         self.embedder_session.run_with_iobinding(self._io_emb)
 
     def run_rvc(self, pitch_coarse: np.ndarray | None, pitchf: np.ndarray | None) -> np.ndarray:
-        slot = self._slot
-        io = self._io_rvc[slot]
-        out_buf = self._out_bufs[slot]
-        io.clear_binding_inputs()
-        io.bind_ortvalue_input("feats_50", self._gpu_feats)
-        io.bind_cpu_input("p_len", self._p_len_buf)
         if self.is_f0:
-            assert pitch_coarse is not None and pitchf is not None
-            io.bind_cpu_input("pitch", pitch_coarse)
-            io.bind_cpu_input("pitchf", pitchf)
-        self.onnx_session.run_with_iobinding(io)
-        io.synchronize_outputs()
+            assert (
+                pitch_coarse is not None
+                and pitchf is not None
+                and self._gpu_pitch is not None
+                and self._gpu_pitchf is not None
+                and self._pitch_buf is not None
+                and self._pitchf_in_buf is not None
+            )
+            if (
+                pitch_coarse.dtype == np.int64
+                and pitch_coarse.flags.c_contiguous
+                and pitch_coarse.shape == (1, self.enc_frames)
+            ):
+                pc_in = pitch_coarse
+            else:
+                np.copyto(self._pitch_buf, pitch_coarse, casting="unsafe")
+                pc_in = self._pitch_buf
+            if pitchf.dtype == np.float32 and pitchf.flags.c_contiguous and pitchf.shape == (1, self.enc_frames):
+                pf_in = pitchf
+            else:
+                np.copyto(self._pitchf_in_buf, pitchf, casting="unsafe")
+                pf_in = self._pitchf_in_buf
+            self._gpu_pitch.update_inplace(pc_in)
+            self._gpu_pitchf.update_inplace(pf_in)
+
+        slot = self._slot
+        out_buf = self._out_bufs[slot]
+        self.onnx_session.run_with_iobinding(self._io_rvc)
+        self._io_rvc.synchronize_outputs()
+        if self._cuda_memcpy_d2h is not None:
+            self._cuda_memcpy_d2h(int(out_buf.ctypes.data), int(self._gpu_out.data_ptr()), int(out_buf.nbytes))
+        else:
+            np.copyto(out_buf, self._gpu_out.numpy())
         self._slot = slot ^ 1
         return out_buf
 

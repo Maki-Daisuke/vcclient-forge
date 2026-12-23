@@ -59,6 +59,7 @@ class RVCInferencerOnnxF0(RVCInferencer):
         self.inferencer_type_version = inferencer_type_version
         if self._ort_runner is not None:
             self._ort_runner.clear()
+            self._ort_runner = None
         return self
 
     def infer(
@@ -121,7 +122,9 @@ class RVCInferencerOnnxF0(RVCInferencer):
 
             runner = self._ort_runner
             if runner is None:
-                runner = OrtSingleOutputRunner()
+                runner = OrtSingleOutputRunner(
+                    device_index=(self.device.device_index if self.device is not None else 0)
+                )
                 self._ort_runner = runner
             raw_audio = runner.run(
                 self.onnx_session,

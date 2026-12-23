@@ -100,8 +100,38 @@ Measured through production `RVCPipeline(..., boost_mode=True)` on RTX 4090 (`P0
 | **`CUDA`** (`fused` + CG) | **noF0** (`SARASARA`) | `5.73 / 6.28` (u)<br>`5.85 / 6.22` (p) | **`4.20 / 4.53`** (u)<br>**`4.36 / 4.70`** (p) | `4.01 s` | `487.8 -> 252.6 MB` | `1,884 B` |
 
 - **Output stability**: All 6 runs returned finite waveforms with matching RMS (`TensorRT-RTX` FP32 vs FP16: `0.02333 vs 0.02337` on `F0+RMVPE`, `0.02349 vs 0.02353` on `F0+FCPE`, `0.03135 vs 0.03134` on `noF0`; `CUDA` FP32 vs FP16: `0.02266 vs 0.02215`, `0.02256 vs 0.02226`, `0.02927 vs 0.03051`).
-- **Remaining `TensorRT-RTX` session overhead**: On `F0+RMVPE`, `gpu_chain` stage medians totaled `emb=0.87 ms`, `f0=3.28 ms` (via `OrtSingleOutputRunner` host `IOBinding`), and `rvc2x=2.62 ms`, while isolated GPU `IOBinding` measured `RMVPE 2.14 ms` and FP16 `rvc2x 1.59 ms`—indicating ~`1.5–2 ms` of cross-session/host-IO overhead remaining as a follow-up target.
-- **Unverified scope**: Singing voices, additional speakers beyond `jvs003.wav`, listening tests for subtle FP16 timbre differences, and Turing GPUs (`RTX 20` / `GTX 16`) have not yet been evaluated.
+- **Remaining `TensorRT-RTX` session overhead (resolved via pre-bound GPU `OrtValue` `IOBinding`)**: Replacing host `IOBinding` (`clear_binding_inputs()` / `bind_cpu_input()`) with pre-bound `"cuda"` `OrtValue` inputs/outputs and `cudart` `cudaMemcpyDeviceToHost` inside `OrtSingleOutputRunner` and `BoostGpuChainRunner` eliminated ~`1.5–3.1 ms` of cross-session/host-IO overhead on RTX 4090 `P0`.
+
+### `TensorRT-RTX` Pre-Bound GPU `OrtValue` `IOBinding` & Monolithic Fusion Comparison (RTX 4090 `P0`)
+
+Comparison of the two optimization candidates on top of selective FP16 (`chunk_sec = 0.08`, `extra_frame_sec = 0.40`, `jvs003.wav`, `p50 / p95 ms`):
+
+| Candidate | `F0+RMVPE` (`u` / `p`) | `F0+FCPE` (`u` / `p`) | `noF0` (`u` / `p`) | Notes |
+| --- | --- | --- | --- | --- |
+| **1A: Pre-bound GPU `OrtValue` + `cudart` D2H** (3 shared sessions, **adopted**) | **`5.08 / 5.45`** (u)<br>**`5.34 / 5.73`** (p) | **`3.32 / 3.61`** (u)<br>**`3.65 / 4.01`** (p) | `2.52 / 2.75` (u)<br>`2.80 / 3.00` (p) | Prototype loop; reuses shared `Embedder` & `PitchEstimator` (`55 MB` `rvc2x`) |
+| **1B: Monolithic FP16 fused on `TensorRT-RTX`** (fixed GPU ptr + `192 B` D2D) | **`4.40 / 4.80`** (u)<br>**`4.95 / 5.26`** (p) | **`2.92 / 3.17`** (u)<br>**`3.13 / 3.32`** (p) | **`2.33 / 2.49`** (u)<br>**`2.64 / 2.90`** (p) | `436.2 MB` (`F0+RMVPE`), `4.88 s` build + `16.02 s` cold / `6.33 s` warm; single TRT-RTX node |
+
+- **Candidate 1B profiling and GPU pointer stability**:
+  - ORT profiling (`enable_profiling=True`) confirmed `0` CPU fallback nodes (`total_nodes=1`, single `NvTensorRTRTXExecutionProvider` node) across `F0+RMVPE` (both stock `STFT` and `Conv1D STFT`), `F0+FCPE`, and `noF0`.
+  - Earlier slow `1B` F0 numbers (`6.71 / 8.81 ms` on `F0+RMVPE`, `4.36 / 5.77 ms` on `F0+FCPE`) were caused by swapping `prev_pitchf`/`next_pitchf` GPU pointers per chunk via dual-`IOBinding` ping-pong (`+1.4–3.9 ms`). Keeping GPU buffer addresses fixed and copying `next_pitchf -> prev_pitchf` with a `192 B` `cudaMemcpyDeviceToDevice` removed that penalty.
+  - Candidate 1A remains the current production path because it reuses shared `Embedder` and `PitchEstimator` sessions and keeps derived RVC cache size small (`55 MB` `rvc2x` vs `436.2 MB` monolithic `F0+RMVPE` with `4.88 s` ONNX build + `16.02 s` cold / `6.33 s` warm). `misc/benchmark_trt_rtx_boost.py` enables direct 1A vs 1B comparison on lower-tier NVIDIA GPUs (such as RTX 3050).
+
+Final production `RVCPipeline` measurements after wiring pre-bound GPU `OrtValue` `IOBinding` + `cudart` D2H into `OrtSingleOutputRunner` and `BoostGpuChainRunner` (`jvs003.wav`, `chunk_sec = 0.08`, `extra_frame_sec = 0.40`, `crossfade_sec = 0.03`, `p50 / p95 ms`):
+
+| Mode & EP | Model | `unpaced` (`p50 / p95`) | `80 ms paced` (`p50 / p95`) | `rms` / `finite` | `tracemalloc` Peak | `gpu_chain` Stages (`p50`) |
+| --- | --- | ---: | ---: | --- | ---: | --- |
+| **`TensorRT-RTX` Standard** | `F0+RMVPE` (`amitaro`) | `9.10 / 10.52` | `9.46 / 16.29` | `0.02301` / `True` | `3,024 B` | — |
+| **`TensorRT-RTX` Standard** | `F0+FCPE` (`amitaro`) | `5.38 / 5.77` | `5.37 / 5.96` | `0.02312` / `True` | `2,280 B` | — |
+| **`TensorRT-RTX` Standard** | `noF0` (`SARASARA`) | `4.44 / 4.87` | `4.68 / 5.01` | `0.03138` / `True` | `2,106 B` | — |
+| **`TensorRT-RTX` Boost** (`gpu_chain`) | `F0+RMVPE` (`amitaro`) | **`4.97 / 5.19`** | **`5.39 / 6.09`** | `0.02337` / `True` | `2,145 B` | `emb=0.85, f0=2.39, rvc2x=1.69 ms` |
+| **`TensorRT-RTX` Boost** (`gpu_chain`) | `F0+FCPE` (`amitaro`) | **`3.19 / 3.47`** | **`3.87 / 4.41`** | `0.02353` / `True` | `2,232 B` | `emb=0.87, f0=0.65, rvc2x=1.71 ms` |
+| **`TensorRT-RTX` Boost** (`gpu_chain`) | `noF0` (`SARASARA`) | **`2.58 / 2.73`** | **`2.92 / 3.27`** | `0.03134` / `True` | `2,010 B` | `emb=0.85, rvc2x=1.60 ms` |
+| **`CUDA` Boost** (`fused` + CG) | `F0+RMVPE` (`amitaro`) | `7.45 / 8.11` | `7.85 / 8.41` | `0.02274` / `True` | `1,884 B` | — |
+| **`CUDA` Boost** (`fused` + CG) | `F0+FCPE` (`amitaro`) | `5.54 / 5.93` | `5.89 / 6.32` | `0.02199` / `True` | `1,825 B` | — |
+| **`CUDA` Boost** (`fused` + CG) | `noF0` (`SARASARA`) | `3.99 / 4.25` | `4.26 / 4.66` | `0.03312` / `True` | `1,777 B` | — |
+
+- **Fallback behavior**: If `"cuda"` `OrtValue` allocation is unavailable (such as when the plugin EP is loaded inside `onnxruntime-directml`), `OrtSingleOutputRunner` falls back to standard double-buffered host `IOBinding`.
+- **Unverified scope**: Singing voices, additional speakers beyond `jvs003.wav`, and Turing GPUs (`RTX 20` / `GTX 16`) have not yet been evaluated.
 
 ### Unmeasured Hardware Targets
 
@@ -122,7 +152,7 @@ Implemented in `backend/vcclient/device/rvc_boost.py` and wired into `RVCPipelin
 ### `TensorRT-RTX` (`tensorrt_rtx`) -> `BoostGpuChainRunner`
 
 - Selected by `should_use_boost_gpu_chain(device)` (`device.provider == "tensorrt_rtx"`).
-- Reuses shared `Embedder` and `PitchEstimator` sessions while keeping `Embedder` 50-fps outputs resident in a pre-allocated `"cuda"` `OrtValue`.
+- Reuses shared `Embedder` and `PitchEstimator` sessions while keeping `Embedder` 50-fps outputs resident in a pre-allocated `"cuda"` `OrtValue`. Both `BoostGpuChainRunner` and `OrtSingleOutputRunner` (for `NvTensorRTRTXExecutionProvider` sessions when the `"cuda"` allocator is available) pre-bind `"cuda"` `OrtValue` inputs/outputs once and copy outputs to double-buffered host arrays via `cudart` `cudaMemcpyDeviceToHost` (falling back cleanly to host `IOBinding` or `OrtValue.numpy()` when unavailable).
 - Builds a compact shape-specialized `rvc2x` graph (`_build_boost_rvc_2x_file`) that embeds `2x` feature upsampling, right-alignment or fixed formant warping (`FormantWarpSpec`), progressive context trimming (`RvcTrimPlan`), constant `sid = 0`, and a 1D `Reshape` output (`audio_out: float32[out_samples]`) so both 1D-output and 3D-output RVC exports share the same binding shape.
 - **Runtime `p_len` constraint on TensorRT-RTX**: Folding `p_len` into a constant initializer allows constant-folding of `sequence_mask` inside RVC TextEncoder's 4D relative Multi-Head Attention, which triggers a Myelin rank check (`MyelinCheckException: CHECK_GE(crds.size(), input_dims.size()) LHS: 3, RHS: 4`). `rvc2x` and non-CUDA fused graphs therefore retain `p_len` as a runtime `int64[1]` graph input (`cuda` Boost fused graphs bake `rvc_p_len` to eliminate `Memcpy` nodes and pass CUDA Graph capture cleanly).
 - Falls back to Standard Mode if either the `Embedder` or specialized `RVC` session falls off `NvTensorRTRTXExecutionProvider`.

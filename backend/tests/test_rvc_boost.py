@@ -1017,3 +1017,94 @@ def test_boost_fused_cuda_graph_end_to_end_pipeline_and_zero_alloc(
     finally:
         tracemalloc.stop()
     assert peak < 2048, f"Expected CUDA Graph steady-state peak < 2048 B, got {peak} B"
+
+
+@pytest.mark.skipif(
+    "CUDAExecutionProvider" not in ort.get_available_providers(),
+    reason="CUDAExecutionProvider not available for TensorRT-RTX GPU OrtValue chaining",
+)
+@pytest.mark.parametrize("is_f0", [True, False], ids=["f0_rmvpe", "nof0"])
+def test_boost_gpu_chain_tensorrt_rtx_end_to_end_and_zero_alloc(
+    synthetic_rvc_modules: MinimalRvcOnnxModels,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    is_f0: bool,
+) -> None:
+    import gc
+    import tracemalloc
+
+    from vcclient.device import is_tensorrt_rtx_available, reload_device_catalog
+    from vcclient.device.providers.tensorrt_rtx import TENSORRT_RTX_EP_NAME
+
+    if not is_tensorrt_rtx_available():
+        pytest.skip("TensorRT-RTX EP device not available")
+
+    monkeypatch.setattr(rvc_boost, "BoostOnnxCacheDir", tmp_path / "trt_chain_cache")
+    monkeypatch.setattr("vcclient.device.providers.tensorrt_rtx.TensorrtRtxCacheDir", tmp_path / "trt_rt_cache")
+    catalog = reload_device_catalog()
+    trt_dev = next((d for d in catalog if d.provider == "tensorrt_rtx"), None)
+    if trt_dev is None:
+        pytest.skip("No TensorRT-RTX device detected in device catalog")
+
+    rvc_path = _build_structured_rvc_for_boost(
+        tmp_path / f"trt_rvc_{'f0' if is_f0 else 'nof0'}.onnx", is_f0=is_f0, emb_channels=768
+    )
+    slot = RVCSlotInfo(
+        slot_index=0,
+        model_id="trt_chain_e2e",
+        voice_changer_type="RVC",
+        inferencer_type="onnxRVC" if is_f0 else "onnxRVCNono",
+        model_file=rvc_path,
+        is_f0=is_f0,
+        sample_rate=40000,
+        emb_channels=768,
+        chunk_sec=0.08,
+        pitch_estimator="rmvpe",
+        index_ratio=0.0,
+        formant_shift=0.0,
+    )
+    snap = [
+        SessionSnapshot(
+            model_id="trt_chain_e2e",
+            chunk_sec=0.08,
+            extra_frame_sec=0.40,
+            boost_mode=True,
+            noise_gate=-40.0,
+            pitch_shift=0,
+            index_ratio=0.0,
+            formant_shift=0.0,
+            pitch_estimator="rmvpe",
+        )
+    ]
+    pipe = RVCPipeline(slot, device=trt_dev.id, extra_frame_sec=0.40, snapshot_getter=lambda: snap[0])
+    assert pipe._boost_gpu_chain_runner is not None
+    assert TENSORRT_RTX_EP_NAME in pipe.get_pipeline_info().inferencer_info.onnx_providers
+
+    rng = np.random.default_rng(88)
+    active = [rng.uniform(0.05, 0.3, 1280).astype(np.float32) for _ in range(5)]
+    silent = [np.zeros(1280, dtype=np.float32) for _ in range(3)]
+    resumed = [rng.uniform(0.05, 0.3, 1280).astype(np.float32) for _ in range(3)]
+
+    for idx, ch in enumerate(active + silent + resumed):
+        if idx == 2:
+            snap[0] = snap[0].model_copy(update={"pitch_shift": 5})
+        out = pipe.run(ch, real_crossfade_sec=0.03)
+        assert np.all(np.isfinite(out))
+
+    pipe.reset_buffers()
+    assert pipe.pitchf_buffer is None or not np.any(pipe.pitchf_buffer)
+
+    steady_chunk = rng.uniform(0.05, 0.3, 1280).astype(np.float32)
+    for _ in range(4):
+        pipe.run(steady_chunk, real_crossfade_sec=0.03)
+
+    gc.disable()
+    tracemalloc.start()
+    try:
+        for _ in range(6):
+            pipe.run(steady_chunk, real_crossfade_sec=0.03)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+        gc.enable()
+    assert peak < 4096, f"Expected TRT-RTX Boost GPU-chain steady-state peak < 4096 B, got {peak} B"
