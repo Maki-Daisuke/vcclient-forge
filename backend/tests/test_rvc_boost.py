@@ -1385,6 +1385,63 @@ def test_boost_fused_bake_p_len_without_stft_rewrite(
 
 
 @pytest.mark.parametrize(
+    ("strides", "pads", "output_padding"),
+    [
+        ([10], [3, 3], None),
+        ([2], [1, 1], None),
+        ([4], [2, 2], [1]),
+    ],
+)
+def test_rewrite_1d_conv_transpose_to_2d_matches_ort_and_prunes_3d_weights(
+    strides: list[int],
+    pads: list[int],
+    output_padding: list[int] | None,
+) -> None:
+    from onnx import numpy_helper
+
+    rng = np.random.default_rng(123)
+    weight = rng.standard_normal((8, 4, 6)).astype(np.float32) * 0.2
+    bias = rng.standard_normal((4,)).astype(np.float32) * 0.1
+    attrs: dict[str, object] = {
+        "kernel_shape": [6],
+        "strides": strides,
+        "pads": pads,
+        "dilations": [1],
+        "group": 1,
+    }
+    if output_padding is not None:
+        attrs["output_padding"] = output_padding
+
+    graph = helper.make_graph(
+        [helper.make_node("ConvTranspose", ["x", "w", "b"], ["y"], name="/dec/ups.0/ConvTranspose", **attrs)],
+        "ct1d_test",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 8, 12])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4, None])],
+        initializer=[numpy_helper.from_array(weight, name="w"), numpy_helper.from_array(bias, name="b")],
+    )
+    model = helper.make_model(graph, ir_version=8, opset_imports=[helper.make_opsetid("", 17)])
+    onnx.checker.check_model(model)
+    ref_bytes = model.SerializeToString()
+
+    rewritten = rvc_boost.rewrite_1d_conv_transpose_to_2d(model.graph)
+    assert rewritten == 1
+    onnx.checker.check_model(model)
+    init_map = {init.name: init for init in model.graph.initializer}
+    assert "w" not in init_map
+    ct_node = next(n for n in model.graph.node if n.op_type == "ConvTranspose")
+    assert ct_node.name == "/dec/ups.0/ConvTranspose"
+    assert list(init_map[ct_node.input[1]].dims) == [8, 4, 6, 1]
+
+    # Calling again on an already-2D ConvTranspose is a no-op.
+    assert rvc_boost.rewrite_1d_conv_transpose_to_2d(model.graph) == 0
+
+    x = rng.standard_normal((1, 8, 12)).astype(np.float32)
+    ref_out = ort.InferenceSession(ref_bytes, providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
+    new_out = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
+    np.testing.assert_allclose(new_out, ref_out, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize(
     ("provider", "device_type", "ep_name", "is_f0", "pitch_estimator_type", "expected_rewrite_stft"),
     [
         ("openvino", "GPU", "OpenVINOExecutionProvider", False, None, False),
@@ -1474,6 +1531,7 @@ def test_try_build_boost_fused_runner_openvino_and_directml_enable_fp16_and_bake
     assert seen_keys[0]["fp16"] is True
     assert seen_keys[0]["bake_p_len"] is True
     assert seen_keys[0]["rewrite_stft"] is expected_rewrite_stft
+    assert seen_keys[0]["promote_ct2d"] is (provider == "openvino" and is_f0 and pitch_estimator_type == "rmvpe")
     assert seen_keys[0]["cuda_cg"] is False
     assert seen_keys[0]["ov_patch"] is (provider == "openvino")
     assert runner._has_p_len_input is False

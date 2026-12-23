@@ -8,7 +8,8 @@ formant warping, Mel quantization, and progressively trimmed RVC into one static
 - `cuda`: selective FP16, baked `rvc_p_len`, `STFT -> Conv1D` DFT rewrite, and `enable_cuda_graph=1`
   with dual `gpu_graph_id` ping-pong capture.
 - `openvino` GPU, `directml`: selective FP16 and baked `rvc_p_len` (plus `STFT -> Conv1D` rewrite for
-  `openvino` GPU `FCPE`) with double-buffered host `IOBinding`.
+  `openvino` GPU `FCPE` and 1D->2D `ConvTranspose` promotion for `openvino` GPU `RMVPE`) with
+  double-buffered host `IOBinding`.
 - `cpu`, `coreml`, `webgpu`, and CPU fallback: double-buffered host `IOBinding`.
 """
 
@@ -40,7 +41,7 @@ from .tensorrt_rtx_patch import _convert_rmvpe_resunet_to_fp16
 
 BoostOnnxCacheDir = Path(tempfile.gettempdir()) / "vcclient" / "boost_onnx_cache"
 BOOST_CACHE_MAX_ENTRIES = 2
-BOOST_RECIPE_VERSION = "v7"
+BOOST_RECIPE_VERSION = "v8"
 
 _RMVPE_HOP_SAMPLES = 160
 _RMVPE_BLOCK_FRAMES = 32
@@ -873,6 +874,97 @@ def rewrite_stft_nodes_to_conv1d(graph: onnx.GraphProto) -> int:
     return rewritten
 
 
+def rewrite_1d_conv_transpose_to_2d(graph: onnx.GraphProto) -> int:
+    """Promote 1D `ConvTranspose` nodes with 3D constant weights to equivalent 2D ops (`[N, C, L, 1]`).
+
+    OpenVINO's Intel GPU plugin drops graph-wide 4D blocked layout optimization (`aBcd16b`) when a
+    fused model also contains RMVPE's `GRU`, leaving 1D `ConvTranspose` nodes in 3D planar `abc`
+    format where oneDNN falls back to slow `ocl:ref:any` kernels. Explicit 2D promotion preserves
+    fast `jit:ir` deconvolution dispatch without changing model math.
+    """
+    init_map = {init.name: init for init in graph.initializer if init.name}
+    axis3_name = "__ct2d_axis3"
+    new_nodes: list[onnx.NodeProto] = []
+    new_inits: list[onnx.TensorProto] = []
+    rewritten = 0
+
+    for idx, node in enumerate(graph.node):
+        if node.op_type != "ConvTranspose" or len(node.input) < 2 or not node.output:
+            new_nodes.append(node)
+            continue
+        weight_init = init_map.get(node.input[1])
+        if weight_init is None or len(weight_init.dims) != 3:
+            new_nodes.append(node)
+            continue
+        if any(attr.name == "output_shape" for attr in node.attribute):
+            new_nodes.append(node)
+            continue
+
+        attrs: dict[str, Any] = {}
+        supported = True
+        for attr in node.attribute:
+            if attr.name in ("kernel_shape", "strides", "dilations"):
+                if len(attr.ints) != 1:
+                    supported = False
+                    break
+                attrs[attr.name] = [int(attr.ints[0]), 1]
+            elif attr.name == "pads":
+                if len(attr.ints) != 2:
+                    supported = False
+                    break
+                attrs[attr.name] = [int(attr.ints[0]), 0, int(attr.ints[1]), 0]
+            elif attr.name == "output_padding":
+                if len(attr.ints) != 1:
+                    supported = False
+                    break
+                attrs[attr.name] = [int(attr.ints[0]), 0]
+            elif attr.name == "group":
+                attrs[attr.name] = int(attr.i)
+            elif attr.name == "auto_pad":
+                attrs[attr.name] = attr.s.decode("utf-8")
+            else:
+                supported = False
+                break
+        if not supported:
+            new_nodes.append(node)
+            continue
+
+        weight_arr = numpy_helper.to_array(weight_init)
+        if weight_arr.ndim != 3:
+            new_nodes.append(node)
+            continue
+
+        weight_2d_name = f"{node.input[1]}__ct2d_{idx}"
+        new_inits.append(numpy_helper.from_array(weight_arr[:, :, :, np.newaxis], name=weight_2d_name))
+
+        in_2d = f"__ct2d_in_{idx}"
+        out_2d = f"__ct2d_out_{idx}"
+        base_name = node.name or f"conv_transpose_{idx}"
+        new_nodes.extend(
+            [
+                helper.make_node("Unsqueeze", [node.input[0], axis3_name], [in_2d], name=f"{base_name}_ct2d_unsq"),
+                helper.make_node(
+                    "ConvTranspose",
+                    [in_2d, weight_2d_name, *node.input[2:]],
+                    [out_2d],
+                    name=node.name,
+                    **attrs,
+                ),
+                helper.make_node("Squeeze", [out_2d, axis3_name], list(node.output), name=f"{base_name}_ct2d_sq"),
+            ]
+        )
+        rewritten += 1
+
+    if rewritten > 0:
+        if axis3_name not in init_map:
+            graph.initializer.append(helper.make_tensor(axis3_name, TensorProto.INT64, [1], [3]))
+        graph.initializer.extend(new_inits)
+        del graph.node[:]
+        graph.node.extend(new_nodes)
+        prune_dead_nodes(graph)
+    return rewritten
+
+
 def _load_trimmed_rvc_model(
     rvc_path: Path,
     trim_plan: RvcTrimPlan,
@@ -913,6 +1005,7 @@ def _build_boost_fused_file(
     apply_fp16_patch: bool = False,
     bake_p_len: bool = False,
     rewrite_stft: bool = False,
+    promote_conv_transpose_2d: bool = False,
 ) -> tuple[int, int]:
     """Build a single static-shape fused ONNX model at `out_path`.
 
@@ -924,6 +1017,11 @@ def _build_boost_fused_file(
     if loaded_rvc is None:
         raise ValueError(f"Model {rvc_path.name} is not compatible with Boost Mode graph fusion.")
     rvc_model, rvc_probe_source = loaded_rvc
+
+    if promote_conv_transpose_2d:
+        n_ct2d = rewrite_1d_conv_transpose_to_2d(rvc_model.graph)
+        if n_ct2d > 0:
+            logger.info("Promoted %d RVC 1D ConvTranspose node(s) to 2D for OpenVINO GPU.", n_ct2d)
 
     if apply_fp16_patch:
         rvc_model, n_rvc_fp16 = convert_rvc_to_selective_fp16(rvc_model)
@@ -1634,6 +1732,7 @@ def try_build_boost_fused_runner(
     apply_cuda_cg = device.provider == "cuda"
     bake_p_len = device.provider in ("cuda", "openvino", "directml")
     rewrite_stft = apply_cuda_cg or (apply_ov and is_f0 and pitch_estimator_type == "fcpe")
+    promote_conv_transpose_2d = apply_ov and is_f0 and pitch_estimator_type == "rmvpe"
     apply_fp16 = device.provider in ("cuda", "tensorrt_rtx", "openvino", "directml")
     formant_key = round(float(formant_shift), 4) if (is_f0 and abs(formant_shift) >= 1e-6) else 0.0
     key_payload: dict[str, Any] = {
@@ -1660,6 +1759,7 @@ def try_build_boost_fused_runner(
         "cuda_cg": apply_cuda_cg,
         "bake_p_len": bake_p_len,
         "rewrite_stft": rewrite_stft,
+        "promote_ct2d": promote_conv_transpose_2d,
         "fp16": apply_fp16,
     }
 
@@ -1685,6 +1785,7 @@ def try_build_boost_fused_runner(
             apply_fp16_patch=apply_fp16,
             bake_p_len=bake_p_len,
             rewrite_stft=rewrite_stft,
+            promote_conv_transpose_2d=promote_conv_transpose_2d,
         )
         build_meta["up_frames"] = up_frames
         build_meta["out_samples"] = out_samples
@@ -1772,6 +1873,7 @@ __all__ = [
     "prefix_graph",
     "prune_dead_nodes",
     "resolve_or_build_cached_onnx",
+    "rewrite_1d_conv_transpose_to_2d",
     "rewrite_fcpe_splits_to_slices",
     "rewrite_stft_nodes_to_conv1d",
     "try_build_boost_fused_runner",
