@@ -19,9 +19,6 @@ CLIENT_AUDIO_SAMPLE_RATE = 48000
 OpenVinoCacheDir = Path(tempfile.gettempdir()) / "vcclient" / "openvino_cache"
 OpenVinoCacheDir.mkdir(parents=True, exist_ok=True)
 
-CoreMLCacheDir = Path(tempfile.gettempdir()) / "vcclient" / "coreml_cache"
-CoreMLCacheDir.mkdir(parents=True, exist_ok=True)
-
 VoiceChangerInputMode: TypeAlias = Literal["server", "client"]
 AudioDeviceType: TypeAlias = Literal["audioinput", "audiooutput"]
 

@@ -222,8 +222,14 @@ export class NativeSession {
     return this.sessionState?.status === 'starting';
   }
 
-  get boostModeSupported() {
-    return this.catalog.boostModeSupported;
+  get boostModeRequiresFcpe(): boolean {
+    const modelSettings = this.modelSettings;
+    return (
+      this.catalog.isMacBackend
+      && this.currentModel?.status === 'ready'
+      && modelSettings?.supportsPitch === true
+      && modelSettings.pitchEstimator !== 'fcpe'
+    );
   }
 
   get settings(): ConfigurationSnapshot | null {
@@ -238,7 +244,7 @@ export class NativeSession {
       ...(this.active !== true ? this.stagedConfiguration : {}),
       ...this.draft,
     };
-    return this.catalog.isMacBackend && !sessionSnap ? { ...merged, boostMode: false } : merged;
+    return this.boostModeRequiresFcpe && !sessionSnap ? { ...merged, boostMode: false } : merged;
   }
 
   get currentModelId() {
@@ -694,6 +700,9 @@ export class NativeSession {
     if (!this.canConfigure || !this.settings?.inputMode || model?.status !== 'ready'
       || !model.settings?.supportsPitch || !this.modelSettings?.pitchEstimator || this.modelSettings.pitchEstimator === value) return;
     this.stageModel(model.id, { pitchEstimator: value });
+    if (this.catalog.isMacBackend && value !== 'fcpe') {
+      this.edit({ boostMode: false }, true);
+    }
   }
 
   selectModel(id: string) {
@@ -853,7 +862,7 @@ export class NativeSession {
   }
 
   setBoostMode(enabled: boolean) {
-    if (!this.boostModeSupported || !this.canConfigure || !this.settings?.inputMode || this.settings.boostMode === enabled) return;
+    if (this.boostModeRequiresFcpe || !this.canConfigure || !this.settings?.inputMode || this.settings.boostMode === enabled) return;
     this.edit({ boostMode: enabled }, true);
   }
 
@@ -1181,7 +1190,8 @@ export class NativeSession {
         }
 
         this.warmingUp = true;
-        if (this.catalog.isMacBackend) {
+        const forceDisableBoost = this.boostModeRequiresFcpe;
+        if (forceDisableBoost) {
           if (this.catalog.settings?.boostMode === true) {
             this.stagedConfiguration = { ...this.stagedConfiguration, boostMode: false };
           } else if (this.stagedConfiguration.boostMode !== undefined) {
@@ -1199,7 +1209,7 @@ export class NativeSession {
           base,
           this.currentModelId,
           model.settings,
-          this.catalog.isMacBackend ? { boostMode: false } : {},
+          forceDisableBoost ? { boostMode: false } : {},
           this.recordingArmed,
         );
 

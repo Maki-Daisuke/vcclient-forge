@@ -19,6 +19,7 @@ _HIGHER_OR_EQUAL_PRIORITIES = (
 )
 _TIMER_RESOLUTION_MS = 1
 _MMCSS_TASK_NAME = "Pro Audio"
+_MACOS_QOS_CLASS_USER_INTERACTIVE = 0x21
 
 
 class _ProcessPowerThrottlingState(ctypes.Structure):
@@ -122,7 +123,46 @@ def set_above_normal_priority() -> bool:
 
 @contextmanager
 def realtime_audio_thread() -> Iterator[None]:
-    """Raise current thread to MMCSS 'Pro Audio' and 1 ms timer resolution on Windows."""
+    """Raise current thread to real-time scheduling QoS ('Pro Audio' MMCSS on Windows, User-Interactive QoS on macOS)."""
+    if sys.platform == "darwin":
+        libsystem = None
+        prev_qos: tuple[int, int] | None = None
+        try:
+            libsystem = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+            libsystem.pthread_self.argtypes = []
+            libsystem.pthread_self.restype = ctypes.c_void_p
+            libsystem.pthread_get_qos_class_np.argtypes = [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_uint),
+                ctypes.POINTER(ctypes.c_int),
+            ]
+            libsystem.pthread_get_qos_class_np.restype = ctypes.c_int
+            libsystem.pthread_set_qos_class_self_np.argtypes = [ctypes.c_uint, ctypes.c_int]
+            libsystem.pthread_set_qos_class_self_np.restype = ctypes.c_int
+
+            qos_val = ctypes.c_uint(0)
+            rel_val = ctypes.c_int(0)
+            if (
+                libsystem.pthread_get_qos_class_np(
+                    libsystem.pthread_self(), ctypes.byref(qos_val), ctypes.byref(rel_val)
+                )
+                == 0
+                and qos_val.value != 0
+            ):
+                prev_qos = (int(qos_val.value), int(rel_val.value))
+            libsystem.pthread_set_qos_class_self_np(_MACOS_QOS_CLASS_USER_INTERACTIVE, 0)
+        except (AttributeError, OSError) as exc:
+            logger.debug("Failed to set macOS thread QoS class: %s", exc)
+        try:
+            yield
+        finally:
+            if libsystem is not None and prev_qos is not None:
+                try:
+                    libsystem.pthread_set_qos_class_self_np(prev_qos[0], prev_qos[1])
+                except (AttributeError, OSError) as exc:
+                    logger.debug("Failed to restore macOS thread QoS class: %s", exc)
+        return
+
     if sys.platform != "win32":
         yield
         return

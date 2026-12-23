@@ -61,7 +61,7 @@ Expand **Audio Devices** in the right-hand controls column:
 
 Click **Start** on the left side of the conversion panel and speak into your microphone.
 
-- During the first start with a model (especially on `[TensorRT-RTX]`, `[OpenVINO]`, or `[CoreML]`), Forge warms up the pipeline and status displays **Warming up…**. This can take longer the first time.
+- During the first start with a model (especially on `[TensorRT-RTX]`, `[OpenVINO]`, or `[MLX]`), Forge warms up the pipeline and status displays **Warming up…**. This can take longer the first time.
 - Compiled results are cached locally, so subsequent starts with the same model and settings warm up faster.
 - Watch the **Input Volume** and **Output Volume** meters to confirm audio is flowing.
 

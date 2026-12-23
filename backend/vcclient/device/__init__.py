@@ -1,13 +1,9 @@
 from __future__ import annotations
 
 from . import providers
-from .coreml_patch import (
-    COREML_CONV_MEMORY_LIMIT,
-    calculate_target_feats_length,
-    patch_rvc_model_for_coreml,
-)
 from .data_types import DeviceConfig
 from .device_manager import (
+    find_mlx_ep_device,
     find_openvino_ep_device,
     find_tensorrt_rtx_ep_device,
     find_webgpu_ep_device,
@@ -16,6 +12,7 @@ from .device_manager import (
     get_device_catalog,
     is_cuda_available,
     is_directml_available,
+    is_mlx_available,
     is_openvino_available,
     is_tensorrt_rtx_available,
     is_webgpu_available,
@@ -71,7 +68,6 @@ __all__ = [
     "CPU_EMBEDDER_QUANT_VERSION",
     "BoostFusedRunner",
     "BoostOnnxCacheDir",
-    "COREML_CONV_MEMORY_LIMIT",
     "CpuOnnxCacheDir",
     "DeviceConfig",
     "FALLBACK_CHUNK_SEC",
@@ -80,11 +76,11 @@ __all__ = [
     "PROBE_CHUNK_SEC",
     "RvcTrimPlan",
     "calculate_rvc_trim_plan",
-    "calculate_target_feats_length",
     "compute_rmvpe_window_spec",
     "convert_embedder_to_selective_fp16",
     "convert_fcpe_to_selective_fp16",
     "convert_rvc_to_selective_fp16",
+    "find_mlx_ep_device",
     "find_openvino_ep_device",
     "find_tensorrt_rtx_ep_device",
     "find_webgpu_ep_device",
@@ -93,13 +89,13 @@ __all__ = [
     "get_device_catalog",
     "is_cuda_available",
     "is_directml_available",
+    "is_mlx_available",
     "is_openvino_available",
     "is_tensorrt_rtx_available",
     "is_webgpu_available",
     "measure_recommended_chunk_sec_for_device",
     "patch_rmvpe_model_for_openvino",
     "patch_rmvpe_model_for_tensorrt_rtx",
-    "patch_rvc_model_for_coreml",
     "patch_rvc_model_for_openvino",
     "patch_rvc_model_for_progressive_trim",
     "providers",

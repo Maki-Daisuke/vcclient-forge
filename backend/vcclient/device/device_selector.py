@@ -56,7 +56,7 @@ def _initial_device_candidates(devices: list[DeviceConfig]) -> list[DeviceConfig
             return (0, 0, -device.device_index)
         if device.provider == "cuda" and device.device_type == "GPU":
             return (1, 0, -device.device_index)
-        if device.provider == "coreml" and device.metadata.get("compute_units") == "ALL":
+        if device.provider == "mlx" and device.device_type == "GPU":
             return (2, 0, -device.device_index)
         if device.provider in gpu_rank and device.device_type == "GPU":
             index = -device.device_index
@@ -78,7 +78,7 @@ def _verify_device_sessions(pipeline: RVCPipeline, device: DeviceConfig) -> None
         "cpu": "CPUExecutionProvider",
         "cuda": "CUDAExecutionProvider",
         "tensorrt_rtx": "NvTensorRTRTXExecutionProvider",
-        "coreml": "CoreMLExecutionProvider",
+        "mlx": "MLXExecutionProvider",
         "openvino": "OpenVINOExecutionProvider",
         "directml": "DmlExecutionProvider",
         "webgpu": "WebGpuExecutionProvider",

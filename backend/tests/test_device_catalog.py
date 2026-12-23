@@ -284,3 +284,49 @@ def test_catalog_windows_directml_gating(
         assert catalog[1].metadata == {"discrete": True}
     else:
         detect_dml.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("mlx_available", "expected_canonical_ids"),
+    [
+        (False, ["cpu"]),
+        (True, ["cpu", "mlx:0"]),
+    ],
+    ids=["mlx_unavailable", "mlx_available"],
+)
+def test_catalog_macos_mlx_gating(
+    monkeypatch: pytest.MonkeyPatch,
+    mlx_available: bool,
+    expected_canonical_ids: list[str],
+) -> None:
+    """Verify macOS catalog skips MLX detection when MLXExecutionProvider / Metal is unavailable."""
+    monkeypatch.setattr(dm_module, "_device_catalog", list(dm_module._device_catalog))
+    mock_mlx_dev = DeviceConfig(
+        id=0,
+        canonical_id="mlx:0",
+        provider="mlx",
+        device_index=0,
+        device_type="GPU",
+        name="[MLX] Apple M2",
+    )
+    detect_mlx = MagicMock(return_value=[mock_mlx_dev])
+
+    with (
+        patch("vcclient.device.device_manager.is_tensorrt_rtx_available", return_value=False),
+        patch("vcclient.device.device_manager.is_cuda_available", return_value=False),
+        patch("platform.system", return_value="Darwin"),
+        patch("vcclient.device.device_manager.is_mlx_available", return_value=mlx_available),
+        patch("vcclient.device.providers.mlx.detect_mlx_devices", detect_mlx),
+        patch("vcclient.device.device_manager.is_openvino_available", return_value=False),
+        patch("vcclient.device.device_manager.is_webgpu_available", return_value=False),
+    ):
+        catalog = reload_device_catalog()
+
+    assert [d.canonical_id for d in catalog] == expected_canonical_ids
+    if mlx_available:
+        detect_mlx.assert_called_once()
+        assert catalog[1].id == 1
+        assert catalog[1].provider == "mlx"
+        assert catalog[1].name == "[MLX] Apple M2"
+    else:
+        detect_mlx.assert_not_called()

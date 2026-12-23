@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 
 from tests.conftest import MinimalRvcOnnxModels
-from vcclient.device.coreml_patch import calculate_target_feats_length
+from vcclient.device.rvc_trim_patch import calculate_rvc_trim_plan
 from vcclient.voice_changer import model_catalog
 from vcclient.voice_changer.configuration_manager.configuration_manager import ConfigurationManager
 from vcclient.voice_changer.data_types.slot_manager_data_types import RVCSlotInfo
@@ -72,7 +72,7 @@ def test_rebuilds_when_inference_frame_count_changes(
     fourth_pipeline = vc.vc_pipeline
     assert fourth_pipeline is not None and fourth_pipeline is not third_pipeline
     assert fourth_pipeline.target_frames == 88
-    assert calculate_target_feats_length(0.5, 0.34, max_formant_shift=0.0) == 88
+    assert calculate_rvc_trim_plan(0.5, 0.34, max_formant_shift=0.0).enc_frames == 88
 
     # Same enc_frames (56) with different dec_frames must still trigger a rebuild.
     slot.chunk_sec = 0.08

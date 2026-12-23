@@ -58,7 +58,7 @@ export class ModelCatalogState {
     if (
       this.computeDeviceState.status === 'ready'
       && this.computeDeviceState.devices.some(
-        device => device.provider === 'coreml' || /^\[CoreML\]/i.test(device.name),
+        device => device.provider === 'mlx' || /^\[MLX\]/i.test(device.name),
       )
     ) {
       return true;
@@ -69,17 +69,6 @@ export class ModelCatalogState {
         /^core audio$/i.test(device.host),
       )
     );
-  }
-
-  get boostModeSupported(): boolean {
-    if (this.computeDeviceState.status === 'loading' || this.isMacBackend) return false;
-    const cpuOnlyOrError =
-      this.computeDeviceState.status !== 'ready'
-      || this.computeDeviceState.devices.every(
-        device => device.provider === 'cpu' || device.name.trim().toUpperCase() === 'CPU',
-      );
-    if (cpuOnlyOrError && this.deviceState.status === 'loading') return false;
-    return true;
   }
 
   applyConfiguration(configuration: ConfirmedConfiguration) {

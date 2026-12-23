@@ -69,7 +69,7 @@ To unlock per-accelerator optimizations (such as EP-specific mixed precision, st
 Tier 2 sits directly in front of each EP's own compiled binary cache:
 
 1. **Tier 2 (Derived ONNX Graph Cache)**: Materializes EP-prepared ONNX graphs (e.g., OpenVINO 4D `Resize` patches, RMVPE static `Shape` folding, CoreML static input shapes, or future per-EP `AutoCast` FP16 transforms for EPs such as TensorRT-RTX / DirectML).
-2. **Tier 2b (Existing Native EP Caches)**: `openvino_cache`, `coreml_cache`, and `tensorrt_rtx_cache` continue caching backend-compiled kernels and engines produced by the EP.
+2. **Tier 2b (Existing Native & Derived EP Caches)**: `openvino_cache`, `mlx_cache`, and `tensorrt_rtx_cache` cache EP-prepared graphs and backend-compiled kernels/engines.
 
 Passing a **cached `.onnx` file path** to `onnxruntime.InferenceSession` instead of serialized in-memory `bytes` also avoids holding duplicate `110–380 MB` model buffers in Python memory during session initialization and integrates more cleanly with EP cache keys.
 
@@ -80,13 +80,13 @@ Passing a **cached `.onnx` file path** to `onnxruntime.InferenceSession` instead
 An execution provider name alone (`DeviceConfig.provider`) is insufficient as a cache key because different hardware targets under the same EP have distinct operator limits, graph-patch rules, and precision behavior:
 
 - **OpenVINO**: Targets distinct silicon classes (`GPU.0` integrated GPU vs. discrete Intel Arc GPU vs. `NPU` vs. `CPU`). For example, RVC synthesis falls back from `NPU` to `CPU`, while GPU execution requires the 4D `Resize` patch (`openvino_patch.py`).
-- **CoreML**: Distinguishes `MLComputeUnits` (`ALL` vs. `CPU_AND_GPU`) and `ModelFormat` (`MLProgram` vs. `NeuralNetwork`).
+- **MLX**: Caches selective-FP16 and `STFT -> Conv1D` Standard Mode graphs (`embedder`, `fcpe`, `rmvpe`, `rvc`) in `mlx_cache` (`MlxCacheDir`).
 - **TensorRT-RTX / CUDA / DirectML / WebGPU**: Devices on the same system can have different architectures (`target_architecture`), VRAM limits, or driver behavior, and TensorRT-RTX builds architecture-specific strongly typed plans.
 
 The proposed content-addressed cache key combines the following components:
 
 1. **`source_model_sha256`**: SHA-256 digest of the canonical `.onnx` file. A digest may be recorded at import time, but runtime lookup should verify a `(file_size, mtime_ns)` fast path and recompute SHA-256 on miss or file change so manually replaced models, legacy catalogs, and `modules/*.onnx` remain consistent.
-2. **`provider`**: `DeviceConfig.provider` (`openvino`, `coreml`, `tensorrt_rtx`, `directml`, `webgpu`, `cuda`, `cpu`).
+2. **`provider`**: `DeviceConfig.provider` (`openvino`, `mlx`, `tensorrt_rtx`, `directml`, `webgpu`, `cuda`, `cpu`).
 3. **`device_identity`**: Hardware-qualified target extracted from `DeviceConfig`: `device_type` (`GPU` / `NPU` / `CPU`), provider target metadata (`metadata["ov_device"]`, `metadata["compute_units"]`, `metadata["target_architecture"]`), and normalized physical device name (`DeviceConfig.name` and adapter vendor/device IDs when exposed).
 4. **`model_role_and_shape`**: `patch_type` (`rvc`, `embedder`, `rmvpe`, `fcpe`) plus any shape-specialization parameters (`target_frames`, `upsample_rate`, or `"dynamic"`).
 5. **`recipe_version`**: Explicit Forge graph-transformation version plus relevant library versions (`onnxscript` / `onnxruntime` / EP plugin version) so Forge or runtime upgrades automatically invalidate incompatible cached `.onnx` artifacts.

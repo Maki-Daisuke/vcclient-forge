@@ -17,7 +17,7 @@ tags:
 # Modern Client Hardware Acceleration: AVX-512, NPUs, Execution Providers, and Standard Two-Tier Distribution
 
 > **Implementation Status Notice**:
-> The layered platform baselines, hardware catalog (`DeviceManager`), and Two-Tier Standard & NVIDIA distribution architecture described in this document are implemented in VCClient Forge. Catalog discovery enumerates providers and devices without executing a CUDA test graph (explicit warmup verification runs in `POST /api/devices/compute/auto-select`). Real-time inference has been empirically verified across physical hardware including Windows NVIDIA TensorRT-RTX and CUDA, Windows Intel Arc GPU (via OpenVINO GPU EP with in-memory 4D ONNX patching), Windows AMD Radeon (via DirectML), and macOS Apple Silicon (M2 via CoreML on ANE and GPU).
+> The layered platform baselines, hardware catalog (`DeviceManager`), and Two-Tier Standard & NVIDIA distribution architecture described in this document are implemented in VCClient Forge. Catalog discovery enumerates providers and devices without executing a CUDA test graph (explicit warmup verification runs in `POST /api/devices/compute/auto-select`). Real-time inference has been empirically verified across physical hardware including Windows NVIDIA TensorRT-RTX and CUDA, Windows Intel Arc GPU (via OpenVINO GPU EP with in-memory 4D ONNX patching), Windows AMD Radeon (via DirectML), and macOS Apple Silicon (M2 via `MLXExecutionProvider` over Metal, replacing the retired CoreML EP).
 
 > **CUDA 13 & NVIDIA edition:** The `nvidia` edition (named `cuda` prior to `v2.0.78-forge.0.5.0`) resolves CUDA 13 packages and `onnxruntime-ep-nv-tensorrt-rtx-cu13` across Windows x64, Linux x64, and Linux ARM64. The supported NVIDIA GPU baseline is Turing or newer with a CUDA 13-compatible driver (`R580+`), with RTX 30 series (Ampere) and newer preferring `NvTensorRTRTXExecutionProvider` and Turing (`RTX 20` / `GTX 16`) using `CUDAExecutionProvider`. Windows users with older DirectX 12-compatible GPUs can use the `standard` edition's DirectML provider; performance depends on the device and model. Linux has no DirectML fallback (experimental WebGPU over Vulkan is bundled instead). Previously recorded hardware validation does not establish validation of this CUDA 13 configuration on every platform.
 
@@ -36,7 +36,7 @@ Through micro-benchmarks on modern x86/ARM hardware and architectural evaluation
    - `WebGpuExecutionProvider` (Linux Vulkan): Standalone plugin package (`onnxruntime-ep-webgpu`) providing experimental Vulkan acceleration on Linux x64 and ARM64.
 4. **Target Distribution Architecture: Pragmatic Layered Editions**:
    Rather than maintaining fragmented platform editions, Forge's packaging establishes a consolidated two-tier layout:
-   - **Standard Edition (`--edition standard`)**: Bundles platform baselines (`onnxruntime-directml` + `onnxruntime-ep-openvino` on Windows x64; `onnxruntime` + OpenVINO + WebGPU plugins on Linux x64; `onnxruntime` + WebGPU plugin on Linux ARM64; `onnxruntime` CoreML on macOS ARM64).
+   - **Standard Edition (`--edition standard`)**: Bundles platform baselines (`onnxruntime-directml` + `onnxruntime-ep-openvino` on Windows x64; `onnxruntime` + OpenVINO + WebGPU plugins on Linux x64; `onnxruntime` + WebGPU plugin on Linux ARM64; `onnxruntime` + `onnxruntime-ep-mlx` plugin on macOS ARM64, macOS 14+).
    - **NVIDIA Edition (`--edition nvidia`)**: Bundles CUDA 13 `onnxruntime-gpu`, `onnxruntime-ep-nv-tensorrt-rtx-cu13`, and `onnxruntime-ep-openvino` on Windows x64 (plus `onnxruntime-ep-webgpu` on Linux x64, and CUDA 13 + TensorRT-RTX + WebGPU on Linux ARM64 including NVIDIA DGX Spark / GB10), respecting PyPI wheel coexistence boundaries.
 
 ---
@@ -383,6 +383,14 @@ flowchart TD
 2. **Tier 2 (Robust Fallback: $> 16,384$ output samples)**:
    For oversized chunks (e.g., 0.5–1.0s), the runtime uses the dynamic `NeuralNetwork` format. A static-shape patch failure also falls back to this format. Provider partitioning and runtime failures can still occur.
 
+#### 2.4.5 Migration from `CoreMLExecutionProvider` to `MLXExecutionProvider` (macOS 14+ ARM64)
+
+Follow-up benchmarking on Apple M2 (macOS 15.6, ORT `1.32.0`, `onnxruntime-ep-mlx 0.31.2`) led Forge to retire `CoreMLExecutionProvider` (`coreml.py` / `coreml_patch.py`) in favor of `MLXExecutionProvider` (`mlx.py`):
+
+- **Elimination of `MLProgram` compilation stalls and `16,384`-sample ceiling**: Under CoreML `MLProgram`, `ContentVec` alone required `108.3 s` cold compile and `28.8 s` warm reload per process launch (`2.28 GB` `.mlmodelc` cache), and `chunk_sec >= 0.35 s` fell back to `NeuralNetwork` (`244.7 ms`). Under `MLXExecutionProvider` with selective FP16 and `STFT -> Conv1D` rewrites (`MlxCacheDir`), `ContentVec` runs in `10.54 ms` (`init = 245 ms`, warm Metal shader compile `104 ms`), `FCPE` in `3.77 ms`, `RMVPE` in `20.84 ms`, and `RVC` in `37.92 ms` at `0.21 s` or `60.83 ms` at `0.50 s` with `0` CPU fallback nodes.
+- **Paced real-time Boost Mode headroom**: Under real-time `210 ms`-paced bursts, CoreML Boost (`F0 + FCPE`) degraded to `91.12 / 99.95 ms` (`p50 / p95`), whereas MLX Boost (`F0 + FCPE`, `ep.mlx.wired_limit_bytes = 2 GiB`, `QOS_CLASS_USER_INTERACTIVE`) runs in `44.68 / 45.19 ms` unpaced and `75.52 / 79.30 ms` at `210 ms` pacing.
+- **Tradeoffs and runtime constraints**: Requires macOS 14 (Sonoma) or newer on Apple Silicon (`desktop/build/darwin/Taskfile.yml` sets `MACOSX_DEPLOYMENT_TARGET=14.0`), adds the `onnxruntime-ep-mlx` plugin wheel (`~44.1 MiB` compressed / `~166.7 MiB` uncompressed), and routes MLX session `Run()` calls through a single persistent `mlx-execution-worker` thread (`MlxInferenceSession`) to satisfy `onnxruntime-ep-mlx`'s per-session OS thread-affinity check (also verifying `MTLCreateSystemDefaultDevice()` so headless/sandboxed environments without Metal fall back to CPU).
+
 ---
 
 ## 3. DirectML Device Enumeration Mechanics
@@ -417,12 +425,12 @@ These mechanisms introduce maintenance fragmentation, slow down startup, and fai
 
 ### 4.2 Target Strategy & Current Implementation: In-Band, Framework-Native Detection
 
-The `vcclient.device.providers` modules (`tensorrt_rtx.py`, `cuda.py`, `openvino.py`, `directml.py`, `coreml.py`, `webgpu.py`) use ONNX Runtime provider enumeration where available and retain platform-specific native/subprocess queries for device discovery or metadata:
+The `vcclient.device.providers` modules (`tensorrt_rtx.py`, `cuda.py`, `openvino.py`, `directml.py`, `mlx.py`, `webgpu.py`) use ONNX Runtime provider enumeration where available and retain platform-specific native/subprocess queries for device discovery or metadata:
 
-1. **Provider & Device Enumeration via `ort.get_ep_devices()` (Implemented for TensorRT-RTX, OpenVINO, DirectML, and WebGPU)**:
-   - TensorRT-RTX (`tensorrt_rtx.py`), OpenVINO (`openvino.py`), DirectML (`directml.py`), and Linux WebGPU (`webgpu.py`, paired with direct `libvulkan.so.1` adapter inspection via `ctypes`) query `ort.get_ep_devices()` to enumerate accelerator devices natively via ONNX Runtime; DirectML falls back to PowerShell CIM (`Win32_VideoController`) only if `get_ep_devices()` returns no adapters. Legacy Linux `lspci` probing has been removed.
+1. **Provider & Device Enumeration via `ort.get_ep_devices()` (Implemented for TensorRT-RTX, OpenVINO, DirectML, MLX, and WebGPU)**:
+   - TensorRT-RTX (`tensorrt_rtx.py`), OpenVINO (`openvino.py`), DirectML (`directml.py`), macOS MLX (`mlx.py`, gated by `MTLCreateSystemDefaultDevice()` via `ctypes` and enriched with `system_profiler` display metadata), and Linux WebGPU (`webgpu.py`, paired with direct `libvulkan.so.1` adapter inspection via `ctypes`) query `ort.get_ep_devices()` to enumerate accelerator devices natively via ONNX Runtime; DirectML falls back to PowerShell CIM (`Win32_VideoController`) only if `get_ep_devices()` returns no adapters. Legacy Linux `lspci` probing has been removed.
 2. **CUDA Provider & Device Discovery (Implemented in `cuda.py`)**:
-   - CUDA availability is checked through ONNX Runtime's provider and EP-device lists. GPU discovery uses `ort.get_ep_devices()` when available and falls back to `nvidia-smi`; macOS CoreML discovery uses `system_profiler`. Catalog discovery does not execute a test graph and therefore does not establish that CUDA inference will run successfully without fallback.
+   - CUDA availability is checked through ONNX Runtime's provider and EP-device lists. GPU discovery uses `ort.get_ep_devices()` when available and falls back to `nvidia-smi`. Catalog discovery does not execute a test graph and therefore does not establish that CUDA inference will run successfully without fallback.
 3. **CPU Feature Telemetry via NumPy (Unimplemented)**:
    - Inspecting active vector extensions (AVX-512, AVX2, NEON) via NumPy runtime introspection (e.g., `np.show_runtime()`) for audio preprocessing pipelines (such as SOLA, STFT, and crossfading) remains unimplemented. Note that ONNX Runtime independently evaluates its own native MLAS assembly vector dispatch at the C++ level.
 
@@ -459,7 +467,7 @@ In the Python ONNX Runtime ecosystem, Execution Providers fall into three distin
    - Crucially, they install into the **identical Python package namespace** (`site-packages/onnxruntime`) and overwrite the core native bindings (`_pybind_state.pyd` on Windows, `_pybind_state.so` on Linux) and engine DLLs.
    - Consequently, attempting to `pip install` both `onnxruntime-gpu` and `onnxruntime-directml` in a standard Python environment can overwrite files from the other runtime and leave an inconsistent installation. Coexistence within a single wheel is only possible through custom C++ source builds (`--use_cuda --use_dml`), which imposes an unsustainable CI and maintenance burden that violates Forge's philosophy (_"Less code and less documentation is the ultimate virtue"_).
 2. **Out-of-Tree Modular Plugins (Composable)**:
-   - In contrast, packages like `onnxruntime-ep-openvino`, `onnxruntime-ep-nv-tensorrt-rtx-cu13`, and `onnxruntime-ep-webgpu` are engineered as official, modular out-of-tree plugins.
+   - In contrast, packages like `onnxruntime-ep-openvino`, `onnxruntime-ep-nv-tensorrt-rtx-cu13`, `onnxruntime-ep-mlx`, and `onnxruntime-ep-webgpu` are engineered as modular out-of-tree plugins.
    - Each plugin installs into its own dedicated namespace and dynamically registers its execution provider into the host ONNX Runtime session at runtime via `register_execution_provider_library`.
    - This allows plugins to register with the compatible host runtime used in the respective edition (`onnxruntime-directml` / `onnxruntime` in `standard` editions, or `onnxruntime-gpu` in `nvidia` editions) using official PyPI wheels without binary collisions or custom builds.
 3. **Unpackaged Execution Providers (Excluded from Baseline)**:
@@ -468,7 +476,7 @@ In the Python ONNX Runtime ecosystem, Execution Providers fall into three distin
 
 ### 5.3 Platform Baselines
 
-Forge uses separate `standard` and `nvidia` builds (named `cuda` before `v2.0.78-forge.0.5.0`). The Windows `standard` build uses the DirectML ONNX Runtime wheel; `nvidia` builds use `onnxruntime-gpu` together with the `onnxruntime-ep-nv-tensorrt-rtx-cu13` plugin. OpenVINO (`onnxruntime-ep-openvino`) is packaged as a plugin for Windows and Linux x64, and the WebGPU plugin (`onnxruntime-ep-webgpu`) is included in both Linux editions on x64 and ARM64. Linux WebGPU is experimental and requires a working Vulkan driver and system loader (`libvulkan.so.1`). macOS uses the CoreML provider in the Apple Silicon build.
+Forge uses separate `standard` and `nvidia` builds (named `cuda` before `v2.0.78-forge.0.5.0`). The Windows `standard` build uses the DirectML ONNX Runtime wheel; `nvidia` builds use `onnxruntime-gpu` together with the `onnxruntime-ep-nv-tensorrt-rtx-cu13` plugin. OpenVINO (`onnxruntime-ep-openvino`) is packaged as a plugin for Windows and Linux x64, and the WebGPU plugin (`onnxruntime-ep-webgpu`) is included in both Linux editions on x64 and ARM64. Linux WebGPU is experimental and requires a working Vulkan driver and system loader (`libvulkan.so.1`). macOS uses the `onnxruntime-ep-mlx` plugin (`MLXExecutionProvider`, macOS 14+) in the Apple Silicon build.
 
 ### 5.4 Consolidated Production Edition Matrix
 
@@ -482,6 +490,6 @@ Forge organizes distribution packages into a matrix across OS, architecture, and
 | **Linux**   | `x64`        | `nvidia`   | **`TensorRT-RTX`**, **`CUDA`**, `OpenVINO`, `WebGPU`, `CPU` | NVIDIA hardware (desktop and server workstations; driver R580+)                          | `linux-x64-nvidia`       |
 | **Linux**   | `arm64`      | `standard` | `WebGPU`, `CPU`                                          | ARM64 systems with Vulkan-capable GPUs or CPU inference                                     | `linux-arm64-standard`   |
 | **Linux**   | `arm64`      | `nvidia`   | **`TensorRT-RTX`**, **`CUDA`**, `WebGPU`, `CPU`          | NVIDIA ARM64 hardware (e.g. DGX Spark / GB10; driver R580+)                                 | `linux-arm64-nvidia`     |
-| **macOS**   | `arm64`      | `standard` | `CoreML`, `CPU` (NEON)                                   | Apple Silicon (M-series: ANE + Metal GPU)                                                   | `mac-arm64-standard`     |
+| **macOS**   | `arm64`      | `standard` | `MLX`, `CPU` (NEON)                                      | Apple Silicon (M-series Metal GPU, macOS 14+)                                               | `mac-arm64-standard`     |
 
 The table describes what each build includes. Device discovery and execution depend on the host driver and model. The selected compute target applies to the inference pipeline as a whole. Availability of multiple providers in the same package allows switching targets; per-stage CPU/NPU preparation and GPU synthesis remain [experiments](./implementation-roadmap.md#4-evaluate-inference-optimizations).
