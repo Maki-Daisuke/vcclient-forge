@@ -984,6 +984,8 @@ def test_boost_fused_cuda_graph_end_to_end_pipeline_and_zero_alloc(
     assert cuda_pipe._boost_fused_runner is not None
     assert cuda_pipe._boost_fused_runner.cuda_graph_enabled is True
     assert "CUDAExecutionProvider" in cuda_pipe.get_pipeline_info().inferencer_info.onnx_providers
+    fused_model = onnx.load(str(cuda_pipe._boost_fused_runner.cache_path))
+    assert any(init.data_type == TensorProto.FLOAT16 for init in fused_model.graph.initializer)
 
     rng = np.random.default_rng(77)
     active = [rng.uniform(0.05, 0.3, 1280).astype(np.float32) for _ in range(6)]

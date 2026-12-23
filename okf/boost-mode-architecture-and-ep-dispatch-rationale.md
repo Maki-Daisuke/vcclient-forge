@@ -80,6 +80,29 @@ Measured with `onnxruntime-gpu 1.32.0` and CUDA 13 runtime DLLs on RTX 4090 lock
 - **`STFT -> Conv1D` parity**: Single-window `jvs003.wav` F0 diff vs CPU `STFT` was `0.0 Hz` for both `RMVPE` and sanitized `FCPE` (resolving `Cast`-of-constant Hann windows in addition to initializers and `Constant` nodes).
 - **Random ops under CUDA Graph replay**: Captured graphs replay a fixed `Philox` random offset per `gpu_graph_id`, matching the existing behavior of `TensorRT-RTX` CUDA Graph replay.
 
+### Selective FP16 Measurements for `TensorRT-RTX` and `CUDA` Boost Mode (RTX 4090 `P0`)
+
+With `backend/vcclient/device/fp16_patch.py` (`BOOST_RECIPE_VERSION = "v5"`), canonical `.onnx` assets remain FP32 while derived caches convert:
+
+- **Embedders (`ContentVec`, `rinna_hubert_base`)**: Transformer layers to `FLOAT16`, keeping `feature_extractor` and `InstanceNormalization` in `FLOAT32`. Cached under `TensorrtRtxCacheDir` (`embedder_fp16_<hash>.onnx`, max `2` entries) for `tensorrt_rtx`, and applied inside fused `cuda` Boost graphs.
+- **`RMVPE`**: ResU-Net subgraph to `FLOAT16` (reusing `_convert_rmvpe_resunet_to_fp16`), keeping `STFT` / Mel extraction, integer `Shape`/`Pad` math, and `BiGRU`/decode in `FLOAT32`/`INT64`. `FCPE` remains `FLOAT32`.
+- **`RVC`**: Eligible `Conv`/`ConvTranspose`/`MatMul`/activation ops to `FLOAT16` **after** `patch_rvc_model_for_progressive_trim` (so original FP32 weight names remain intact during trimming), keeping norms, `Softmax`, `Exp`, `m_source` (`CumSum`/`Sin`/`Resize`), RNG ops, and graph I/O in `FLOAT32`.
+
+Measured through production `RVCPipeline(..., boost_mode=True)` on RTX 4090 (`P0`, `onnxruntime-gpu 1.32.0`, `chunk_sec = 0.08`, `extra_frame_sec = 0.40`, `crossfade_sec = 0.03`, `jvs003.wav`, `p50 / p95 ms`):
+
+| EP & Runner | Model | FP32 (`u` / `p`) | Selective FP16 (`u` / `p`) | Init Time (FP16) | Cache Size (FP32 -> FP16) | `tracemalloc` Peak |
+| --- | --- | --- | --- | ---: | --- | ---: |
+| **`TensorRT-RTX`** (`gpu_chain`) | **F0 + RMVPE** (`amitaro`) | `8.63 / 9.11` (u)<br>`10.16 / 10.93` (p) | **`6.49 / 7.93`** (u)<br>**`8.48 / 8.86`** (p) | `17.96 s` (cold) | `110.4 -> 55.3 MB` (`rvc2x`) | `2,847 B` |
+| **`TensorRT-RTX`** (`gpu_chain`) | **F0 + FCPE** (`amitaro`) | `6.35 / 7.06` (u)<br>`7.28 / 7.78` (p) | **`4.16 / 4.52`** (u)<br>**`5.36 / 5.81`** (p) | `14.48 s` (cold) | `110.4 -> 55.3 MB` (`rvc2x`) | `2,740 B` |
+| **`TensorRT-RTX`** (`gpu_chain`) | **noF0** (`SARASARA`) | `5.04 / 5.58` (u)<br>`6.16 / 6.55` (p) | **`3.24 / 3.54`** (u)<br>**`4.38 / 4.91`** (p) | `12.36 s` (cold) | `110.1 -> 55.2 MB` (`rvc2x`) | `2,346 B` |
+| **`CUDA`** (`fused` + CG) | **F0 + RMVPE** (`amitaro`) | `9.32 / 10.03` (u)<br>`9.72 / 10.49` (p) | **`7.37 / 8.10`** (u)<br>**`7.64 / 8.28`** (p) | `6.31 s` | `854.2 -> 440.4 MB` | `1,884 B` |
+| **`CUDA`** (`fused` + CG) | **F0 + FCPE** (`amitaro`) | `6.99 / 7.57` (u)<br>`7.28 / 7.86` (p) | **`5.39 / 5.73`** (u)<br>**`5.75 / 6.21`** (p) | `4.10 s` | `535.9 -> 300.5 MB` | `1,884 B` |
+| **`CUDA`** (`fused` + CG) | **noF0** (`SARASARA`) | `5.73 / 6.28` (u)<br>`5.85 / 6.22` (p) | **`4.20 / 4.53`** (u)<br>**`4.36 / 4.70`** (p) | `4.01 s` | `487.8 -> 252.6 MB` | `1,884 B` |
+
+- **Output stability**: All 6 runs returned finite waveforms with matching RMS (`TensorRT-RTX` FP32 vs FP16: `0.02333 vs 0.02337` on `F0+RMVPE`, `0.02349 vs 0.02353` on `F0+FCPE`, `0.03135 vs 0.03134` on `noF0`; `CUDA` FP32 vs FP16: `0.02266 vs 0.02215`, `0.02256 vs 0.02226`, `0.02927 vs 0.03051`).
+- **Remaining `TensorRT-RTX` session overhead**: On `F0+RMVPE`, `gpu_chain` stage medians totaled `emb=0.87 ms`, `f0=3.28 ms` (via `OrtSingleOutputRunner` host `IOBinding`), and `rvc2x=2.62 ms`, while isolated GPU `IOBinding` measured `RMVPE 2.14 ms` and FP16 `rvc2x 1.59 ms`—indicating ~`1.5–2 ms` of cross-session/host-IO overhead remaining as a follow-up target.
+- **Unverified scope**: Singing voices, additional speakers beyond `jvs003.wav`, listening tests for subtle FP16 timbre differences, and Turing GPUs (`RTX 20` / `GTX 16`) have not yet been evaluated.
+
 ### Unmeasured Hardware Targets
 
 Performance and runtime behavior have **not** been measured on:
@@ -134,11 +157,11 @@ Implemented in `backend/vcclient/device/rvc_boost.py` and wired into `RVCPipelin
 
 Cached derived graphs live under `<tempdir>/vcclient/boost_onnx_cache/` (`BoostOnnxCacheDir`):
 
-- Content-addressed SHA-256 keys (24 hex chars) include `kind`, `BOOST_RECIPE_VERSION` (`"v4"`), `ort.__version__`, provider/device type, source model fingerprints (size + mtime + content sample/hash), `embedder_out`, `emb_channels`, `convert_size`, `hop_frames`, `extra_frame_sec`, `trim_plan` (`enc_frames`, `flow_frames`, `dec_frames`), rounded `formant_shift`, `ov_patch`, and `cuda_cg`.
+- Content-addressed SHA-256 keys (24 hex chars) include `kind`, `BOOST_RECIPE_VERSION` (`"v5"`), `ort.__version__`, provider/device type, source model fingerprints (size + mtime + content sample/hash), `embedder_out`, `emb_channels`, `convert_size`, `hop_frames`, `extra_frame_sec`, `trim_plan` (`enc_frames`, `flow_frames`, `dec_frames`), rounded `formant_shift`, `ov_patch`, `cuda_cg`, and `fp16` (`rvc2x` includes `fp16` for `tensorrt_rtx`).
 - Writes go to a temporary `.tmp` file, pass `onnx.checker.check_model(str(tmp_path))`, and commit via `os.replace()`.
 - Strict LRU eviction keeps at most `BOOST_CACHE_MAX_ENTRIES = 2` derived `.onnx` files to bound temporary disk usage.
 - Static `[out_samples]` dimensions on `audio_out` allow cache hits to read `out_samples` directly from session metadata without re-probing.
-- TensorRT-RTX's shared FP16-ResUNet RMVPE base graph (`rmvpe_unet_fp16_<hash>.onnx`, `~183.5 MB`, keeping only the current hash) lives under `TensorrtRtxCacheDir` (`<tempdir>/vcclient/tensorrt_rtx_cache/`) rather than `BoostOnnxCacheDir`, so it does not evict Boost RVC/fused entries.
+- TensorRT-RTX's shared FP16-ResUNet RMVPE base graph (`rmvpe_unet_fp16_<hash>.onnx`, `~183.5 MB`, keeping only the current hash) and selective-FP16 embedder graphs (`embedder_fp16_<hash>.onnx`, `~197.8 MB` each, LRU max `2` entries) live under `TensorrtRtxCacheDir` (`<tempdir>/vcclient/tensorrt_rtx_cache/`) rather than `BoostOnnxCacheDir`, so they do not evict Boost RVC/fused entries.
 
 ---
 

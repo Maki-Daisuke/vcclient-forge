@@ -630,3 +630,33 @@ def test_tensorrt_rtx_real_rmvpe_fp16_resunet_standard_and_boost(
         np.testing.assert_allclose(actual, expected, rtol=1e-2, atol=0.5)
     finally:
         del boost_sess
+
+
+def test_prepare_tensorrt_rtx_model_routes_embedder_to_fp16_cache(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vcclient.device.providers.tensorrt_rtx import prepare_tensorrt_rtx_model
+
+    cache_dir = tmp_path / "trt_cache"
+    monkeypatch.setattr("vcclient.device.providers.tensorrt_rtx.TensorrtRtxCacheDir", cache_dir)
+    monkeypatch.setattr("vcclient.device.providers.tensorrt_rtx.is_tensorrt_rtx_available", lambda: True)
+
+    fake_emb = tmp_path / "contentvec_like.onnx"
+    fake_emb.write_bytes(b"placeholder")
+    patched_path = cache_dir / "embedder_fp16_mock.onnx"
+
+    seen: list[tuple[Path, Path]] = []
+
+    def _fake_resolve(model_source, *, cache_dir: Path, max_entries: int = 2):
+        seen.append((Path(model_source), cache_dir))
+        return patched_path
+
+    monkeypatch.setattr(
+        "vcclient.device.fp16_patch.resolve_or_build_trt_rtx_embedder_payload",
+        _fake_resolve,
+    )
+    payload, out_patch_type = prepare_tensorrt_rtx_model(fake_emb, patch_type="embedder")
+    assert payload == patched_path
+    assert out_patch_type == "embedder"
+    assert seen == [(fake_emb, cache_dir.resolve())]

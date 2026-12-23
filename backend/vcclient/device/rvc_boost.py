@@ -30,12 +30,14 @@ from onnx import TensorProto, helper, numpy_helper
 from vcclient.logger import logger
 
 from .data_types import DeviceConfig
+from .fp16_patch import convert_embedder_to_selective_fp16, convert_rvc_to_selective_fp16
 from .openvino_patch import patch_rmvpe_model_for_openvino, patch_rvc_model_for_openvino
 from .rvc_trim_patch import RvcTrimPlan, patch_rvc_model_for_progressive_trim
+from .tensorrt_rtx_patch import _convert_rmvpe_resunet_to_fp16
 
 BoostOnnxCacheDir = Path(tempfile.gettempdir()) / "vcclient" / "boost_onnx_cache"
 BOOST_CACHE_MAX_ENTRIES = 2
-BOOST_RECIPE_VERSION = "v4"
+BOOST_RECIPE_VERSION = "v5"
 
 _RMVPE_HOP_SAMPLES = 160
 _RMVPE_BLOCK_FRAMES = 32
@@ -898,6 +900,7 @@ def _build_boost_rvc_2x_file(
     trim_plan: RvcTrimPlan,
     formant_shift: float,
     apply_openvino_patch: bool,
+    apply_fp16_patch: bool = False,
 ) -> int:
     loaded_rvc = _load_trimmed_rvc_model(rvc_path, trim_plan, apply_openvino_patch=apply_openvino_patch)
     if loaded_rvc is None:
@@ -982,6 +985,11 @@ def _build_boost_rvc_2x_file(
     del graph.output[:]
     graph.output.append(helper.make_tensor_value_info("audio_out", TensorProto.FLOAT, [out_samples]))
 
+    if apply_fp16_patch:
+        rvc_model, n_rvc_fp16 = convert_rvc_to_selective_fp16(rvc_model)
+        if n_rvc_fp16 > 0:
+            logger.info("Converted %d RVC Boost rvc2x node(s) to selective FP16.", n_rvc_fp16)
+
     onnx.save(rvc_model, str(out_path))
     return out_samples
 
@@ -1003,8 +1011,9 @@ def _build_boost_fused_file(
     formant_shift: float,
     apply_openvino_patch: bool,
     apply_cuda_graph_patch: bool = False,
+    apply_fp16_patch: bool = False,
 ) -> tuple[int, int]:
-    """Build a single static-shape fused FP32 ONNX model at `out_path`.
+    """Build a single static-shape fused ONNX model at `out_path`.
 
     Returns `(up_frames, out_samples)`.
     """
@@ -1012,6 +1021,11 @@ def _build_boost_fused_file(
     if loaded_rvc is None:
         raise ValueError(f"Model {rvc_path.name} is not compatible with Boost Mode graph fusion.")
     rvc_model, rvc_probe_source = loaded_rvc
+
+    if apply_fp16_patch:
+        rvc_model, n_rvc_fp16 = convert_rvc_to_selective_fp16(rvc_model)
+        if n_rvc_fp16 > 0:
+            logger.info("Converted %d RVC fused node(s) to selective FP16.", n_rvc_fp16)
 
     emb_out_frames = _probe_embedder_out_frames(embedder_path, embedder_output_name, convert_size)
     up_frames = emb_out_frames * 2
@@ -1025,6 +1039,10 @@ def _build_boost_fused_file(
     del emb_model.graph.output[:]
     emb_model.graph.output.extend(kept_emb_outs)
     prune_dead_nodes(emb_model.graph)
+    if apply_fp16_patch:
+        emb_model, n_emb_fp16 = convert_embedder_to_selective_fp16(emb_model)
+        if n_emb_fp16 > 0:
+            logger.info("Converted %d embedder fused node(s) to selective FP16.", n_emb_fp16)
 
     max_opset = max(17, _model_default_opset(emb_model), _model_default_opset(rvc_model))
     max_ir = max(8, int(emb_model.ir_version), int(rvc_model.ir_version))
@@ -1121,6 +1139,10 @@ def _build_boost_fused_file(
                     "Rewrote %d FCPE Split node(s) to Slice for DirectML static-shape compatibility.",
                     rewritten_splits,
                 )
+        if apply_fp16_patch and pitch_estimator_type == "rmvpe":
+            pitch_model, n_rmv_fp16 = _convert_rmvpe_resunet_to_fp16(pitch_model)
+            if n_rmv_fp16 > 0:
+                logger.info("Converted %d RMVPE ResU-Net fused node(s) to FP16.", n_rmv_fp16)
         if apply_cuda_graph_patch:
             rewritten_stft = rewrite_stft_nodes_to_conv1d(pitch_model.graph)
             if rewritten_stft > 0:
@@ -1714,6 +1736,7 @@ def try_build_boost_fused_runner(
 
     apply_ov = device.provider == "openvino"
     apply_cuda_cg = device.provider == "cuda"
+    apply_fp16 = device.provider == "cuda"
     formant_key = round(float(formant_shift), 4) if (is_f0 and abs(formant_shift) >= 1e-6) else 0.0
     key_payload: dict[str, Any] = {
         "kind": "fused",
@@ -1737,6 +1760,7 @@ def try_build_boost_fused_runner(
         "formant_shift": formant_key,
         "ov_patch": apply_ov,
         "cuda_cg": apply_cuda_cg,
+        "fp16": apply_fp16,
     }
 
     build_meta: dict[str, int] = {}
@@ -1758,6 +1782,7 @@ def try_build_boost_fused_runner(
             formant_shift=formant_key,
             apply_openvino_patch=apply_ov,
             apply_cuda_graph_patch=apply_cuda_cg,
+            apply_fp16_patch=apply_fp16,
         )
         build_meta["up_frames"] = up_frames
         build_meta["out_samples"] = out_samples
@@ -1851,6 +1876,7 @@ def try_build_boost_gpu_chain_runner(
         return None
 
     emb_out_frames = _probe_embedder_out_frames(embedder_path, embedder_output_name, convert_size)
+    apply_fp16 = device.provider == "tensorrt_rtx"
     formant_key = round(float(formant_shift), 4) if (is_f0 and abs(formant_shift) >= 1e-6) else 0.0
     key_payload: dict[str, Any] = {
         "kind": "rvc2x",
@@ -1865,6 +1891,7 @@ def try_build_boost_gpu_chain_runner(
         "flow_frames": trim_plan.flow_frames,
         "dec_frames": trim_plan.dec_frames,
         "formant_shift": formant_key,
+        "fp16": apply_fp16,
     }
     build_meta: dict[str, int] = {}
 
@@ -1878,6 +1905,7 @@ def try_build_boost_gpu_chain_runner(
             trim_plan=trim_plan,
             formant_shift=formant_key,
             apply_openvino_patch=False,
+            apply_fp16_patch=apply_fp16,
         )
 
     cache_path = resolve_or_build_cached_onnx(key_payload, _build)

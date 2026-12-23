@@ -136,14 +136,24 @@ def prepare_tensorrt_rtx_model(
     *,
     rmvpe_samples: int | None = None,
 ) -> tuple[str | bytes | Path, str | None]:
-    """Prepare RMVPE graphs for TensorRT-RTX (FP16 ResU-Net and optional static Boost window)."""
-    if patch_type != "rmvpe" or not is_tensorrt_rtx_available():
+    """Prepare RMVPE and embedder graphs for TensorRT-RTX (selective FP16 and optional static RMVPE window)."""
+    if not is_tensorrt_rtx_available():
+        return model_payload, patch_type
+
+    cache_dir_str = _get_tensorrt_rtx_cache_dir()
+    cache_dir = Path(cache_dir_str) if cache_dir_str is not None else TensorrtRtxCacheDir
+
+    if patch_type == "embedder":
+        from ..fp16_patch import resolve_or_build_trt_rtx_embedder_payload
+
+        patched_payload = resolve_or_build_trt_rtx_embedder_payload(model_payload, cache_dir=cache_dir)
+        return patched_payload, "embedder"
+
+    if patch_type != "rmvpe":
         return model_payload, patch_type
 
     from ..tensorrt_rtx_patch import resolve_or_build_trt_rtx_rmvpe_payload
 
-    cache_dir_str = _get_tensorrt_rtx_cache_dir()
-    cache_dir = Path(cache_dir_str) if cache_dir_str is not None else TensorrtRtxCacheDir
     patched_payload, is_static = resolve_or_build_trt_rtx_rmvpe_payload(
         model_payload,
         cache_dir=cache_dir,

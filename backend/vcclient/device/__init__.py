@@ -32,6 +32,11 @@ from .device_selector import (
     recommend_compute_device_and_chunk,
     select_recommended_chunk_sec,
 )
+from .fp16_patch import (
+    convert_embedder_to_selective_fp16,
+    convert_rvc_to_selective_fp16,
+    resolve_or_build_trt_rtx_embedder_payload,
+)
 from .openvino_patch import (
     patch_rmvpe_model_for_openvino,
     patch_rvc_model_for_openvino,
@@ -73,6 +78,8 @@ __all__ = [
     "calculate_rvc_trim_plan",
     "calculate_target_feats_length",
     "compute_rmvpe_window_spec",
+    "convert_embedder_to_selective_fp16",
+    "convert_rvc_to_selective_fp16",
     "find_openvino_ep_device",
     "find_tensorrt_rtx_ep_device",
     "find_webgpu_ep_device",
@@ -96,6 +103,7 @@ __all__ = [
     "reconcile_persisted_compute_device",
     "reload_device_catalog",
     "resolve_device_by_key",
+    "resolve_or_build_trt_rtx_embedder_payload",
     "rewrite_stft_nodes_to_conv1d",
     "select_recommended_chunk_sec",
     "setup_runtime_env",
