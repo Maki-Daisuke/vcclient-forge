@@ -29,18 +29,8 @@ _cudart_memcpy_d2d_resolved = False
 _cudart_memcpy_d2d_fn: Callable[[int, int, int], None] | None = None
 
 
-def _iter_cudart_candidates() -> list[str]:
-    """Return candidate paths/names for the CUDA runtime shared library."""
+def _collect_cudart_candidates(subdir: str, pattern: str, fallback_names: tuple[str, ...]) -> list[str]:
     candidates: list[str] = []
-    if sys.platform == "win32":
-        subdir, pattern = "bin", "cudart64_*.dll"
-        fallback_names = ("cudart64_13.dll", "cudart64_12.dll")
-    elif sys.platform == "linux":
-        subdir, pattern = "lib", "libcudart.so*"
-        fallback_names = ("libcudart.so.13", "libcudart.so.12", "libcudart.so")
-    else:
-        return candidates
-
     for pkg in ("nvidia.cu13", "nvidia.cuda_runtime"):
         try:
             spec = importlib.util.find_spec(pkg)
@@ -61,6 +51,17 @@ def _iter_cudart_candidates() -> list[str]:
     if found:
         candidates.append(found)
     return candidates
+
+
+def _iter_cudart_candidates() -> list[str]:
+    """Return candidate paths/names for the CUDA runtime shared library."""
+    if sys.platform == "win32":
+        return _collect_cudart_candidates("bin", "cudart64_*.dll", ("cudart64_13.dll", "cudart64_12.dll"))
+    if sys.platform == "linux":
+        return _collect_cudart_candidates(
+            "lib", "libcudart.so*", ("libcudart.so.13", "libcudart.so.12", "libcudart.so")
+        )
+    return []
 
 
 def get_cudart_memcpy_d2h() -> Callable[[int, int, int], None] | None:

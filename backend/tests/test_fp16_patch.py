@@ -110,7 +110,9 @@ def test_convert_embedder_selective_fp16_preserves_feature_extractor_and_io(tmp_
     actual = ort.InferenceSession(converted.SerializeToString(), providers=["CPUExecutionProvider"]).run(
         None, {"audio": audio}
     )[0]
-    np.testing.assert_allclose(actual, ref, atol=2e-3, rtol=2e-3)
+    # x86-64 CPUExecutionProvider upcasts FP16 MatMul/Erf to FP32 (~4e-4 diff), whereas
+    # ARM64 CPUExecutionProvider (e.g. GB10 / Apple Silicon) executes native float16 (~4.6e-3 diff).
+    np.testing.assert_allclose(actual, ref, atol=1e-2, rtol=1e-2)
 
 
 def test_convert_embedder_skips_non_hubert_model(tmp_path: Path) -> None:
