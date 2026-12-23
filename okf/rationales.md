@@ -138,3 +138,10 @@ RMVPE's 5-stage U-Net produces non-monotonic pitch and voicing errors when input
 
 - Details:
   - [RMVPE Input-Length Alignment, Causal Accuracy, and the 2-Second Extra-Frame Cap](./rmvpe-input-length-and-extra-frame-rationale.md)
+
+### Why Boost Mode uses GPU `OrtValue` chaining on CUDA/TRT-RTX and single-graph fusion on other EPs
+
+Measurements on Windows (`Ryzen 9 7950X`, `RTX 4090`, `80 ms` chunk, `400 ms` extra, `index_ratio=0`, `formant_shift=0`) showed different bottlenecks per execution provider. On `DirectML`, fusing `ContentVec`, `RMVPE`/rolling F0/Mel quantization, and trimmed `RVC` into one static-shape session lowered `p50` paced latency from `23.70` to `8.67 ms` (`F0`) and `16.53` to `6.07 ms` (`noF0`). On `CPU`, fusing into one session removed inter-session spin contention so `session.intra_op.allow_spinning="1"` reduced `F0` paced `p50` from `78.48` to `64.69 ms`. On `TensorRT-RTX`, however, reusing shared `ContentVec` and `RMVPE` sessions while chaining a `"cuda"` `OrtValue` into a compact `~110 MB` Boost `RVC` session gave lower paced latency and tighter tail latency (`12.45 / 13.71 ms` vs `14.36 / 30.41 ms` for monolithic fusion), avoided duplicating `~850 MB` fused files on disk, and cut model-switch recompilation to the `RVC` graph alone. Boost Mode disables `index_ratio` initially and locks `formant_shift` while running so `formant_shift=0` removes the `+3` semitone decoder reserve while keeping live `pitch_shift` and `input_pitch_shift` adjustments.
+
+- Details:
+  - [Boost Mode Architecture & Per-EP Dispatch Rationale](./boost-mode-architecture-and-ep-dispatch-rationale.md)

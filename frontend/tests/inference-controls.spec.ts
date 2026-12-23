@@ -172,3 +172,62 @@ test('applies staged settings for multiple models without losing the selected mo
   expect(state.models.find(model => model.id === 'model_a')).toMatchObject({ chunk_sec: 1, pitch_estimator: 'rmvpe' });
   expect(state.models.find(model => model.id === 'model_b')).toMatchObject({ chunk_sec: 1 });
 });
+
+test('stages Boost Mode while stopped, locks it while running, and applies it on start', async ({ page }) => {
+  const state = await mockSession(page);
+  await page.goto('/');
+  await openControlSections(page);
+  const boost = page.getByRole('checkbox', { name: 'Boost Mode', exact: true });
+  await expect(boost).not.toBeChecked();
+  await expect(boost).toBeEnabled();
+  await boost.check();
+  await expect(boost).toBeChecked();
+  expect(state.writes).toHaveLength(0);
+
+  await page.getByRole('button', { name: '開始', exact: true }).click();
+  await expect(page.getByRole('button', { name: '停止', exact: true })).toBeVisible();
+  expect(state.writes).toHaveLength(1);
+  expect(state.config.boost_mode).toBe(true);
+  expect(state.sessionWrites[0]?.boost_mode).toBe(true);
+
+  await expect(boost).toBeDisabled();
+  const group = page.getByRole('group', { name: 'Boost Mode', exact: true });
+  const tooltip = group.getByRole('tooltip', { includeHidden: true });
+  await expect(tooltip).toHaveText('音声の停止中に変更できます。');
+  await group.hover();
+  await expect(tooltip).toBeVisible();
+});
+
+test('hides Boost Mode on macOS backends and resets any stale boost_mode flag on start', async ({ page }) => {
+  const state = await mockSession(page);
+  state.config.model_id = 'model_a';
+  state.config.compute_device_id = 1;
+  state.config.boost_mode = true;
+  await page.route('**/api/devices/compute', route => route.fulfill({
+    json: [
+      { id: 0, provider: 'cpu', name: 'CPU' },
+      { id: 1, provider: 'coreml', name: '[CoreML] Apple M2 (ANE + GPU + CPU)' },
+      { id: 2, provider: 'coreml', name: '[CoreML] Apple M2 (GPU + CPU)' },
+    ],
+  }));
+  await page.route('**/api/devices/audio', route => route.fulfill({
+    json: {
+      inputs: [{ index: 8, name: 'MacBook Pro Microphone', host_api: 'Core Audio', max_input_channels: 1 }],
+      outputs: [{ index: 11, name: 'MacBook Pro Speakers', host_api: 'Core Audio' }],
+    },
+  }));
+
+  await page.goto('/');
+  await openControlSections(page);
+
+  await expect(page.getByRole('combobox', { name: '優先デバイス' })).toHaveValue('1');
+  await expect(page.getByRole('checkbox', { name: 'Boost Mode', exact: true })).toHaveCount(0);
+  await expect(page.getByRole('slider', { name: 'Index使用率', exact: true })).toBeEnabled();
+  await expect(page.getByRole('slider', { name: 'フォルマント調整', exact: true })).toBeEnabled();
+
+  await page.getByRole('button', { name: '開始', exact: true }).click();
+  await expect(page.getByRole('button', { name: '停止', exact: true })).toBeVisible();
+  expect(state.config.boost_mode).toBe(false);
+  expect(state.sessionWrites[0]?.boost_mode).toBe(false);
+  await expect(page.getByRole('slider', { name: 'フォルマント調整', exact: true })).toBeEnabled();
+});

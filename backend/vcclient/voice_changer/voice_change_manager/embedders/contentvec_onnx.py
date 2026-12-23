@@ -46,6 +46,7 @@ class ContentvecOnnx(Embedder):
         self._output_names = ["units9"] if layer == 9 else ["unit12"]
         if self._ort_runner is not None:
             self._ort_runner.clear()
+            self._ort_runner = None
 
         self.onnx_session, self.candidate_onnx_providers, self.candidate_onnx_provider_options = (
             self.device.create_session(model_file, patch_type="embedder")
@@ -95,7 +96,9 @@ class ContentvecOnnx(Embedder):
             )
             runner = self._ort_runner
             if runner is None:
-                runner = OrtSingleOutputRunner()
+                runner = OrtSingleOutputRunner(
+                    device_index=(self.device.device_index if self.device is not None else 0)
+                )
                 self._ort_runner = runner
             return runner.run(self.onnx_session, output_name, {"audio": audio_2d})
         except Exception as e:

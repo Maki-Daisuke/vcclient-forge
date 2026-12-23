@@ -356,3 +356,127 @@ def test_ort_runner_mru_handles_non_contiguous_views_reordered_keys_and_clear(de
     assert runner.cached_shape_count == 1
     np.testing.assert_allclose(out_after_clear_cold, expected_reordered, rtol=1e-3, atol=1e-3)
     np.testing.assert_allclose(out_after_clear_warm, expected_reordered, rtol=1e-3, atol=1e-3)
+
+
+def test_ort_runner_trt_rtx_gpu_iobinding_fast_path_and_double_buffering(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import onnxruntime as ort
+
+    from vcclient.device.providers import cuda as cuda_mod
+
+    class _FakeGpuValue:
+        def __init__(self, shape: list[int], dtype_type: type) -> None:
+            self.arr = np.zeros(shape, dtype=dtype_type)
+
+        def update_inplace(self, data: np.ndarray) -> None:
+            np.copyto(self.arr, data)
+
+        def data_ptr(self) -> int:
+            return int(self.arr.ctypes.data)
+
+        def numpy(self) -> np.ndarray:
+            return self.arr
+
+    class _FakeBinding:
+        def __init__(self) -> None:
+            self.inputs: dict[str, _FakeGpuValue] = {}
+            self.output: _FakeGpuValue | None = None
+            self.sync_calls = 0
+
+        def bind_ortvalue_input(self, name: str, val: _FakeGpuValue) -> None:
+            self.inputs[name] = val
+
+        def bind_ortvalue_output(self, _name: str, val: _FakeGpuValue) -> None:
+            self.output = val
+
+        def synchronize_outputs(self) -> None:
+            self.sync_calls += 1
+
+    class _FakeTrtSession:
+        def __init__(self) -> None:
+            self.bindings: list[_FakeBinding] = []
+            self.run_iobinding_calls = 0
+
+        def get_providers(self) -> list[str]:
+            return ["NvTensorRTRTXExecutionProvider", "CPUExecutionProvider"]
+
+        def run(self, _outputs: list[str], feed: dict[str, np.ndarray]) -> list[np.ndarray]:
+            return [feed["x"] * 2.0]
+
+        def io_binding(self) -> _FakeBinding:
+            b = _FakeBinding()
+            self.bindings.append(b)
+            return b
+
+        def run_with_iobinding(self, binding: _FakeBinding) -> None:
+            self.run_iobinding_calls += 1
+            assert binding.output is not None
+            np.copyto(binding.output.arr, binding.inputs["x"].arr * 2.0)
+
+    memcpy_calls: list[int] = []
+
+    def _fake_memcpy(dst_ptr: int, src_ptr: int, nbytes: int) -> None:
+        memcpy_calls.append(nbytes)
+        import ctypes
+
+        ctypes.memmove(dst_ptr, src_ptr, nbytes)
+
+    monkeypatch.setattr(
+        ort.OrtValue,
+        "ortvalue_from_shape_and_type",
+        staticmethod(lambda shape, dtype_type, _dev, _idx: _FakeGpuValue(shape, dtype_type)),
+    )
+    monkeypatch.setattr(cuda_mod, "get_cudart_memcpy_d2h", lambda: _fake_memcpy)
+
+    sess = _FakeTrtSession()
+    runner = OrtSingleOutputRunner(device_index=0)
+    x0 = np.array([[1.0, 2.0, 3.0]], dtype=np.float32)
+    x1 = np.array([[4.0, 5.0, 6.0]], dtype=np.float32)
+    x2 = np.array([[7.0, 8.0, 9.0]], dtype=np.float32)
+
+    out0 = runner.run(sess, "out", {"x": x0})
+    out1 = runner.run(sess, "out", {"x": x1})
+    out2 = runner.run(sess, "out", {"x": x2})
+
+    assert sess.run_iobinding_calls == 2
+    assert len(memcpy_calls) == 2 and all(n == x0.nbytes for n in memcpy_calls)
+    assert out0.ctypes.data != out1.ctypes.data
+    assert out2.ctypes.data != out1.ctypes.data
+    np.testing.assert_allclose(out1, x1 * 2.0)
+    np.testing.assert_allclose(out2, x2 * 2.0)
+    # 4th run reuses slot 1 (matching double-buffering cycle: 0 -> 1 -> 0 -> 1).
+    out3 = runner.run(sess, "out", {"x": x0})
+    assert out3.ctypes.data == out1.ctypes.data
+    assert out2.ctypes.data == out0.ctypes.data
+    np.testing.assert_allclose(out2, x2 * 2.0)
+    np.testing.assert_allclose(out3, x0 * 2.0)
+
+
+def test_ort_runner_trt_rtx_falls_back_to_host_iobinding_when_cuda_alloc_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import onnxruntime as ort
+
+    raw_model = _build_two_input_onnx_bytes(seq_dim=16)
+    session = ort.InferenceSession(raw_model, providers=["CPUExecutionProvider"])
+    orig_get_providers = session.get_providers
+    monkeypatch.setattr(session, "get_providers", lambda: ["NvTensorRTRTXExecutionProvider", *orig_get_providers()])
+
+    def _raise_cuda_alloc(*_args, **_kwargs):
+        raise RuntimeError("cuda allocator unavailable")
+
+    monkeypatch.setattr(ort.OrtValue, "ortvalue_from_shape_and_type", staticmethod(_raise_cuda_alloc))
+    runner = OrtSingleOutputRunner(device_index=0)
+    rng = np.random.default_rng(5)
+    feed = {
+        "feats": rng.standard_normal((1, 16, 64), dtype=np.float32),
+        "scale": np.array([1.5], dtype=np.float32),
+    }
+    expected = session.run(["out"], feed)[0]
+    out0 = runner.run(session, "out", feed)
+    out1 = runner.run(session, "out", feed)
+    entry = next(iter(runner._cache.values()))
+    assert entry.gpu_binding is None
+    np.testing.assert_allclose(out0, expected, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(out1, expected, rtol=1e-4, atol=1e-4)

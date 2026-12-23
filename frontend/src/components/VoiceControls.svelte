@@ -6,6 +6,12 @@
   const ui = useUi();
   const session = useSession();
   const modelSettings = $derived(session.modelSettings);
+  const boostMode = $derived(session.settings?.boostMode === true);
+  const indexReason = $derived(modelSettings && !modelSettings.hasIndex ? 'forge.index_unavailable'
+    : modelSettings && boostMode ? 'forge.index_boost_disabled' : null);
+  const formantLocked = $derived(boostMode && (session.active === true || session.starting));
+  const formantReason = $derived(modelSettings && !modelSettings.supportsPitch ? 'forge.formant_unavailable'
+    : modelSettings && formantLocked ? 'forge.formant_boost_locked' : null);
   const estimatorDisabled = $derived(!session.canConfigure || !session.settings?.inputMode || !modelSettings?.supportsPitch || !modelSettings?.pitchEstimator);
   const estimatorReason = $derived(modelSettings && !modelSettings.supportsPitch ? 'forge.pitch_unavailable'
     : session.active === true ? 'forge.pitch_estimator_stopped' : 'forge.pitch_estimator_unavailable');
@@ -30,14 +36,14 @@
       {#if estimatorDisabled}<span id="pitch-estimator-reason" class="start-tooltip" role="tooltip">{ui.t(estimatorReason)}</span>{/if}
     </div>
     <!-- svelte-ignore a11y_no_noninteractive_tabindex: The disabled group must be focusable to expose its tooltip. -->
-    <div class="model-range-wrapper start-button-wrapper" role={modelSettings && !modelSettings.hasIndex ? 'group' : undefined}
-      aria-label={modelSettings && !modelSettings.hasIndex ? ui.t('forge.index_rate') : undefined}
-      tabindex={modelSettings && !modelSettings.hasIndex ? 0 : undefined}
-      aria-describedby={modelSettings && !modelSettings.hasIndex ? 'index-rate-reason' : undefined}>
+    <div class="model-range-wrapper start-button-wrapper" role={indexReason ? 'group' : undefined}
+      aria-label={indexReason ? ui.t('forge.index_rate') : undefined}
+      tabindex={indexReason ? 0 : undefined}
+      aria-describedby={indexReason ? 'index-rate-reason' : undefined}>
       <RangeField label={ui.t('forge.index_rate')} heading value={modelSettings?.indexRatio == null ? null : Math.round(modelSettings.indexRatio * 100)} max={100} step={1} unit="%"
-        disabled={!session.canAdjustModel || !modelSettings?.hasIndex}
+        disabled={!session.canAdjustModel || !modelSettings?.hasIndex || boostMode}
         onchange={value => session.setModelValue('indexRatio', value / 100)} oncommit={() => session.flush()} />
-      {#if modelSettings && !modelSettings.hasIndex}<span id="index-rate-reason" class="start-tooltip" role="tooltip">{ui.t('forge.index_unavailable')}</span>{/if}
+      {#if indexReason}<span id="index-rate-reason" class="start-tooltip" role="tooltip">{ui.t(indexReason)}</span>{/if}
     </div>
     <!-- svelte-ignore a11y_no_noninteractive_tabindex: The disabled group must be focusable to expose its tooltip. -->
     <div class="model-range-wrapper start-button-wrapper" role={modelSettings && !modelSettings.supportsPitch ? 'group' : undefined}
@@ -50,14 +56,14 @@
       {#if modelSettings && !modelSettings.supportsPitch}<span id="pitch-adjust-reason" class="start-tooltip" role="tooltip">{ui.t('forge.pitch_unavailable')}</span>{/if}
     </div>
     <!-- svelte-ignore a11y_no_noninteractive_tabindex: The disabled group must be focusable to expose its tooltip. -->
-    <div class="model-range-wrapper start-button-wrapper" role={modelSettings && !modelSettings.supportsPitch ? 'group' : undefined}
-      aria-label={modelSettings && !modelSettings.supportsPitch ? ui.t('forge.formant_shift') : undefined}
-      tabindex={modelSettings && !modelSettings.supportsPitch ? 0 : undefined}
-      aria-describedby={modelSettings && !modelSettings.supportsPitch ? 'formant-shift-reason' : undefined}>
+    <div class="model-range-wrapper start-button-wrapper" role={formantReason ? 'group' : undefined}
+      aria-label={formantReason ? ui.t('forge.formant_shift') : undefined}
+      tabindex={formantReason ? 0 : undefined}
+      aria-describedby={formantReason ? 'formant-shift-reason' : undefined}>
       <RangeField label={ui.t('forge.formant_shift')} heading value={modelSettings?.formantShift ?? null} min={-3} max={3} step={0.1}
-        disabled={!session.canAdjustModel || !modelSettings?.supportsPitch}
+        disabled={!session.canAdjustModel || !modelSettings?.supportsPitch || formantLocked}
         onchange={value => session.setModelValue('formantShift', value)} oncommit={() => session.flush()} />
-      {#if modelSettings && !modelSettings.supportsPitch}<span id="formant-shift-reason" class="start-tooltip" role="tooltip">{ui.t('forge.formant_unavailable')}</span>{/if}
+      {#if formantReason}<span id="formant-shift-reason" class="start-tooltip" role="tooltip">{ui.t(formantReason)}</span>{/if}
     </div>
   </div>
 </section>

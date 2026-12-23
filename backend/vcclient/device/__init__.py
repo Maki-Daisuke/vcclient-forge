@@ -32,21 +32,39 @@ from .device_selector import (
     recommend_compute_device_and_chunk,
     select_recommended_chunk_sec,
 )
+from .fp16_patch import (
+    convert_embedder_to_selective_fp16,
+    convert_fcpe_to_selective_fp16,
+    convert_rvc_to_selective_fp16,
+    resolve_or_build_trt_rtx_embedder_payload,
+)
 from .openvino_patch import (
     patch_rmvpe_model_for_openvino,
     patch_rvc_model_for_openvino,
 )
 from .ort_runner import OrtSingleOutputRunner
 from .runtime_env import setup_runtime_env
+from .rvc_boost import (
+    BOOST_CACHE_MAX_ENTRIES,
+    BoostFusedRunner,
+    BoostOnnxCacheDir,
+    compute_rmvpe_window_spec,
+    rewrite_stft_nodes_to_conv1d,
+    try_build_boost_fused_runner,
+)
 from .rvc_trim_patch import (
     FLOW_LEFT_RECEPTIVE_FIELD_FRAMES,
     RvcTrimPlan,
     calculate_rvc_trim_plan,
     patch_rvc_model_for_progressive_trim,
 )
+from .tensorrt_rtx_patch import patch_rmvpe_model_for_tensorrt_rtx
 
 __all__ = [
     "BENCHMARK_ITERATIONS",
+    "BOOST_CACHE_MAX_ENTRIES",
+    "BoostFusedRunner",
+    "BoostOnnxCacheDir",
     "COREML_CONV_MEMORY_LIMIT",
     "DeviceConfig",
     "FALLBACK_CHUNK_SEC",
@@ -56,6 +74,10 @@ __all__ = [
     "RvcTrimPlan",
     "calculate_rvc_trim_plan",
     "calculate_target_feats_length",
+    "compute_rmvpe_window_spec",
+    "convert_embedder_to_selective_fp16",
+    "convert_fcpe_to_selective_fp16",
+    "convert_rvc_to_selective_fp16",
     "find_openvino_ep_device",
     "find_tensorrt_rtx_ep_device",
     "find_webgpu_ep_device",
@@ -69,6 +91,7 @@ __all__ = [
     "is_webgpu_available",
     "measure_recommended_chunk_sec_for_device",
     "patch_rmvpe_model_for_openvino",
+    "patch_rmvpe_model_for_tensorrt_rtx",
     "patch_rvc_model_for_coreml",
     "patch_rvc_model_for_openvino",
     "patch_rvc_model_for_progressive_trim",
@@ -78,6 +101,9 @@ __all__ = [
     "reconcile_persisted_compute_device",
     "reload_device_catalog",
     "resolve_device_by_key",
+    "resolve_or_build_trt_rtx_embedder_payload",
+    "rewrite_stft_nodes_to_conv1d",
     "select_recommended_chunk_sec",
     "setup_runtime_env",
+    "try_build_boost_fused_runner",
 ]

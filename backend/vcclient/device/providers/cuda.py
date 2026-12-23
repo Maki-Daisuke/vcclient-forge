@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import ctypes
+import ctypes.util
 import importlib.util
 import os
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -18,6 +21,107 @@ if TYPE_CHECKING:
     from ..data_types import DeviceConfig
 
 _cuda_runtime_initialized = False
+_CUDA_MEMCPY_DEVICE_TO_HOST = 2
+_CUDA_MEMCPY_DEVICE_TO_DEVICE = 3
+_cudart_memcpy_d2h_resolved = False
+_cudart_memcpy_d2h_fn: Callable[[int, int, int], None] | None = None
+_cudart_memcpy_d2d_resolved = False
+_cudart_memcpy_d2d_fn: Callable[[int, int, int], None] | None = None
+
+
+def _collect_cudart_candidates(subdir: str, pattern: str, fallback_names: tuple[str, ...]) -> list[str]:
+    candidates: list[str] = []
+    for pkg in ("nvidia.cu13", "nvidia.cuda_runtime"):
+        try:
+            spec = importlib.util.find_spec(pkg)
+        except Exception:
+            spec = None
+        if not spec or not spec.submodule_search_locations:
+            continue
+        for search_loc in spec.submodule_search_locations:
+            root = Path(search_loc) / subdir
+            if not root.is_dir():
+                continue
+            for match in sorted(root.rglob(pattern)):
+                if match.is_file():
+                    candidates.append(str(match))
+
+    candidates.extend(fallback_names)
+    found = ctypes.util.find_library("cudart")
+    if found:
+        candidates.append(found)
+    return candidates
+
+
+def _iter_cudart_candidates() -> list[str]:
+    """Return candidate paths/names for the CUDA runtime shared library."""
+    if sys.platform == "win32":
+        return _collect_cudart_candidates("bin", "cudart64_*.dll", ("cudart64_13.dll", "cudart64_12.dll"))
+    if sys.platform == "linux":
+        return _collect_cudart_candidates(
+            "lib", "libcudart.so*", ("libcudart.so.13", "libcudart.so.12", "libcudart.so")
+        )
+    return []
+
+
+def get_cudart_memcpy_d2h() -> Callable[[int, int, int], None] | None:
+    """Return a cached `cudaMemcpy(dst, src, nbytes, D2H)` callable, or `None` if unavailable."""
+    global _cudart_memcpy_d2h_resolved, _cudart_memcpy_d2h_fn
+    if _cudart_memcpy_d2h_resolved:
+        return _cudart_memcpy_d2h_fn
+
+    setup_cuda_runtime()
+    _cudart_memcpy_d2h_resolved = True
+    for candidate in _iter_cudart_candidates():
+        try:
+            lib = ctypes.CDLL(candidate)
+            func = lib.cudaMemcpy
+            func.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+            func.restype = ctypes.c_int
+
+            def _memcpy_d2h(dst_ptr: int, src_ptr: int, nbytes: int, _func: Any = func) -> None:
+                rc = int(_func(dst_ptr, src_ptr, nbytes, _CUDA_MEMCPY_DEVICE_TO_HOST))
+                if rc != 0:
+                    raise RuntimeError(f"cudaMemcpy(DeviceToHost) failed with cudaError_t={rc}")
+
+            _cudart_memcpy_d2h_fn = _memcpy_d2h
+            logger.debug("Loaded cudart cudaMemcpy D2H helper from %s", candidate)
+            return _cudart_memcpy_d2h_fn
+        except OSError, AttributeError:
+            continue
+
+    logger.debug("cudart shared library not found; Boost CUDA Graph runner will use OrtValue.numpy() for D2H copy.")
+    return None
+
+
+def get_cudart_memcpy_d2d() -> Callable[[int, int, int], None] | None:
+    """Return a cached `cudaMemcpy(dst, src, nbytes, D2D)` callable, or `None` if unavailable."""
+    global _cudart_memcpy_d2d_resolved, _cudart_memcpy_d2d_fn
+    if _cudart_memcpy_d2d_resolved:
+        return _cudart_memcpy_d2d_fn
+
+    setup_cuda_runtime()
+    _cudart_memcpy_d2d_resolved = True
+    for candidate in _iter_cudart_candidates():
+        try:
+            lib = ctypes.CDLL(candidate)
+            func = lib.cudaMemcpy
+            func.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+            func.restype = ctypes.c_int
+
+            def _memcpy_d2d(dst_ptr: int, src_ptr: int, nbytes: int, _func: Any = func) -> None:
+                rc = int(_func(dst_ptr, src_ptr, nbytes, _CUDA_MEMCPY_DEVICE_TO_DEVICE))
+                if rc != 0:
+                    raise RuntimeError(f"cudaMemcpy(DeviceToDevice) failed with cudaError_t={rc}")
+
+            _cudart_memcpy_d2d_fn = _memcpy_d2d
+            logger.debug("Loaded cudart cudaMemcpy D2D helper from %s", candidate)
+            return _cudart_memcpy_d2d_fn
+        except OSError, AttributeError:
+            continue
+
+    logger.debug("cudart shared library not found; Boost TRT-RTX runner will copy pitchf history via host.")
+    return None
 
 
 def setup_cuda_runtime() -> None:
@@ -200,6 +304,8 @@ def detect_nvidia_gpus() -> list[GPUInfo]:
 
 def resolve_cuda_device_provider(
     device: DeviceConfig,
+    *,
+    enable_cuda_graph: bool = False,
 ) -> tuple[list[str], list[dict[str, Any]]]:
     """Resolve CUDAExecutionProvider options for a typed DeviceConfig."""
     import onnxruntime as ort
@@ -207,8 +313,11 @@ def resolve_cuda_device_provider(
     if "CUDAExecutionProvider" in ort.get_available_providers():
         # Pad 3D Conv1D tensors as [N, C, 1, L] (matching PyTorch's cuDNN Conv1d layout) rather than
         # ORT's default [N, C, L, 1], avoiding severe TF32 + InstanceNorm accuracy drift on ContentVec.
+        options: dict[str, Any] = {"device_id": device.device_index, "cudnn_conv1d_pad_to_nc1d": 1}
+        if enable_cuda_graph:
+            options["enable_cuda_graph"] = 1
         return (
             ["CUDAExecutionProvider"],
-            [{"device_id": device.device_index, "cudnn_conv1d_pad_to_nc1d": 1}],
+            [options],
         )
     return device._fallback_to_cpu("CUDAExecutionProvider")

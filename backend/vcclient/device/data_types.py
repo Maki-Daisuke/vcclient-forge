@@ -80,6 +80,7 @@ class DeviceConfig(BaseModel):
         model_format: str = "NeuralNetwork",
         require_static_shapes: bool = False,
         target_frames: int | None = None,
+        enable_cuda_graph: bool = False,
         **kwargs: Any,
     ) -> tuple[list[str], list[dict[str, Any]]]:
         """Resolve ONNX Runtime execution provider and options for this device descriptor."""
@@ -91,7 +92,7 @@ class DeviceConfig(BaseModel):
         if self.provider == "cuda":
             from .providers.cuda import resolve_cuda_device_provider
 
-            return resolve_cuda_device_provider(self)
+            return resolve_cuda_device_provider(self, enable_cuda_graph=enable_cuda_graph)
 
         if self.provider == "directml":
             from .providers.directml import resolve_dml_device_provider
@@ -157,7 +158,7 @@ class DeviceConfig(BaseModel):
         if self.is_cpu() or providers_list == ["CPUExecutionProvider"]:
             from .providers.cpu import configure_cpu_session_options
 
-            configure_cpu_session_options(so)
+            configure_cpu_session_options(so, allow_spinning=(patch_type == "rvc_boost_fused"))
             return so
 
         if self.provider == "directml":
@@ -211,12 +212,19 @@ class DeviceConfig(BaseModel):
             if was_trimmed:
                 trimmed_dec_frames = trim_plan.dec_frames
                 trimmed_flow_frames = trim_plan.flow_frames
+        elif patch_type == "rvc_boost_fused" and trim_plan is not None:
+            trimmed_dec_frames = trim_plan.dec_frames
+            trimmed_flow_frames = trim_plan.flow_frames
 
         # 1. Delegate provider-specific device/model preparation and static shape tuning
         if target_device.provider == "openvino":
             from .providers.openvino import prepare_openvino_model
 
             target_device, model_payload = prepare_openvino_model(target_device, model_payload, patch_type)
+        elif target_device.provider == "tensorrt_rtx":
+            from .providers.tensorrt_rtx import prepare_tensorrt_rtx_model
+
+            model_payload, patch_type = prepare_tensorrt_rtx_model(model_payload, patch_type)
         elif target_device.provider == "coreml":
             from .providers.coreml import prepare_coreml_model
 
@@ -229,6 +237,9 @@ class DeviceConfig(BaseModel):
                 flow_frames=trimmed_flow_frames,
                 upsample_rate=upsample_rate,
             )
+
+        if target_device.provider == "cuda" and patch_type == "rvc_boost_fused":
+            extra_resolve_kwargs["enable_cuda_graph"] = True
 
         # 2. Resolve provider options and configure session options
         providers_list, provider_options = target_device._resolve_provider(**extra_resolve_kwargs)

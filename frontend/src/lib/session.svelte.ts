@@ -53,6 +53,7 @@ const stagedKeys: (keyof ConfigurationEdits)[] = [
   'gpuDevice',
   'defaultChunkSeconds',
   'extraSeconds',
+  'boostMode',
 ];
 
 function mapLastErrorToApiError(lastError: SessionLastError): ApiError {
@@ -84,6 +85,7 @@ function buildSessionPayload(
   const inputMode = overrides.inputMode ?? base.inputMode;
   const computeDeviceId = overrides.gpuDevice ?? base.gpuDevice;
   const extraSeconds = overrides.extraSeconds ?? base.extraSeconds;
+  const boostMode = overrides.boostMode ?? base.boostMode ?? false;
   const inputGain = overrides.inputGain ?? base.inputGain;
   const outputGain = overrides.outputGain ?? base.outputGain;
   const highPassEnabled = overrides.highPassEnabled ?? base.highPassEnabled;
@@ -136,6 +138,7 @@ function buildSessionPayload(
     chunk_sec: chunkSec,
     pitch_estimator: estimator,
     extra_frame_sec: extraSeconds,
+    boost_mode: boostMode,
     compute_device_id: computeDeviceId,
     input_mode: inputMode,
     audio_input_device_index: overrides.inputDevice ?? base.inputDevice ?? -1,
@@ -219,6 +222,10 @@ export class NativeSession {
     return this.sessionState?.status === 'starting';
   }
 
+  get boostModeSupported() {
+    return this.catalog.boostModeSupported;
+  }
+
   get settings(): ConfigurationSnapshot | null {
     const persisted = this.catalog.settings;
     if (!persisted) return null;
@@ -226,11 +233,12 @@ export class NativeSession {
     const base: ConfigurationSnapshot = sessionSnap
       ? { ...persisted, ...sessionSnap, defaultChunkSeconds: persisted.defaultChunkSeconds }
       : { ...persisted, passThrough: false, recording: false };
-    return {
+    const merged: ConfigurationSnapshot = {
       ...base,
       ...(this.active !== true ? this.stagedConfiguration : {}),
       ...this.draft,
     };
+    return this.catalog.isMacBackend && !sessionSnap ? { ...merged, boostMode: false } : merged;
   }
 
   get currentModelId() {
@@ -670,10 +678,11 @@ export class NativeSession {
     if (key === 'pitch' && (!settings.supportsPitch || !Number.isInteger(nextValue) || nextValue < -24 || nextValue > 24)) return;
     if (key === 'formantShift') {
       if (!settings.supportsPitch || nextValue < -3 || nextValue > 3) return;
+      if (this.settings?.boostMode === true && (this.active !== false || this.starting)) return;
       const rounded = Math.round(nextValue * 10) / 10;
       nextValue = Object.is(rounded, -0) ? 0 : rounded;
     }
-    if (key === 'indexRatio' && (!settings.hasIndex || nextValue < 0 || nextValue > 1)) return;
+    if (key === 'indexRatio' && (!settings.hasIndex || this.settings?.boostMode === true || nextValue < 0 || nextValue > 1)) return;
     if (settings[key] === nextValue) return;
     this.modelDraft = { id: model.id, edits: { ...this.modelDraft?.edits, [key]: nextValue } };
     this.saved = false;
@@ -841,6 +850,11 @@ export class NativeSession {
     if (!this.canConfigure || !this.settings?.inputMode || this.settings.extraSeconds == null
       || !Number.isFinite(value) || value < 0.01 || value > 2 || value === this.settings.extraSeconds) return;
     this.edit({ extraSeconds: value }, true);
+  }
+
+  setBoostMode(enabled: boolean) {
+    if (!this.boostModeSupported || !this.canConfigure || !this.settings?.inputMode || this.settings.boostMode === enabled) return;
+    this.edit({ boostMode: enabled }, true);
   }
 
   setChunkSeconds(value: number) {
@@ -1061,10 +1075,16 @@ export class NativeSession {
     while (!this.disposed) {
       const current = this.sessionState;
       if (current && current.status !== 'starting') return current;
-      if (Date.now() >= deadline) throw new ApiError('timeout');
-      await new Promise(resolve => setTimeout(resolve, startupPollIntervalMs));
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) throw new ApiError('timeout');
+      await new Promise(resolve => setTimeout(resolve, Math.min(startupPollIntervalMs, remainingMs)));
       if (this.disposed) throw new DOMException('Disposed', 'AbortError');
-      const confirmed = await this.request(readSessionState, 8_000);
+      const pollTimeoutMs = deadline - Date.now();
+      if (pollTimeoutMs <= 0) throw new ApiError('timeout');
+      // ONNX Runtime holds the Python GIL while compiling fused Boost Mode sessions,
+      // which can block GET /api/session past 8s. Bound each poll by the remaining
+      // startupTimeoutMs budget rather than a short fixed timeout.
+      const confirmed = await this.request(readSessionState, pollTimeoutMs);
       if (this.disposed) throw new DOMException('Disposed', 'AbortError');
       this.applySessionConfirmed(confirmed);
       if (confirmed.session.status !== 'starting') return confirmed.session;
@@ -1161,6 +1181,14 @@ export class NativeSession {
         }
 
         this.warmingUp = true;
+        if (this.catalog.isMacBackend) {
+          if (this.catalog.settings?.boostMode === true) {
+            this.stagedConfiguration = { ...this.stagedConfiguration, boostMode: false };
+          } else if (this.stagedConfiguration.boostMode !== undefined) {
+            const { boostMode: _ignored, ...rest } = this.stagedConfiguration;
+            this.stagedConfiguration = rest;
+          }
+        }
         await this.applyStagedSettings();
         if (this.disposed) return;
 
@@ -1171,7 +1199,7 @@ export class NativeSession {
           base,
           this.currentModelId,
           model.settings,
-          {},
+          this.catalog.isMacBackend ? { boostMode: false } : {},
           this.recordingArmed,
         );
 

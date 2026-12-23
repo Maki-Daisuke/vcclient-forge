@@ -38,6 +38,7 @@ class UserSettings(BaseModel):
     compute_device_key: str | None = None
     default_chunk_sec: float | None = None
     extra_frame_sec: float = 0.5
+    boost_mode: bool = False
     audio_input_device_index: int = -1
     audio_input_device_channel: int = Field(default=1, ge=1)
     audio_output_device_index: int = -1
@@ -170,6 +171,7 @@ def _sync_configuration_manager(
     compute_device_id: int,
     compute_device_key: str | None,
     default_chunk_sec: float | None,
+    boost_mode: bool,
 ) -> None:
     from ..configuration_manager.configuration_manager import ConfigurationManager
 
@@ -178,6 +180,7 @@ def _sync_configuration_manager(
         cm.voice_changer_configuration.gpu_device_id_int = compute_device_id
         cm.voice_changer_configuration.compute_device_key = compute_device_key
         cm.voice_changer_configuration.default_chunk_sec = default_chunk_sec
+        cm.voice_changer_configuration.boost_mode = boost_mode
 
 
 def _read_settings_locked() -> UserSettings:
@@ -240,6 +243,7 @@ def update_settings(
             new_settings.compute_device_id,
             new_settings.compute_device_key,
             new_settings.default_chunk_sec,
+            new_settings.boost_mode,
         )
         return new_settings, compute_etag(new_settings.model_dump())
 
@@ -254,7 +258,12 @@ def persist_auto_selected_compute_device(device: DeviceConfig, default_chunk_sec
         settings.compute_device_key = device_key
         settings.default_chunk_sec = default_chunk_sec
         _atomic_write_text(_config_path(), settings.model_dump_json(indent=4))
-        _sync_configuration_manager(settings.compute_device_id, settings.compute_device_key, settings.default_chunk_sec)
+        _sync_configuration_manager(
+            settings.compute_device_id,
+            settings.compute_device_key,
+            settings.default_chunk_sec,
+            settings.boost_mode,
+        )
 
 
 def persist_measured_default_chunk_sec(device: DeviceConfig, default_chunk_sec: float) -> None:
@@ -266,7 +275,12 @@ def persist_measured_default_chunk_sec(device: DeviceConfig, default_chunk_sec: 
         settings.compute_device_key = device_key
         settings.default_chunk_sec = default_chunk_sec
         _atomic_write_text(_config_path(), settings.model_dump_json(indent=4))
-        _sync_configuration_manager(settings.compute_device_id, settings.compute_device_key, settings.default_chunk_sec)
+        _sync_configuration_manager(
+            settings.compute_device_id,
+            settings.compute_device_key,
+            settings.default_chunk_sec,
+            settings.boost_mode,
+        )
 
 
 def clear_model_id_if_matches(model_id: str) -> None:

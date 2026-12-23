@@ -9,8 +9,8 @@ timestamp: 2026-12-03T00:00:00Z
 # Per-Device ONNX Optimization & Cache Architecture
 
 > **Implementation Status Notice**:
-> - **Implemented**: Device-agnostic export-time ONNX graph optimization via `onnxscript.optimizer.optimize` in [`backend/vcclient/voice_changer/slot_manager/onnx_exporter/export2onnx.py`](../backend/vcclient/voice_changer/slot_manager/onnx_exporter/export2onnx.py).
-> - **Proposed (Not Yet Implemented)**: Content-addressed per-EP / per-device derived ONNX cache during `DeviceConfig.create_session()` and pipeline warm-up, plus optional import-time cleanup of pre-exported `.onnx` files.
+> - **Implemented**: Device-agnostic export-time ONNX graph optimization via `onnxscript.optimizer.optimize` in [`backend/vcclient/voice_changer/slot_manager/onnx_exporter/export2onnx.py`](../backend/vcclient/voice_changer/slot_manager/onnx_exporter/export2onnx.py), and the Boost Mode Tier-2 LRU derived ONNX cache (`<tempdir>/vcclient/boost_onnx_cache/`, max `2` entries) in [`backend/vcclient/device/rvc_boost.py`](../backend/vcclient/device/rvc_boost.py). See [Boost Mode Architecture & Per-EP Dispatch Rationale](./boost-mode-architecture-and-ep-dispatch-rationale.md).
+> - **Proposed (Not Yet Implemented)**: Generalizing the Tier-2 cache across Standard Mode sessions (e.g., shape-independent OpenVINO/CoreML/FP16 derived caches during `DeviceConfig.create_session()`), plus optional import-time cleanup of pre-exported `.onnx` files.
 
 ---
 

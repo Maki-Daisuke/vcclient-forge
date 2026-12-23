@@ -58,6 +58,7 @@ export interface ConfigurationSnapshot {
   noiseGate: number | null;
   defaultChunkSeconds: number | null;
   extraSeconds: number | null;
+  boostMode: boolean | null;
   ioAnalysisEnabled: boolean | null;
   processAnalysisEnabled: boolean | null;
   performanceMonitorEnabled: boolean | null;
@@ -104,6 +105,7 @@ export interface ConfigurationEdits {
   outputDeviceExclusive?: boolean;
   monitorDeviceExclusive?: boolean;
   extraSeconds?: number;
+  boostMode?: boolean;
   ioAnalysisEnabled?: boolean;
   processAnalysisEnabled?: boolean;
   performanceMonitorEnabled?: boolean;
@@ -152,6 +154,7 @@ export interface SessionSnapshotPayload {
   chunk_sec: number;
   pitch_estimator: PitchEstimator;
   extra_frame_sec: number;
+  boost_mode: boolean;
   compute_device_id: number;
   input_mode: InputMode;
   audio_input_device_index: number;

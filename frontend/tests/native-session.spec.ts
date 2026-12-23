@@ -382,6 +382,60 @@ test('surfaces async startup failure last_error cleanly when starting settles to
   await expect(page.getByRole('button', { name: '開始', exact: true })).toBeEnabled();
 });
 
+test('waits through a slow GET /api/session poll during startup without timing out early', async ({ page }) => {
+  const state = await mockSession(page);
+  await page.clock.install();
+  let releaseSession!: () => void;
+  let releaseGet!: () => void;
+  state.sessionGate = new Promise(resolve => { releaseSession = resolve; });
+  state.sessionGetGate = new Promise(resolve => { releaseGet = resolve; });
+  try {
+    await page.goto('/');
+    await page.getByRole('button', { name: '開始', exact: true }).click();
+    await expect.poll(() => state.sessionWrites.length).toBe(1);
+    await page.clock.fastForward(150);
+    await expect.poll(() => state.startupPollCount).toBe(1);
+    await page.clock.fastForward(15_000);
+    await expect(page.getByRole('status').filter({ hasText: 'ウォームアップ中' })).toBeVisible();
+    await expect(page.locator('main > .configuration-status').getByRole('alert')).toHaveCount(0);
+    state.sessionGate = null;
+    state.sessionGetGate = null;
+    releaseSession();
+    releaseGet();
+    await expect(page.getByRole('button', { name: '停止', exact: true })).toBeEnabled();
+    await expect(page.locator('main > .configuration-status').getByRole('alert')).toHaveCount(0);
+  } finally {
+    state.sessionGate = null;
+    state.sessionGetGate = null;
+    releaseSession();
+    releaseGet();
+  }
+});
+
+test('times out startup when GET /api/session remains stalled past startupTimeoutMs', async ({ page }) => {
+  const state = await mockSession(page);
+  await page.clock.install();
+  let releaseSession!: () => void;
+  let releaseGet!: () => void;
+  state.sessionGate = new Promise(resolve => { releaseSession = resolve; });
+  state.sessionGetGate = new Promise(resolve => { releaseGet = resolve; });
+  try {
+    await page.goto('/');
+    await page.getByRole('button', { name: '開始', exact: true }).click();
+    await expect.poll(() => state.sessionWrites.length).toBe(1);
+    await page.clock.fastForward(150);
+    await expect.poll(() => state.startupPollCount).toBe(1);
+    await page.clock.fastForward(180_001);
+    await expect(page.locator('main > .configuration-status').getByRole('alert')).toContainText('反映済みの可能性');
+    await expect(page.getByRole('button', { name: '開始', exact: true })).toBeDisabled();
+  } finally {
+    state.sessionGate = null;
+    state.sessionGetGate = null;
+    releaseSession();
+    releaseGet();
+  }
+});
+
 test('reloading mid-session syncs active model snapshot and locked controls', async ({ page }) => {
   const state = await mockSession(page);
   state.config.model_id = 'model_a';

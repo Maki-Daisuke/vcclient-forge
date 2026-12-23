@@ -83,6 +83,7 @@ function parseSettingsFields(config: Record<string, unknown>): ConfigurationSnap
     noiseGate: numeric(config.noise_gate),
     defaultChunkSeconds,
     extraSeconds: numeric(config.extra_frame_sec),
+    boostMode: boolean(config.boost_mode) ?? false,
     ioAnalysisEnabled: boolean(config.realtime_output_status_enabled),
     processAnalysisEnabled: boolean(config.realtime_process_status_enabled),
     performanceMonitorEnabled: boolean(config.enable_performance_monitor),
@@ -450,7 +451,7 @@ export async function loadAudioOutputRates(
   return [...new Set(rates)].sort((a, b) => a - b);
 }
 
-export interface ComputeDevice { id: number; name: string }
+export interface ComputeDevice { id: number; name: string; provider?: string }
 export interface ComputeDeviceRecommendation extends ComputeDevice { recommendedChunkSeconds: number }
 
 export async function autoSelectComputeDevice(signal: AbortSignal): Promise<ComputeDeviceRecommendation> {
@@ -473,9 +474,11 @@ export async function loadComputeDevices(signal: AbortSignal): Promise<ComputeDe
     const device = object(item);
     if (!Number.isSafeInteger(device.id) || (device.id as number) < 0 || ids.has(device.id as number)) invalidResponse();
     if (typeof device.name !== 'string' || !device.name.trim()) invalidResponse();
+    if (device.provider !== undefined && typeof device.provider !== 'string') invalidResponse();
     const id = device.id as number;
     ids.add(id);
-    return { id, name: device.name };
+    const provider = typeof device.provider === 'string' && device.provider ? device.provider : undefined;
+    return provider ? { id, name: device.name, provider } : { id, name: device.name };
   });
 }
 
@@ -495,6 +498,7 @@ const settingsEditFields: Partial<Record<keyof ConfigurationEdits, string>> = {
   outputDeviceExclusive: 'audio_output_wasapi_exclusive',
   monitorDeviceExclusive: 'audio_monitor_wasapi_exclusive',
   extraSeconds: 'extra_frame_sec',
+  boostMode: 'boost_mode',
   ioAnalysisEnabled: 'realtime_output_status_enabled',
   processAnalysisEnabled: 'realtime_process_status_enabled',
   performanceMonitorEnabled: 'enable_performance_monitor',

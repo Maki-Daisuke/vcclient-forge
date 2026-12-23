@@ -65,6 +65,8 @@ export async function mockSession(page: Page, options: { expandSections?: boolea
     gate: null as Promise<void> | null,
     modelGate: null as Promise<void> | null,
     sessionGate: null as Promise<void> | null,
+    sessionGetGate: null as Promise<void> | null,
+    startupPollCount: 0,
     asyncStartError: null as { code: string; message: string; details?: Record<string, unknown> } | null,
     modelStatus: 200,
     writes: [] as Record<string, unknown>[],
@@ -86,14 +88,18 @@ export async function mockSession(page: Page, options: { expandSections?: boolea
         index_ratio: activeModel?.index_ratio ?? 0,
         chunk_sec: activeModel?.chunk_sec ?? 0.5,
         pitch_estimator: activeModel?.pitch_estimator ?? 'rmvpe',
+        boost_mode: Boolean(state.config.boost_mode),
         ...snapshotValue,
         pass_through: state.passThrough,
         recording: state.recording,
       };
+      const lockedFields = snap?.boost_mode === true
+        ? [...LOCKED_SESSION_FIELDS, 'formant_shift']
+        : LOCKED_SESSION_FIELDS;
       return {
         status,
         snapshot: snap,
-        locked_fields: LOCKED_SESSION_FIELDS,
+        locked_fields: lockedFields,
         input_sample_rate: status === 'running' ? state.inputSampleRate : null,
         output_sample_rate: status === 'running' ? state.outputSampleRate : null,
         monitor_sample_rate: status === 'running'
@@ -236,6 +242,10 @@ export async function mockSession(page: Page, options: { expandSections?: boolea
       --state.inFlight;
     } else if (path === '/api/session') {
       if (request.method() === 'GET') {
+        if (startingFlag && state.sessionGetGate) {
+          state.startupPollCount += 1;
+          await state.sessionGetGate;
+        }
         if (state.infoFail) {
           return route.fulfill({ status: 503, json: { code: 'internal_error', message: 'Session status unavailable' } });
         }
@@ -337,6 +347,9 @@ export async function mockSession(page: Page, options: { expandSections?: boolea
       // Live session update while running
       const activeSnap = (state.buildSessionResponse().snapshot ?? {}) as Record<string, unknown>;
       const conflicting = LOCKED_SESSION_FIELDS.filter(field => payload[field] !== activeSnap[field]);
+      if (activeSnap.boost_mode === true && payload.formant_shift !== activeSnap.formant_shift) {
+        conflicting.push('formant_shift');
+      }
       if (conflicting.length > 0) {
         --state.inFlight;
         return route.fulfill({

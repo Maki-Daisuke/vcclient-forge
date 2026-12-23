@@ -130,6 +130,32 @@ def _get_tensorrt_rtx_cache_dir() -> str | None:
         return None
 
 
+def prepare_tensorrt_rtx_model(
+    model_payload: str | bytes | Path,
+    patch_type: str | None = None,
+) -> tuple[str | bytes | Path, str | None]:
+    """Prepare standard RMVPE and embedder graphs for TensorRT-RTX (selective FP16)."""
+    if not is_tensorrt_rtx_available():
+        return model_payload, patch_type
+
+    cache_dir_str = _get_tensorrt_rtx_cache_dir()
+    cache_dir = Path(cache_dir_str) if cache_dir_str is not None else TensorrtRtxCacheDir
+
+    if patch_type == "embedder":
+        from ..fp16_patch import resolve_or_build_trt_rtx_embedder_payload
+
+        patched_payload = resolve_or_build_trt_rtx_embedder_payload(model_payload, cache_dir=cache_dir)
+        return patched_payload, "embedder"
+
+    if patch_type != "rmvpe":
+        return model_payload, patch_type
+
+    from ..tensorrt_rtx_patch import resolve_or_build_trt_rtx_rmvpe_payload
+
+    patched_payload = resolve_or_build_trt_rtx_rmvpe_payload(model_payload, cache_dir=cache_dir)
+    return patched_payload, "rmvpe"
+
+
 def _build_tensorrt_rtx_provider_options(
     patch_type: str | None = None,
 ) -> dict[str, str]:
@@ -191,5 +217,6 @@ __all__ = [
     "find_tensorrt_rtx_ep_device",
     "find_tensorrt_rtx_ep_devices",
     "is_tensorrt_rtx_available",
+    "prepare_tensorrt_rtx_model",
     "setup_tensorrt_rtx_runtime",
 ]

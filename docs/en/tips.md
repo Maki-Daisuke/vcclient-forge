@@ -48,6 +48,7 @@ If a brief GPU load spike or hiccup causes noticeable voice delay (visible as a 
 
 - **Chunk frames (seconds)** (slider `0.05`–`1` s; auto-adjusted during initial device selection): Controls how much audio is processed per step. Smaller values reduce latency but require faster inference.
 - **Extra frames (seconds)** (slider `0.01`–`2` s; default `0.5` s): Gives the model extra past context for pitch and timbre continuity. Higher values can improve stability and quality at the cost of extra compute per chunk; lower values reduce compute load.
+- **Boost Mode** (default OFF): Uses fused or device-chained inference graphs to lower **Conversion time** without disabling live **Pitch Adjustment** or **Input Pitch Shift**. Set **Formant Shift** before clicking **Start** because it is locked during conversion in Boost Mode, and turn Boost Mode off when you want to use **Index Rate** retrieval.
 
 ### RMVPE vs. FCPE Pitch Estimator
 

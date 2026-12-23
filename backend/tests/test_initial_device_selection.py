@@ -98,7 +98,8 @@ def test_failed_pipeline_is_collected_before_next_device(monkeypatch: pytest.Mon
 
     refs: list[weakref.ReferenceType[CyclicPipeline]] = []
 
-    def probe(_slot):
+    def probe(_slot, *, boost_mode: bool = False):
+        assert boost_mode is False
         assert all(ref() is None for ref in refs)
         pipeline = CyclicPipeline()
         refs.append(weakref.ref(pipeline))
@@ -136,7 +137,8 @@ def test_first_start_tries_next_device_without_saving_and_raises_when_all_fail(
     )
     attempted: list[int] = []
 
-    def probe(_slot):
+    def probe(_slot, *, boost_mode: bool = False):
+        assert boost_mode is False
         assert not manager.save_voice_changer_configuration.called
         attempted.append(config.gpu_device_id_int)
         pipeline = MagicMock()
@@ -280,7 +282,13 @@ def test_recommend_and_measure_chunk_sec_probe_at_020_and_benchmark(monkeypatch:
     probed_chunks: list[float] = []
     pipelines: list[MagicMock] = []
 
-    def fake_pipeline(slot: RVCSlotInfo, *, device: DeviceConfig | int | None = None) -> MagicMock:
+    def fake_pipeline(
+        slot: RVCSlotInfo,
+        *,
+        device: DeviceConfig | int | None = None,
+        boost_mode: bool = False,
+    ) -> MagicMock:
+        assert boost_mode is False
         probed_chunks.append(slot.chunk_sec)
         p = MagicMock()
         p.bound_device = device
@@ -352,3 +360,75 @@ def test_get_probe_slot_info_prefers_f0_models_with_nof0_fallback(
         assert slot is not None
         assert slot.model_id == created_ids[expected_index]
         assert slot.is_f0 is expected_is_f0
+
+
+def test_recommend_and_measure_with_real_pipeline_when_boost_mode_enabled(
+    synthetic_rvc_modules: MinimalRvcOnnxModels,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vcclient.device import rvc_boost
+
+    boost_cache = tmp_path / "boost_cache"
+    monkeypatch.setattr(rvc_boost, "BoostOnnxCacheDir", boost_cache)
+
+    config = VoiceChangerConfiguration(boost_mode=True)
+    manager = MagicMock()
+    manager.get_voice_changer_configuration.return_value = config
+    monkeypatch.setattr(ConfigurationManager, "get_instance", lambda: manager)
+
+    cpu_device = _device(0, "cpu", device_type="CPU")
+    monkeypatch.setattr(device_selector, "get_device_catalog", lambda: [cpu_device])
+    monkeypatch.setattr(device_selector, "get_device", lambda _idx: cpu_device)
+
+    slot = RVCSlotInfo(
+        slot_index=0,
+        model_id="boost-probe",
+        voice_changer_type="RVC",
+        model_file=synthetic_rvc_modules.rvc_f0_768,
+        is_f0=True,
+        sample_rate=40000,
+        emb_channels=768,
+    )
+    selected_device, rec_chunk = device_selector.recommend_compute_device_and_chunk(slot=slot)
+    measured_chunk = device_selector.measure_recommended_chunk_sec_for_device(0, slot=slot)
+
+    assert selected_device.id == 0
+    assert rec_chunk in (0.15, 0.20, 0.35, 0.50)
+    assert measured_chunk in (0.15, 0.20, 0.35, 0.50)
+    assert config.boost_mode is True
+    assert not list(boost_cache.glob("*.onnx")) if boost_cache.exists() else True
+
+
+def test_verify_device_sessions_supports_boost_fused_and_gpu_chain_pipelines(
+    synthetic_rvc_modules: MinimalRvcOnnxModels,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.test_rvc_progressive_trim import _build_structured_rvc_onnx
+    from vcclient.device import rvc_boost
+
+    monkeypatch.setattr(rvc_boost, "BoostOnnxCacheDir", tmp_path / "boost_cache")
+    model_path = _build_structured_rvc_onnx(
+        tmp_path / "boost_verify.onnx",
+        is_f0=True,
+        channels=768,
+        upsample_rate=400,
+    )
+    slot = RVCSlotInfo(
+        slot_index=0,
+        model_id="boost-verify",
+        voice_changer_type="RVC",
+        model_file=model_path,
+        is_f0=True,
+        sample_rate=40000,
+        emb_channels=768,
+    )
+
+    fused_pipeline = RVCPipeline(slot, device=0, extra_frame_sec=0.1, boost_mode=True)
+    assert fused_pipeline._boost_fused_runner is not None
+    assert not hasattr(fused_pipeline, "rvc")
+    assert len(fused_pipeline.get_onnx_sessions()) == 1
+    device_selector._verify_device_sessions(fused_pipeline, _device(0, "cpu", device_type="CPU"))
+    with pytest.raises(RuntimeError, match="CUDAExecutionProvider"):
+        device_selector._verify_device_sessions(fused_pipeline, _device(1, "cuda"))
