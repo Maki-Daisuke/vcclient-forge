@@ -7,7 +7,9 @@ formant warping, Mel quantization, and progressively trimmed RVC into one static
   `cudart` D2D pitch-history copy (`next_pitchf -> prev_pitchf`) to avoid CUDA Graph pointer-swap misses.
 - `cuda`: selective FP16, baked `rvc_p_len`, `STFT -> Conv1D` DFT rewrite, and `enable_cuda_graph=1`
   with dual `gpu_graph_id` ping-pong capture.
-- `directml`, `cpu`, `openvino` GPU, `coreml`, `webgpu`, and CPU fallback: double-buffered host `IOBinding`.
+- `openvino` GPU, `directml`: selective FP16 and baked `rvc_p_len` (plus `STFT -> Conv1D` rewrite for
+  `openvino` GPU `FCPE`) with double-buffered host `IOBinding`.
+- `cpu`, `coreml`, `webgpu`, and CPU fallback: double-buffered host `IOBinding`.
 """
 
 from __future__ import annotations
@@ -38,7 +40,7 @@ from .tensorrt_rtx_patch import _convert_rmvpe_resunet_to_fp16
 
 BoostOnnxCacheDir = Path(tempfile.gettempdir()) / "vcclient" / "boost_onnx_cache"
 BOOST_CACHE_MAX_ENTRIES = 2
-BOOST_RECIPE_VERSION = "v5"
+BOOST_RECIPE_VERSION = "v7"
 
 _RMVPE_HOP_SAMPLES = 160
 _RMVPE_BLOCK_FRAMES = 32
@@ -909,11 +911,15 @@ def _build_boost_fused_file(
     apply_openvino_patch: bool,
     apply_cuda_graph_patch: bool = False,
     apply_fp16_patch: bool = False,
+    bake_p_len: bool = False,
+    rewrite_stft: bool = False,
 ) -> tuple[int, int]:
     """Build a single static-shape fused ONNX model at `out_path`.
 
     Returns `(up_frames, out_samples)`.
     """
+    effective_bake_p_len = bake_p_len or apply_cuda_graph_patch
+    effective_rewrite_stft = rewrite_stft or apply_cuda_graph_patch
     loaded_rvc = _load_trimmed_rvc_model(rvc_path, trim_plan, apply_openvino_patch=apply_openvino_patch)
     if loaded_rvc is None:
         raise ValueError(f"Model {rvc_path.name} is not compatible with Boost Mode graph fusion.")
@@ -955,7 +961,7 @@ def _build_boost_fused_file(
     inputs: list[onnx.ValueInfoProto] = [
         helper.make_tensor_value_info("audio", TensorProto.FLOAT, [1, convert_size]),
     ]
-    if apply_cuda_graph_patch:
+    if effective_bake_p_len:
         inits.append(helper.make_tensor("rvc_p_len", TensorProto.INT64, [1], [enc_frames]))
     else:
         inputs.append(helper.make_tensor_value_info("p_len", TensorProto.INT64, [1]))
@@ -1040,11 +1046,11 @@ def _build_boost_fused_file(
             pitch_model, n_rmv_fp16 = _convert_rmvpe_resunet_to_fp16(pitch_model)
             if n_rmv_fp16 > 0:
                 logger.info("Converted %d RMVPE ResU-Net fused node(s) to FP16.", n_rmv_fp16)
-        if apply_cuda_graph_patch:
+        if effective_rewrite_stft:
             rewritten_stft = rewrite_stft_nodes_to_conv1d(pitch_model.graph)
             if rewritten_stft > 0:
                 logger.info(
-                    "Rewrote %d %s STFT node(s) to Conv1D DFT for CUDA Graph capture compatibility.",
+                    "Rewrote %d %s STFT node(s) to Conv1D DFT for GPU/CUDA Graph compatibility.",
                     rewritten_stft,
                     pitch_estimator_type.upper(),
                 )
@@ -1290,7 +1296,7 @@ def _build_boost_fused_file(
         )
         outputs.append(helper.make_tensor_value_info("next_pitchf", TensorProto.FLOAT, [1, up_frames]))
 
-    if not apply_cuda_graph_patch:
+    if not effective_bake_p_len:
         for node in rvc_model.graph.node:
             for i, val in enumerate(node.input):
                 if val == "rvc_p_len":
@@ -1333,6 +1339,7 @@ class BoostFusedRunner:
         is_f0: bool,
         cuda_graph_enabled: bool = False,
         fixed_gpu_iobinding: bool = False,
+        bake_p_len: bool = False,
         device_index: int = 0,
     ) -> None:
         self.onnx_session = session
@@ -1345,6 +1352,7 @@ class BoostFusedRunner:
         self.out_samples = out_samples
         self.is_f0 = is_f0
         self.cuda_graph_enabled = cuda_graph_enabled
+        self._has_p_len_input = not (cuda_graph_enabled or bake_p_len)
         self._fixed_gpu_iobinding = False
         self._device_index = device_index
 
@@ -1581,7 +1589,8 @@ class BoostFusedRunner:
 
         io.clear_binding_inputs()
         io.bind_cpu_input("audio", audio_2d)
-        io.bind_cpu_input("p_len", self._p_len_buf)
+        if self._has_p_len_input:
+            io.bind_cpu_input("p_len", self._p_len_buf)
         if self._pitchf_bufs is not None:
             self._pitch_scale_buf[0] = 1.0 if pitch_shift == 0 else float(2.0 ** (pitch_shift / 12.0))
             io.bind_cpu_input("prev_pitchf", self._pitchf_bufs[slot])
@@ -1623,7 +1632,9 @@ def try_build_boost_fused_runner(
     apply_ov = device.provider == "openvino"
     is_trt_rtx = device.provider == "tensorrt_rtx"
     apply_cuda_cg = device.provider == "cuda"
-    apply_fp16 = device.provider in ("cuda", "tensorrt_rtx")
+    bake_p_len = device.provider in ("cuda", "openvino", "directml")
+    rewrite_stft = apply_cuda_cg or (apply_ov and is_f0 and pitch_estimator_type == "fcpe")
+    apply_fp16 = device.provider in ("cuda", "tensorrt_rtx", "openvino", "directml")
     formant_key = round(float(formant_shift), 4) if (is_f0 and abs(formant_shift) >= 1e-6) else 0.0
     key_payload: dict[str, Any] = {
         "kind": "fused",
@@ -1647,6 +1658,8 @@ def try_build_boost_fused_runner(
         "formant_shift": formant_key,
         "ov_patch": apply_ov,
         "cuda_cg": apply_cuda_cg,
+        "bake_p_len": bake_p_len,
+        "rewrite_stft": rewrite_stft,
         "fp16": apply_fp16,
     }
 
@@ -1670,6 +1683,8 @@ def try_build_boost_fused_runner(
             apply_openvino_patch=apply_ov,
             apply_cuda_graph_patch=apply_cuda_cg,
             apply_fp16_patch=apply_fp16,
+            bake_p_len=bake_p_len,
+            rewrite_stft=rewrite_stft,
         )
         build_meta["up_frames"] = up_frames
         build_meta["out_samples"] = out_samples
@@ -1741,6 +1756,7 @@ def try_build_boost_fused_runner(
         is_f0=is_f0,
         cuda_graph_enabled=apply_cuda_cg,
         fixed_gpu_iobinding=is_trt_rtx,
+        bake_p_len=bake_p_len,
         device_index=device.device_index,
     )
 

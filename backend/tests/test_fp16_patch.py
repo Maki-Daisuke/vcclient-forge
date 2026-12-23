@@ -230,3 +230,53 @@ def test_boost_builders_preserve_trimmed_length_with_selective_fp16(
     assert any(dt == TensorProto.FLOAT16 for dt in _init_dtype_map(mf).values())
     assert mf.graph.input[0].type.tensor_type.elem_type == TensorProto.FLOAT
     assert mf.graph.output[0].type.tensor_type.elem_type == TensorProto.FLOAT
+
+
+def test_convert_rvc_selective_fp16_preserves_speaker_conditioning_convs(tmp_path: Path) -> None:
+    rng = np.random.default_rng(5)
+    w_flow_cond = rng.standard_normal((4, 4, 1), dtype=np.float32) * 0.1
+    w_dec_cond = rng.standard_normal((4, 4, 1), dtype=np.float32) * 0.1
+    w_regular = rng.standard_normal((4, 4, 1), dtype=np.float32) * 0.1
+
+    nodes = [
+        helper.make_node("Conv", ["g", "w_flow_cond"], ["fc_out"], name="/flow/flows.0/enc/cond_layer/Conv"),
+        helper.make_node("Conv", ["g", "w_dec_cond"], ["dc_out"], name="/dec/cond/Conv"),
+        helper.make_node("Conv", ["x", "w_regular"], ["reg_out"], name="/dec/resblocks.0/convs1.0/Conv"),
+        helper.make_node("Add", ["fc_out", "dc_out"], ["cond_sum"], name="/dec/Add_cond"),
+        helper.make_node("Add", ["cond_sum", "reg_out"], ["audio"], name="/dec/Add_out"),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        "rvc_cond_fp32_test",
+        [
+            helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4, 8]),
+            helper.make_tensor_value_info("g", TensorProto.FLOAT, [1, 4, 1]),
+        ],
+        [helper.make_tensor_value_info("audio", TensorProto.FLOAT, [1, 4, 8])],
+        initializer=[
+            numpy_helper.from_array(w_flow_cond, name="w_flow_cond"),
+            numpy_helper.from_array(w_dec_cond, name="w_dec_cond"),
+            numpy_helper.from_array(w_regular, name="w_regular"),
+        ],
+    )
+    model = helper.make_model(graph, ir_version=8, opset_imports=[helper.make_opsetid("", 17)])
+    onnx.checker.check_model(model)
+
+    converted, count = convert_rvc_to_selective_fp16(model)
+    assert count > 0
+    onnx.checker.check_model(converted)
+
+    init_dtypes = _init_dtype_map(converted)
+    assert init_dtypes["w_flow_cond"] == TensorProto.FLOAT
+    assert init_dtypes["w_dec_cond"] == TensorProto.FLOAT
+    assert "w_flow_cond__fp16" not in init_dtypes
+    assert "w_dec_cond__fp16" not in init_dtypes
+    assert init_dtypes["w_regular__fp16"] == TensorProto.FLOAT16
+
+    feed = {
+        "x": rng.uniform(-0.2, 0.2, (1, 4, 8)).astype(np.float32),
+        "g": rng.uniform(-0.2, 0.2, (1, 4, 1)).astype(np.float32),
+    }
+    ref = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, feed)[0]
+    actual = ort.InferenceSession(converted.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, feed)[0]
+    np.testing.assert_allclose(actual, ref, atol=1e-2, rtol=1e-2)

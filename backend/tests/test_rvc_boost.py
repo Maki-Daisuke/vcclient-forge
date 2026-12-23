@@ -1292,3 +1292,273 @@ def test_boost_fused_tensorrt_rtx_end_to_end_and_zero_alloc(
         tracemalloc.stop()
         gc.enable()
     assert peak < 4096, f"Expected TRT-RTX Boost fused steady-state peak < 4096 B, got {peak} B"
+
+
+@pytest.mark.parametrize(
+    ("is_f0", "pitch_estimator_type"),
+    [
+        (True, "rmvpe"),
+        (True, "fcpe"),
+        (False, None),
+    ],
+)
+def test_boost_fused_bake_p_len_without_stft_rewrite(
+    synthetic_rvc_modules: MinimalRvcOnnxModels,
+    tmp_path: Path,
+    is_f0: bool,
+    pitch_estimator_type: str | None,
+) -> None:
+    from vcclient.device.rvc_trim_patch import calculate_rvc_trim_plan
+
+    rvc_path = _build_structured_rvc_for_boost(
+        tmp_path / f"bake_rvc_{'f0' if is_f0 else 'nof0'}.onnx", is_f0=is_f0, emb_channels=768
+    )
+    pitch_path = (
+        _build_stft_pitch_onnx(tmp_path / f"bake_{pitch_estimator_type}.onnx", estimator_type=pitch_estimator_type)
+        if is_f0 and pitch_estimator_type is not None
+        else None
+    )
+    trim_plan = calculate_rvc_trim_plan(0.08, 0.40, max_formant_shift=0.0)
+    stock_out = tmp_path / "fused_stock_bake.onnx"
+    baked_out = tmp_path / "fused_baked_only.onnx"
+
+    up_s, samples_s = rvc_boost._build_boost_fused_file(
+        stock_out,
+        embedder_path=synthetic_rvc_modules.embedder,
+        embedder_output_name="unit12",
+        emb_channels=768,
+        pitch_path=pitch_path,
+        pitch_estimator_type=pitch_estimator_type,
+        rvc_path=rvc_path,
+        is_f0=is_f0,
+        convert_size=8480,
+        hop_frames=8,
+        extra_frame_sec=0.40,
+        trim_plan=trim_plan,
+        formant_shift=0.0,
+        apply_openvino_patch=False,
+        apply_cuda_graph_patch=False,
+        bake_p_len=False,
+    )
+    up_b, samples_b = rvc_boost._build_boost_fused_file(
+        baked_out,
+        embedder_path=synthetic_rvc_modules.embedder,
+        embedder_output_name="unit12",
+        emb_channels=768,
+        pitch_path=pitch_path,
+        pitch_estimator_type=pitch_estimator_type,
+        rvc_path=rvc_path,
+        is_f0=is_f0,
+        convert_size=8480,
+        hop_frames=8,
+        extra_frame_sec=0.40,
+        trim_plan=trim_plan,
+        formant_shift=0.0,
+        apply_openvino_patch=False,
+        apply_cuda_graph_patch=False,
+        bake_p_len=True,
+    )
+    assert (up_b, samples_b) == (up_s, samples_s)
+    onnx.checker.check_model(str(baked_out))
+    baked_model = onnx.load(str(baked_out))
+    assert "p_len" not in [inp.name for inp in baked_model.graph.input]
+    assert "rvc_p_len" in [init.name for init in baked_model.graph.initializer]
+    if is_f0:
+        assert any(n.op_type == "STFT" for n in baked_model.graph.node)
+
+    rng = np.random.default_rng(109)
+    audio = rng.uniform(-0.2, 0.2, (1, 8480)).astype(np.float32)
+    stock_feed: dict[str, np.ndarray] = {"audio": audio, "p_len": np.array([trim_plan.enc_frames], dtype=np.int64)}
+    baked_feed: dict[str, np.ndarray] = {"audio": audio}
+    if is_f0:
+        pf = np.zeros((1, up_b), dtype=np.float32)
+        ps = np.array([1.0], dtype=np.float32)
+        stock_feed["prev_pitchf"] = pf
+        stock_feed["pitch_scale"] = ps
+        baked_feed["prev_pitchf"] = pf
+        baked_feed["pitch_scale"] = ps
+
+    stock_res = ort.InferenceSession(str(stock_out), providers=["CPUExecutionProvider"]).run(None, stock_feed)
+    baked_res = ort.InferenceSession(str(baked_out), providers=["CPUExecutionProvider"]).run(None, baked_feed)
+    for actual, expected in zip(baked_res, stock_res):
+        np.testing.assert_allclose(actual, expected, atol=2e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize(
+    ("provider", "device_type", "ep_name", "is_f0", "pitch_estimator_type", "expected_rewrite_stft"),
+    [
+        ("openvino", "GPU", "OpenVINOExecutionProvider", False, None, False),
+        ("openvino", "GPU", "OpenVINOExecutionProvider", True, "rmvpe", False),
+        ("openvino", "GPU", "OpenVINOExecutionProvider", True, "fcpe", True),
+        ("directml", "GPU", "DmlExecutionProvider", False, None, False),
+        ("directml", "GPU", "DmlExecutionProvider", True, "fcpe", False),
+    ],
+)
+def test_try_build_boost_fused_runner_openvino_and_directml_enable_fp16_and_bake_p_len(
+    synthetic_rvc_modules: MinimalRvcOnnxModels,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    device_type: str,
+    ep_name: str,
+    is_f0: bool,
+    pitch_estimator_type: str | None,
+    expected_rewrite_stft: bool,
+) -> None:
+    from unittest.mock import MagicMock
+
+    from vcclient.device.rvc_trim_patch import calculate_rvc_trim_plan
+
+    seen_keys: list[dict[str, object]] = []
+    fake_cache = tmp_path / f"{provider}_{pitch_estimator_type or 'nof0'}_fused.onnx"
+    fake_cache.write_bytes(b"placeholder")
+
+    def _fake_resolve(key_payload, _builder_fn, **_kwargs):
+        seen_keys.append(dict(key_payload))
+        return fake_cache
+
+    bound_inputs: list[str] = []
+    fake_io = MagicMock()
+    fake_io.bind_cpu_input.side_effect = lambda name, _arr: bound_inputs.append(name)
+
+    fake_sess = MagicMock()
+    fake_sess.get_providers.return_value = [ep_name, "CPUExecutionProvider"]
+    fake_out = MagicMock()
+    fake_out.shape = [5600]
+    fake_sess.get_outputs.return_value = [fake_out]
+    fake_pf_in = MagicMock()
+    fake_pf_in.name = "prev_pitchf"
+    fake_pf_in.shape = [1, 52]
+    fake_sess.get_inputs.return_value = [fake_pf_in] if is_f0 else []
+    fake_sess.io_binding.return_value = fake_io
+
+    dev = DeviceConfig(
+        id=1,
+        canonical_id=f"{provider}:0",
+        provider=provider,  # type: ignore[arg-type]
+        device_index=0,
+        device_type=device_type,  # type: ignore[arg-type]
+        name=f"[{provider}] Mock GPU",
+    )
+    monkeypatch.setattr(rvc_boost, "resolve_or_build_cached_onnx", _fake_resolve)
+    monkeypatch.setattr(
+        DeviceConfig,
+        "create_session",
+        lambda *_args, **_kwargs: (fake_sess, [ep_name, "CPUExecutionProvider"], [{}, {}]),
+    )
+
+    rvc_path = synthetic_rvc_modules.rvc_f0_768 if is_f0 else synthetic_rvc_modules.rvc_nof0_768
+    pitch_path = (
+        (synthetic_rvc_modules.fcpe if pitch_estimator_type == "fcpe" else synthetic_rvc_modules.rmvpe)
+        if is_f0
+        else None
+    )
+    runner = rvc_boost.try_build_boost_fused_runner(
+        device=dev,
+        embedder_path=synthetic_rvc_modules.embedder,
+        embedder_output_name="unit12",
+        emb_channels=768,
+        pitch_path=pitch_path,
+        pitch_estimator_type=pitch_estimator_type,
+        rvc_path=rvc_path,
+        is_f0=is_f0,
+        convert_size=8480,
+        hop_frames=8,
+        extra_frame_sec=0.40,
+        sample_rate=40000,
+        trim_plan=calculate_rvc_trim_plan(0.08, 0.40, max_formant_shift=0.0),
+        formant_shift=0.0,
+    )
+    assert runner is not None
+    assert len(seen_keys) == 1
+    assert seen_keys[0]["fp16"] is True
+    assert seen_keys[0]["bake_p_len"] is True
+    assert seen_keys[0]["rewrite_stft"] is expected_rewrite_stft
+    assert seen_keys[0]["cuda_cg"] is False
+    assert seen_keys[0]["ov_patch"] is (provider == "openvino")
+    assert runner._has_p_len_input is False
+
+    runner.run(np.zeros(8480, dtype=np.float32), pitch_shift=0)
+    assert "audio" in bound_inputs
+    assert "p_len" not in bound_inputs
+
+
+@pytest.mark.parametrize("provider", ["directml", "openvino"])
+def test_boost_fused_intel_arc_directml_and_openvino_end_to_end(
+    synthetic_rvc_modules: MinimalRvcOnnxModels,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+) -> None:
+    import gc
+    import tracemalloc
+
+    from vcclient.device import reload_device_catalog
+    from vcclient.device.providers.openvino import is_openvino_available
+
+    if provider == "directml" and "DmlExecutionProvider" not in ort.get_available_providers():
+        pytest.skip("DmlExecutionProvider not available in current ONNX Runtime environment")
+    if provider == "openvino" and not is_openvino_available():
+        pytest.skip("OpenVINOExecutionProvider not available in current ONNX Runtime environment")
+
+    catalog = reload_device_catalog()
+    target_dev = next((d for d in catalog if d.provider == provider and d.device_type == "GPU"), None)
+    if target_dev is None:
+        pytest.skip(f"No {provider} GPU device detected in device catalog")
+
+    monkeypatch.setattr(rvc_boost, "BoostOnnxCacheDir", tmp_path / f"{provider}_boost_cache")
+    rvc_path = _build_structured_rvc_for_boost(tmp_path / f"{provider}_rvc_f0.onnx", is_f0=True, emb_channels=768)
+    slot = RVCSlotInfo(
+        slot_index=0,
+        model_id=f"{provider}_boost_e2e",
+        voice_changer_type="RVC",
+        inferencer_type="onnxRVC",
+        model_file=rvc_path,
+        is_f0=True,
+        sample_rate=40000,
+        emb_channels=768,
+        chunk_sec=0.08,
+        pitch_estimator="rmvpe",
+        index_ratio=0.0,
+        formant_shift=0.0,
+    )
+    snap = [
+        SessionSnapshot(
+            model_id=f"{provider}_boost_e2e",
+            chunk_sec=0.08,
+            extra_frame_sec=0.40,
+            boost_mode=True,
+            noise_gate=-40.0,
+            pitch_shift=0,
+            index_ratio=0.0,
+            formant_shift=0.0,
+            pitch_estimator="rmvpe",
+        )
+    ]
+    pipe = RVCPipeline(slot, device=target_dev.id, extra_frame_sec=0.40, snapshot_getter=lambda: snap[0])
+    assert pipe._boost_fused_runner is not None
+    assert pipe._boost_fused_runner._has_p_len_input is False
+    fused_model = onnx.load(str(pipe._boost_fused_runner.cache_path))
+    assert "p_len" not in [inp.name for inp in fused_model.graph.input]
+    assert "rvc_p_len" in [init.name for init in fused_model.graph.initializer]
+    assert any(init.data_type == TensorProto.FLOAT16 for init in fused_model.graph.initializer)
+
+    rng = np.random.default_rng(91)
+    for _ in range(4):
+        out = pipe.run(rng.uniform(0.05, 0.25, 1280).astype(np.float32), real_crossfade_sec=0.03)
+        assert np.all(np.isfinite(out))
+
+    steady_chunk = rng.uniform(0.05, 0.25, 1280).astype(np.float32)
+    for _ in range(4):
+        pipe.run(steady_chunk, real_crossfade_sec=0.03)
+
+    gc.disable()
+    tracemalloc.start()
+    try:
+        for _ in range(6):
+            pipe.run(steady_chunk, real_crossfade_sec=0.03)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+        gc.enable()
+    assert peak < 4096, f"Expected {provider} Boost steady-state peak < 4096 B, got {peak} B"

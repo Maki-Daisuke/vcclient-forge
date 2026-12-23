@@ -16,7 +16,7 @@ from onnx import TensorProto, helper, numpy_helper, shape_inference
 
 from vcclient.logger import logger
 
-FP16_PATCH_VERSION = "v1"
+FP16_PATCH_VERSION = "v2"
 _FP16_MAX = 65504.0
 
 RVC_FP32_OPS: frozenset[str] = frozenset(
@@ -292,14 +292,18 @@ def convert_rvc_to_selective_fp16(
     *,
     include_prefixes: tuple[str, ...] | None = None,
 ) -> tuple[onnx.ModelProto, int]:
-    """Convert eligible RVC compute nodes to FP16 while keeping norms, softmax, `m_source`, and RNG ops FP32."""
+    """Convert eligible RVC compute nodes to FP16 while keeping norms, softmax, `m_source`, conditioning convs, and RNG ops FP32.
+
+    Speaker-conditioning 1x1 convolutions (`cond_layer`, `dec/cond`) stay in FP32 to avoid
+    large output RMS inflation on OpenVINO GPU.
+    """
     has_compute = any(n.op_type in ("Conv", "ConvTranspose", "MatMul") for n in model.graph.node)
     if not has_compute:
         return model, 0
     return convert_graph_selective_fp16(
         model,
         fp32_op_types=RVC_FP32_OPS,
-        fp32_name_substrings=("m_source",),
+        fp32_name_substrings=("m_source", "cond_layer", "dec/cond"),
         include_prefixes=include_prefixes,
     )
 

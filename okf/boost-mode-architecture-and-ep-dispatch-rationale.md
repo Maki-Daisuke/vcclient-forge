@@ -61,11 +61,11 @@ Measured through `RVCPipeline(..., boost_mode=False|True)` (`10` warmups + `60` 
 
 ### `CUDA` Selective FP16 & CUDA Graph Measurements (RTX 4090 `P0` / `P2`)
 
-With `backend/vcclient/device/fp16_patch.py` (`BOOST_RECIPE_VERSION = "v5"`), canonical `.onnx` assets remain FP32 while derived Boost caches convert:
+With `backend/vcclient/device/fp16_patch.py` (`FP16_PATCH_VERSION = "v2"`, `BOOST_RECIPE_VERSION = "v7"`), canonical `.onnx` assets remain FP32 while derived Boost caches convert:
 
 - **Embedders (`ContentVec`, `rinna_hubert_base`)**: Transformer layers to `FLOAT16`, keeping `feature_extractor` and `InstanceNormalization` in `FLOAT32`.
 - **`RMVPE`**: ResU-Net subgraph to `FLOAT16` (reusing `_convert_rmvpe_resunet_to_fp16`), keeping `STFT` / Mel extraction, integer `Shape`/`Pad` math, and `BiGRU`/decode in `FLOAT32`/`INT64`. `FCPE` remains `FLOAT32`.
-- **`RVC`**: Eligible `Conv`/`ConvTranspose`/`MatMul`/activation ops to `FLOAT16` **after** `patch_rvc_model_for_progressive_trim` (so original FP32 weight names remain intact during trimming), keeping norms, `Softmax`, `Exp`, `m_source` (`CumSum`/`Sin`/`Resize`), RNG ops, and graph I/O in `FLOAT32`.
+- **`RVC`**: Eligible `Conv`/`ConvTranspose`/`MatMul`/activation ops to `FLOAT16` **after** `patch_rvc_model_for_progressive_trim` (so original FP32 weight names remain intact during trimming), keeping norms, `Softmax`, `Exp`, `m_source` (`CumSum`/`Sin`/`Resize`), speaker-conditioning `1x1` convs (`cond_layer`, `dec/cond` — avoids `+20% to +38%` RMS inflation on OpenVINO GPU), RNG ops, and graph I/O in `FLOAT32`.
 
 Measured through production `RVCPipeline(..., boost_mode=True)` on RTX 4090 (`onnxruntime-gpu 1.32.0`, `P0` locked clocks, `jvs003.wav`, `p50 / p95 ms`):
 
@@ -130,16 +130,57 @@ Key findings from the clock sweep:
 - Dropping both core (`4.3x`) and VRAM (`12.7x`) clocks together (`P2 -> P5 645 / 810 MHz`) slowed all three runners by `4.1–4.6x`, tracking the core clock drop rather than a disproportionate `CUDA` VRAM-bandwidth cliff. Core-only vs VRAM-only isolation has not been tested.
 - Under **default unlocked power management**, `80 ms` periodic bursts left VRAM at `405 MHz` (`P8`) for every single one of the `150` chunks across all three runners, slowing inference `8–13x`. `CUDA Boost` reached `82.53–83.54 ms` max latency (exceeding the `80 ms` chunk interval) even while the driver raised its core clock higher (`315–435 MHz`) than `TensorRT-RTX` (`210–285 MHz`). At identical `210 / 405 MHz` chunks, `TensorRT-RTX 1B` remained faster (`f0_fcpe`: `41.67` vs `69.16 ms`; `nof0`: `34.07` vs `51.47 ms`).
 
+### Intel Arc 140V GPU (`OpenVINO` & `DirectML`) Production `RVCPipeline` Measurements
+
+Measured on **Windows 11, Intel Core Ultra 7 268V / Intel Arc 140V GPU (`16GB` unified)** with `onnxruntime-directml 1.24.4` and `onnxruntime-ep-openvino 1.8.1`, using real Japanese speech (`misc/context-study/audio/jvs003.wav` resampled `24 kHz -> 16 kHz`, `0.5 s` offset, `4` warmup chunks + `~4.0 s` active speech, `noise_gate = -80.0`), `BOOST_RECIPE_VERSION = "v7"`, `FP16_PATCH_VERSION = "v2"`. Values are `p50 / p95 ms` (`unpaced` / `paced`). All cases produced `nonfinite = 0`.
+
+| Model & Settings | EP | Standard `u` / `p` (`ms`) | Boost `u` / `p` (`ms`) | Boost `init` (`s`) | Live `rms_r` | Live `uv` / `f0_med` |
+| --- | --- | --- | --- | ---: | ---: | --- |
+| **`あみたろ`** (`v2/768`, RMVPE, `0.08s/0.40s`) | **OpenVINO GPU** | `52.08/56.05` / `57.96/59.56` | **`20.38/23.28` / `25.53/26.26`** | `18.06` | `0.950` | `100.0%` / `0.002 Hz` |
+| **`あみたろ`** (`v2/768`, RMVPE, `0.08s/0.40s`) | **DirectML** | `87.02/91.01` / `87.63/90.79` | **`15.04/16.58` / `19.26/20.19`** | `18.41` | `0.989` | `100.0%` / `0.002 Hz` |
+| **`あみたろ`** (`v2/768`, FCPE, `0.08s/0.40s`) | **OpenVINO GPU** | `37.97/42.10` / `44.47/48.66` | **`17.21/18.81` / `21.84/23.27`** | `11.87` | `0.910` | `100.0%` / `0.000 Hz` |
+| **`あみたろ`** (`v2/768`, FCPE, `0.08s/0.40s`) | **DirectML** | `50.02/53.52` / `55.13/59.77` | **`13.41/15.03` / `16.05/16.70`** | `8.36` | `0.999` | `100.0%` / `0.000 Hz` |
+| **`NatsumeIroha`** (`v1/256`, RMVPE, `0.15s/1.471s`, `fs=1.0`, `ps=6`) | **OpenVINO GPU** | `82.99/100.89` / `90.28/95.73` | **`41.79/44.27` / `44.07/46.39`** | `17.76` | `0.973` | `100.0%` / `0.002 Hz` |
+| **`NatsumeIroha`** (`v1/256`, RMVPE, `0.15s/1.471s`, `fs=1.0`, `ps=6`) | **DirectML** | `110.59/113.15` / `119.10/123.24` | **`25.06/26.46` / `28.44/30.58`** | `16.44` | `0.996` | `100.0%` / `0.002 Hz` |
+| **`NatsumeIroha`** (`v1/256`, FCPE, `0.15s/1.471s`, `fs=1.0`, `ps=6`) | **OpenVINO GPU** | `61.98/68.76` / `69.56/74.33` | **`39.02/41.58` / `41.87/44.55`** | `12.31` | `0.948` | `100.0%` / `0.000 Hz` |
+| **`NatsumeIroha`** (`v1/256`, FCPE, `0.15s/1.471s`, `fs=1.0`, `ps=6`) | **DirectML** | `69.18/73.83` / `75.15/81.25` | **`22.68/23.93` / `25.88/26.75`** | `7.68` | `0.990` | `100.0%` / `0.000 Hz` |
+| **`つくよみちゃん`** (`v2/768`, RMVPE, `0.08s/0.40s`) | **OpenVINO GPU** | `51.45/54.08` / `58.07/59.95` | **`20.84/23.24` / `25.54/26.51`** | `18.37` | `0.931` | `100.0%` / `0.002 Hz` |
+| **`つくよみちゃん`** (`v2/768`, RMVPE, `0.08s/0.40s`) | **DirectML** | `87.11/90.73` / `85.95/88.65` | **`15.61/16.57` / `19.34/19.98`** | `17.79` | `0.987` | `100.0%` / `0.002 Hz` |
+| **`刻鳴時雨`** (`v2/768`, RMVPE, `0.08s/0.40s`) | **OpenVINO GPU** | `49.36/53.71` / `57.98/62.24` | **`21.06/23.02` / `25.47/27.00`** | `18.00` | `1.058` | `100.0%` / `0.002 Hz` |
+| **`刻鳴時雨`** (`v2/768`, RMVPE, `0.08s/0.40s`) | **DirectML** | `87.52/90.55` / `88.05/134.79` | **`15.64/16.97` / `18.98/19.91`** | `10.63` | `0.983` | `100.0%` / `0.002 Hz` |
+| **`黄琴まひろ`** (`v2/768`, RMVPE, `0.08s/0.40s`) | **OpenVINO GPU** | `52.62/56.84` / `56.09/60.13` | **`20.62/23.64` / `26.06/27.17`** | `18.89` | `0.999` | `100.0%` / `0.002 Hz` |
+| **`黄琴まひろ`** (`v2/768`, RMVPE, `0.08s/0.40s`) | **DirectML** | `89.11/92.03` / `87.51/90.68` | **`15.28/16.86` / `19.32/20.00`** | `10.81` | `0.979` | `100.0%` / `0.002 Hz` |
+
+Key findings from Intel Arc 140V diagnosis and A/B testing:
+
+- **Why FP32 Boost underperformed**: ORT profiling showed `0` CPU fallback nodes (`1` fused OpenVINO subgraph). The bottleneck was FP32 compute and unified LPDDR5X bandwidth because `apply_fp16` and `bake_p_len` were previously CUDA-family only.
+- **Why OpenVINO requires `bake_p_len=True` for selective FP16**: Keeping `p_len` dynamic with FP16 fails oneDNN Conv implementation selection (`rvc_/flow/flows.0/post/Conv/WithoutBiases`). Baking `rvc_p_len` while keeping `EXECUTION_MODE_HINT="ACCURACY"` (still required to avoid SineGen `Gather_10(f16) + ScatterND_1(f32)` `EP_FAIL`) compiles cleanly and cuts latency roughly in half (`46.71 -> 20.20 ms` on `あみたろ` RMVPE; `73.72 -> 38.03 ms` on `NatsumeIroha` RMVPE).
+- **Why `cond_layer` and `dec/cond` must stay FP32**: Converting the 5 constant-fed (`T=1`) speaker-conditioning `1x1` convolutions to FP16 caused `+20% to +38%` output RMS inflation on OpenVINO GPU (`rms_r=1.3335, cos=0.93218, lsd=11.01 dB` deterministic). Keeping them FP32 restored full parity (`rms_r=0.9999, cos=0.99999, lsd=1.20 dB` mean across `jvs001`–`jvs003`).
+- **Why OpenVINO `FCPE` enables `STFT -> Conv1D` rewrite**: Native OpenVINO `STFT` made `FCPE` Boost slower than `RMVPE` (`61.69 ms` on `あみたろ`, `54.88 ms` on `NatsumeIroha`). Rewriting `FCPE` `STFT` to constant DFT `Conv1D` cut `あみたろ` `FCPE` Boost to `16.60–17.21 ms` and `NatsumeIroha` `FCPE` Boost to `39.02 ms`.
+- **Deterministic-RNG FP16 numeric parity (3-speaker mean across `jvs001`–`jvs003.wav` loudest window vs CPU FP32 Boost, `Random*Like` zeroed)**: Live runs show `lsd ~4.3–6.3 dB` / `stft_cos ~0.900–0.979` across both OpenVINO Standard (FP32) and DirectML Boost due to PRNG phase differences (DirectML Standard matches CPU FP32 at `0.00–0.04 dB`). With RNG zeroed, true FP16 numeric parity is tightly aligned (`nonfinite = 0`, `uv = 100.0%` on every speaker):
+
+| Model & Pitch | EP | Mean `rms_r` | Mean `stft_cos` | Mean `lsd` (`dB`) | Mean `f0_med` (`c`) | Max `f0` (`Hz`) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| `あみたろ` RMVPE | OpenVINO GPU | `0.9999` | `0.99999` | `1.20` | `0.010` | `0.0111` |
+| `あみたろ` RMVPE | DirectML | `1.0002` | `0.99999` | `1.04` | `0.010` | `0.0129` |
+| `あみたろ` FCPE | OpenVINO GPU | `0.9996` | `0.99999` | `1.21` | `0.001` | `0.0004` |
+| `あみたろ` FCPE | DirectML | `0.9998` | `0.99999` | `1.07` | `0.001` | `0.0003` |
+| `NatsumeIroha` RMVPE | OpenVINO GPU | `1.0002` | `0.99999` | `7.66` | `0.016` | `0.0185` |
+| `NatsumeIroha` RMVPE | DirectML | `1.0002` | `0.99999` | `6.50` | `0.013` | `0.0262` |
+
+- Note: In `NatsumeIroha` deterministic-RNG parity, `rms_r=1.0002` and `stft_cos=0.99999` on both EPs while `lsd` was `6.50–7.66 dB` (band-level cause not yet isolated). Subjective listening tests and `noF0` measurements on Intel Arc 140V remain pending.
+
 ### Unmeasured Hardware Targets
 
 Performance and runtime behavior have **not** been measured on:
 
 - NVIDIA Turing GPUs (`RTX 20` / `GTX 16`) under `CUDAExecutionProvider` Boost CUDA Graph or `NvTensorRTRTXExecutionProvider` Boost
-- Intel OpenVINO GPU or NPU
+- Intel OpenVINO NPU
 - Apple CoreML (Metal / ANE)
-- AMD Radeon or Intel Arc GPUs under DirectML
+- AMD Radeon GPUs under DirectML
 - Linux WebGPU
-- Singing voices and additional speakers beyond `jvs003.wav` (and synthetic 4 s audio on RTX 3050 Laptop)
+- `noF0` models and subjective listening tests on Intel Arc 140V
+- Singing voices and additional speakers beyond `jvs001`–`jvs003.wav` (and synthetic 4 s audio on RTX 3050 Laptop)
 
 ---
 
@@ -174,9 +215,9 @@ EP-specific lowering and runtime binding:
 
 - **`tensorrt_rtx` (`fixed_gpu_iobinding=True`)**: Applies selective FP16 (`fp16_patch.py` + `RMVPE` FP16 ResU-Net, keeping `FCPE` FP32), keeps `p_len` as a runtime `int64[1]` input (folding `p_len` triggers Myelin `CHECK_GE(crds.size(), input_dims.size()) LHS: 3, RHS: 4` on TextEncoder's 4D attention), binds one fixed `"cuda"` `OrtValue` `IOBinding` (avoiding the `+1.4–3.9 ms` dual-`IOBinding` pointer-swap penalty), copies `next_pitchf -> prev_pitchf` via `get_cudart_memcpy_d2d()` (`cudaMemcpyDeviceToDevice`), and copies outputs to double-buffered host arrays via `get_cudart_memcpy_d2h()`. Falls back cleanly to Standard Mode if `NvTensorRTRTXExecutionProvider` is absent from the created session, and to host `IOBinding` if `"cuda"` allocation is unavailable.
 - **`cuda` (`cuda_graph_enabled=True`)**: Applies selective FP16, bakes `rvc_p_len` as an `INT64[1]` initializer (removing `Memcpy` nodes), rewrites onesided `STFT` nodes to constant float32 DFT `Conv` subgraphs (`rewrite_stft_nodes_to_conv1d()`), enables `enable_cuda_graph=1` only when `patch_type == "rvc_boost_fused"`, and replays dual `gpu_graph_id = "0" | "1"` ping-pong graphs with `cudart` D2H copies. Captured graphs replay a fixed `Philox` random offset per graph ID. Falls back to Standard Mode if `CUDAExecutionProvider` is absent.
-- **`directml`**: Applies `rewrite_fcpe_splits_to_slices()` to avoid the `onnxruntime-directml 1.24.4` Conformer GLU `Split(axis=1)` compiler bug that collapses `f0_hz` to `0.0 Hz` (`f0_max_diff = 0.00020 Hz`, `spec_cos = 1.00000` vs CPU after rewrite).
+- **`directml`**: Applies selective FP16 (`fp16_patch.py` `v2`, keeping `cond_layer` and `dec/cond` FP32), bakes `rvc_p_len` (without `STFT -> Conv1D` rewrite), and applies `rewrite_fcpe_splits_to_slices()` to avoid the `onnxruntime-directml 1.24.4` Conformer GLU `Split(axis=1)` compiler bug that collapses `f0_hz` to `0.0 Hz` (`f0_max_diff = 0.00020 Hz`, `spec_cos = 1.00000` vs CPU after rewrite).
 - **`cpu`**: Enables `allow_spinning="1"` when `patch_type == "rvc_boost_fused"` (Standard multi-session CPU execution keeps `allow_spinning="0"`).
-- **`openvino`**: Pre-applies 4D `Resize` + `Clip` patches during fusion on GPU; skips monolithic fusion on NPU because the RVC vocoder falls back to CPU.
+- **`openvino`**: Pre-applies 4D `Resize` + `Clip` patches during fusion on GPU, keeps `EXECUTION_MODE_HINT="ACCURACY"` (avoiding SineGen `Gather`/`ScatterND` f16/f32 mismatch), bakes `rvc_p_len` (required for oneDNN FP16 Conv primitive selection), applies selective FP16 (`fp16_patch.py` `v2`, keeping `cond_layer` and `dec/cond` FP32 to prevent `+20% to +38%` RMS inflation), and enables `rewrite_stft_nodes_to_conv1d()` specifically for `FCPE` (cutting `FCPE` latency from `61.69 ms` to `16.60–16.90 ms` on `あみたろ`). Skips monolithic fusion on NPU because the RVC vocoder falls back to CPU.
 - **`coreml`**: Passes pre-specialized `"rvc_boost_fused"` files directly to `MLProgram` (`<= 16,384` output samples).
 - **Non-standard RVC fallback**: `is_standard_boostable_rvc_graph()` skips specialization for graphs with unexpected inputs (such as Applio's `"rate"` input) and falls back to Standard Mode.
 
@@ -194,7 +235,7 @@ When `boost_mode=False`, `TensorRT-RTX` continues to benefit from:
 
 Cached derived Boost graphs live under `<tempdir>/vcclient/boost_onnx_cache/` (`BoostOnnxCacheDir`):
 
-- Content-addressed SHA-256 keys (24 hex chars) include `kind` (`"fused"`), `BOOST_RECIPE_VERSION` (`"v5"`), `ort.__version__`, provider/device type, source model fingerprints (size + mtime + path), `embedder_out`, `emb_channels`, `convert_size`, `hop_frames`, `extra_frame_sec`, `trim_plan` (`enc_frames`, `flow_frames`, `dec_frames`), rounded `formant_shift`, `ov_patch`, `cuda_cg`, and `fp16`.
+- Content-addressed SHA-256 keys (24 hex chars) include `kind` (`"fused"`), `BOOST_RECIPE_VERSION` (`"v7"`), `ort.__version__`, provider/device type, source model fingerprints (size + mtime + path), `embedder_out`, `emb_channels`, `convert_size`, `hop_frames`, `extra_frame_sec`, `trim_plan` (`enc_frames`, `flow_frames`, `dec_frames`), rounded `formant_shift`, `ov_patch`, `cuda_cg`, `bake_p_len`, `rewrite_stft`, and `fp16`.
 - Writes go to a temporary `.tmp` file, pass `onnx.checker.check_model(str(tmp_path))`, and commit via `os.replace()`.
 - Strict LRU eviction keeps at most `BOOST_CACHE_MAX_ENTRIES = 2` derived `.onnx` files to bound temporary disk usage.
 - Static `[out_samples]` dimensions on `audio_out` allow cache hits to read `out_samples` directly from session metadata without re-probing.
