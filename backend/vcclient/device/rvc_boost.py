@@ -13,7 +13,7 @@ formant warping, Mel quantization, and progressively trimmed RVC into one static
   `STFT -> Conv1D` rewrite for `openvino` GPU `FCPE` and 1D->2D `ConvTranspose` promotion for
   `openvino` GPU `RMVPE`) with double-buffered host `IOBinding`.
 - `cpu`: per-channel `QUInt8` embedder `MatMul` dynamic quantization via `CpuOnnxCacheDir` and
-  double-buffered host `IOBinding` with `allow_spinning="1"`.
+  double-buffered host `IOBinding`; ORT stops spinning workers after each inference.
 - `mlx`: selective FP16, baked `rvc_p_len`, and `STFT -> Conv1D` rewrite for `FCPE` / `noF0`
   models with double-buffered host `IOBinding` (`RMVPE` skips monolithic MLX fusion).
 - `webgpu` and CPU fallback: double-buffered host `IOBinding`.

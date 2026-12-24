@@ -30,15 +30,13 @@ def get_default_cpu_intra_op_num_threads() -> int:
     return max(1, min(MAX_CPU_INTRA_OP_THREADS, (os.cpu_count() or 2) // 2))
 
 
-def configure_cpu_session_options(
-    so: onnxruntime.SessionOptions,
-    *,
-    allow_spinning: bool = False,
-) -> None:
+def configure_cpu_session_options(so: onnxruntime.SessionOptions) -> None:
     """Configure SessionOptions tuned for CPU inference."""
     so.execution_mode = onnxruntime.ExecutionMode.ORT_SEQUENTIAL
     so.intra_op_num_threads = get_default_cpu_intra_op_num_threads()
-    so.add_session_config_entry("session.intra_op.allow_spinning", "1" if allow_spinning else "0")
+    so.add_session_config_entry("session.intra_op.allow_spinning", "1")
+    # Release idle workers before the next stage or audio chunk runs.
+    so.add_session_config_entry("session.force_spinning_stop", "1")
 
 
 def resolve_cpu_provider() -> tuple[list[str], list[dict[str, Any]]]:

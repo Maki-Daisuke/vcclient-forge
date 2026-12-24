@@ -115,7 +115,7 @@ For recommended implementation order, dependencies, and conditional experiments,
     Explains why sample downloads are optional, how users add samples from the UI, and which download restrictions apply.
 
 24. **[CPU Execution Provider SessionOptions & Threading Rationale](./cpu-session-options-and-threading-rationale.md)**
-    Documents the empirical five-architecture rationale for moving CPU threading out of ignored `provider_options` into `SessionOptions` (`ORT_SEQUENTIAL`, `session.intra_op.allow_spinning="0"`, and `max(1, min(8, (os.cpu_count() or 2) // 2))` intra-op threads, plus cached per-channel `QUInt8` embedder `MatMul` dynamic quantization, and why `spin_duration_us`, `ORT_PARALLEL`, and OS-specific core probing were rejected.
+    Documents the empirical five-architecture rationale for moving CPU threading out of ignored `provider_options` into `SessionOptions` (`ORT_SEQUENTIAL` and `max(1, min(8, (os.cpu_count() or 2) // 2))` intra-op threads), the current spinning policy, cached per-channel `QUInt8` embedder `MatMul` dynamic quantization, and why `spin_duration_us`, `ORT_PARALLEL`, and OS-specific core probing were rejected.
 
 25. **[RMVPE Input-Length Alignment, Causal Accuracy, and the 2-Second Extra-Frame Cap](./rmvpe-input-length-and-extra-frame-rationale.md)**
     Documents the causal JVS pitch-error and latency measurements behind aligning RMVPE inputs to 32-mel-frame boundaries (`160 * (32 * n - 1)` samples), tracking `extra_frame_sec` with rolling raw-Hz F0 history for trimmed remainder frames, and capping `extra_frame_sec` at `2.0 s`. Covers the distinction between causal same-right-edge and offline future-seeing references, plus the `ContentVec` comparison beyond `2.0 s`.

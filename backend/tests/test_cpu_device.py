@@ -69,13 +69,8 @@ def test_configure_cpu_session_options(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert so.execution_mode == ort.ExecutionMode.ORT_SEQUENTIAL
     assert so.intra_op_num_threads == MAX_CPU_INTRA_OP_THREADS
-    assert so.get_session_config_entry("session.intra_op.allow_spinning") == "0"
-
-    so_spin = ort.SessionOptions()
-    configure_cpu_session_options(so_spin, allow_spinning=True)
-    assert so_spin.execution_mode == ort.ExecutionMode.ORT_SEQUENTIAL
-    assert so_spin.intra_op_num_threads == MAX_CPU_INTRA_OP_THREADS
-    assert so_spin.get_session_config_entry("session.intra_op.allow_spinning") == "1"
+    assert so.get_session_config_entry("session.intra_op.allow_spinning") == "1"
+    assert so.get_session_config_entry("session.force_spinning_stop") == "1"
 
 
 @pytest.mark.parametrize(
@@ -149,7 +144,8 @@ def test_device_config_configure_session_options_cpu_and_fallback(
     if expect_cpu_opts:
         assert so.execution_mode == ort.ExecutionMode.ORT_SEQUENTIAL
         assert so.intra_op_num_threads == MAX_CPU_INTRA_OP_THREADS
-        assert so.get_session_config_entry("session.intra_op.allow_spinning") == "0"
+        assert so.get_session_config_entry("session.intra_op.allow_spinning") == "1"
+        assert so.get_session_config_entry("session.force_spinning_stop") == "1"
         if device.provider == "directml":
             assert so.enable_mem_pattern is True
         if device.provider == "openvino":
@@ -193,7 +189,8 @@ def test_create_session_cpu_fallback_applies_cpu_session_options(monkeypatch: py
     assert len(captured_so) == 1
     assert captured_so[0].execution_mode == ort.ExecutionMode.ORT_SEQUENTIAL
     assert captured_so[0].intra_op_num_threads == 6
-    assert captured_so[0].get_session_config_entry("session.intra_op.allow_spinning") == "0"
+    assert captured_so[0].get_session_config_entry("session.intra_op.allow_spinning") == "1"
+    assert captured_so[0].get_session_config_entry("session.force_spinning_stop") == "1"
     assert captured_so[0].enable_mem_pattern is True
 
 

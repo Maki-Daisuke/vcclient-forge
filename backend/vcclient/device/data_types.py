@@ -150,7 +150,7 @@ class DeviceConfig(BaseModel):
         if self.is_cpu() or providers_list == ["CPUExecutionProvider"]:
             from .providers.cpu import configure_cpu_session_options
 
-            configure_cpu_session_options(so, allow_spinning=(patch_type == "rvc_boost_fused"))
+            configure_cpu_session_options(so)
             return so
 
         if self.provider == "directml":

@@ -296,27 +296,11 @@ def test_boost_mode_gracefully_falls_back_for_applio_rate_graph(
     assert np.all(np.isfinite(out))
 
 
-def test_boost_cpu_session_options_enable_spinning_only_for_fused_session(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    seen: list[tuple[str | None, bool]] = []
-    from vcclient.device.providers import cpu as cpu_mod
-
-    orig = cpu_mod.configure_cpu_session_options
-
-    def spy(so, *, allow_spinning=False):
-        seen.append((None, allow_spinning))
-        return orig(so, allow_spinning=allow_spinning)
-
-    monkeypatch.setattr(cpu_mod, "configure_cpu_session_options", spy)
+def test_boost_cpu_session_stops_spinning_after_run() -> None:
     cpu_dev = DeviceConfig(id=0, canonical_id="cpu", provider="cpu", device_index=0, device_type="CPU", name="CPU")
-
-    so_std = cpu_dev._configure_session_options(patch_type="rvc")
-    so_fused = cpu_dev._configure_session_options(patch_type="rvc_boost_fused")
-
-    assert seen == [(None, False), (None, True)]
-    assert so_std.get_session_config_entry("session.intra_op.allow_spinning") == "0"
-    assert so_fused.get_session_config_entry("session.intra_op.allow_spinning") == "1"
+    options = cpu_dev._configure_session_options(patch_type="rvc_boost_fused")
+    assert options.get_session_config_entry("session.intra_op.allow_spinning") == "1"
+    assert options.get_session_config_entry("session.force_spinning_stop") == "1"
 
 
 def test_boost_cache_hit_reuse_and_lru_eviction(tmp_path: Path) -> None:
