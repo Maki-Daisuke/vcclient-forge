@@ -2,15 +2,15 @@
 type: design
 title: "Per-Device ONNX Optimization & Cache Architecture"
 description: "Design rationale for keeping canonical FP32 ONNX models device-agnostic while introducing export-time graph optimization and a proposed per-EP, per-device derived ONNX cache layer."
-tags: [onnx, optimization, caching, execution-providers, openvino, coreml, tensorrt-rtx, directml]
+tags: [onnx, optimization, caching, execution-providers, openvino, mlx, tensorrt-rtx, directml]
 timestamp: 2026-12-03T00:00:00Z
 ---
 
 # Per-Device ONNX Optimization & Cache Architecture
 
 > **Implementation Status Notice**:
-> - **Implemented**: Device-agnostic export-time ONNX graph optimization via `onnxscript.optimizer.optimize` in [`backend/vcclient/voice_changer/slot_manager/onnx_exporter/export2onnx.py`](../backend/vcclient/voice_changer/slot_manager/onnx_exporter/export2onnx.py), and the Boost Mode Tier-2 LRU derived ONNX cache (`<tempdir>/vcclient/boost_onnx_cache/`, max `2` entries) in [`backend/vcclient/device/rvc_boost.py`](../backend/vcclient/device/rvc_boost.py). See [Boost Mode Architecture & Per-EP Dispatch Rationale](./boost-mode-architecture-and-ep-dispatch-rationale.md).
-> - **Proposed (Not Yet Implemented)**: Generalizing the Tier-2 cache across Standard Mode sessions (e.g., shape-independent OpenVINO/CoreML/FP16 derived caches during `DeviceConfig.create_session()`), plus optional import-time cleanup of pre-exported `.onnx` files.
+> - **Implemented**: Device-agnostic export-time ONNX graph optimization via `onnxscript.optimizer.optimize` in [`backend/vcclient/voice_changer/slot_manager/onnx_exporter/export2onnx.py`](../backend/vcclient/voice_changer/slot_manager/onnx_exporter/export2onnx.py), Standard Mode derived ONNX caches invoked by `DeviceConfig.create_session()` (`TensorrtRtxCacheDir`, `MlxCacheDir`, and `CpuOnnxCacheDir`), and the Boost Mode Tier-2 LRU derived ONNX cache (`<tempdir>/vcclient/boost_onnx_cache/`, max `2` entries) in [`backend/vcclient/device/rvc_boost.py`](../backend/vcclient/device/rvc_boost.py). See [Boost Mode Architecture & Per-EP Dispatch Rationale](./boost-mode-architecture-and-ep-dispatch-rationale.md).
+> - **Proposed (Not Yet Implemented)**: Extending the Tier-2 derived cache to remaining uncached Standard Mode EPs (e.g., OpenVINO), plus optional import-time cleanup of pre-exported `.onnx` files.
 
 ---
 
@@ -24,8 +24,8 @@ Inspection of Forge's downloaded core modules and sample RVC models shows that c
 Applying execution-provider-specific precision lowering or quantization (such as NVIDIA Model Optimizer `nvidia-modelopt` `AutoCast`/PTQ or `onnxruntime.transformers.optimizer`) directly to canonical `model_dir/` models during `.pth` export or model import would create cross-platform and packaging problems:
 
 1. **Cross-EP Portability & Compatibility**:
-   - **OpenVINO and CoreML**: Both runtimes compile FP32 ONNX models to hardware-appropriate lower precision (such as FP16) at load time. Feeding pre-cast FP16 ONNX graphs has historically caused type mismatches (e.g., `ScatterNDUpdate`/`Gather` precision conflicts recorded in [npu-cpu-hardware-acceleration-and-universal-distribution.md](./npu-cpu-hardware-acceleration-and-universal-distribution.md)), whereas CPU execution can incur `Cast` overhead when hardware lacks native FP16 vector units.
-   - **Custom Domain Ops**: `onnxruntime.transformers.optimizer` introduces `com.microsoft` fused operators that do not transfer portably to non-ORT-native execution providers such as OpenVINO or CoreML.
+   - **OpenVINO and MLX**: Both runtimes compile FP32 ONNX models to hardware-appropriate lower precision (such as FP16) at load time. Feeding pre-cast FP16 ONNX graphs has historically caused type mismatches (e.g., `ScatterNDUpdate`/`Gather` precision conflicts recorded in [npu-cpu-hardware-acceleration-and-universal-distribution.md](./npu-cpu-hardware-acceleration-and-universal-distribution.md)), whereas CPU execution can incur `Cast` overhead when hardware lacks native FP16 vector units.
+   - **Custom Domain Ops**: `onnxruntime.transformers.optimizer` introduces `com.microsoft` fused operators that do not transfer portably to non-ORT-native execution providers such as OpenVINO or MLX.
    - **User Portability**: Keeping `model_dir/` in generic FP32 ensures a user's model folder works unchanged when moving between NVIDIA GPUs, Intel GPUs/NPUs, AMD GPUs, Apple Silicon, or CPU fallback.
 2. **Audio Quality Risk**:
    - HiFi-GAN vocoder transposed convolutions and RMVPE BiGRU recurrent layers are sensitive to naive INT8 post-training quantization, risking metallic artifacts, noise, or pitch drift without careful layer exclusions and calibration datasets.
@@ -68,7 +68,7 @@ To unlock per-accelerator optimizations (such as EP-specific mixed precision, st
 
 Tier 2 sits directly in front of each EP's own compiled binary cache:
 
-1. **Tier 2 (Derived ONNX Graph Cache)**: Materializes EP-prepared ONNX graphs (e.g., OpenVINO 4D `Resize` patches, RMVPE static `Shape` folding, CoreML static input shapes, or future per-EP `AutoCast` FP16 transforms for EPs such as TensorRT-RTX / DirectML).
+1. **Tier 2 (Derived ONNX Graph Cache)**: Materializes EP-prepared ONNX graphs (e.g., OpenVINO 4D `Resize` patches, RMVPE static `Shape` folding, MLX static input shapes, or future per-EP `AutoCast` FP16 transforms for EPs such as TensorRT-RTX / DirectML).
 2. **Tier 2b (Existing Native & Derived EP Caches)**: `openvino_cache`, `mlx_cache`, and `tensorrt_rtx_cache` cache EP-prepared graphs and backend-compiled kernels/engines.
 
 Passing a **cached `.onnx` file path** to `onnxruntime.InferenceSession` instead of serialized in-memory `bytes` also avoids holding duplicate `110–380 MB` model buffers in Python memory during session initialization and integrates more cleanly with EP cache keys.
@@ -99,4 +99,4 @@ The proposed content-addressed cache key combines the following components:
 - **Bounding Disk Usage Across `chunk_sec` Changes**: Full RVC (`~110 MB`) and embedder/RMVPE (`360–380 MB`) models would quickly consume gigabytes if duplicated on every `chunk_sec` / `extra_frame_sec` tweak. Separate shape-independent transforms (preferred for persistent caching) from shape-dependent transforms, and enforce an LRU / byte-budget eviction policy on shape-dependent cache entries.
 - **Open Questions for Future Implementation**:
   - Whether user-imported `.onnx` files (not exported from `.pth`) should also run through device-agnostic cleanup at import time, while keeping `onnxscript` isolated from the long-running server process if needed.
-  - Which per-EP transformations (for example, static-shape folding via `onnxscript.optimizer` or `onnxslim`, or on-demand mixed-precision FP16 for TensorRT-RTX / DirectML) yield measurable end-to-end latency and startup improvements on target hardware (`Intel Arc/NPU`, `AMD DirectML/WebGPU`, `Apple Silicon CoreML`, `NVIDIA TensorRT-RTX`, and `CPU`) without audio-quality regressions.
+  - Which per-EP transformations (for example, static-shape folding via `onnxscript.optimizer` or `onnxslim`, or on-demand mixed-precision FP16 for TensorRT-RTX / DirectML) yield measurable end-to-end latency and startup improvements on target hardware (`Intel Arc/NPU`, `AMD DirectML/WebGPU`, `Apple Silicon MLX`, `NVIDIA TensorRT-RTX`, and `CPU`) without audio-quality regressions.

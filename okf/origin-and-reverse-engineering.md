@@ -76,5 +76,5 @@ Because users with existing RVC models had little incentive to migrate to an edi
 This historical context forms the architectural foundation of **VCClient Forge**:
 
 - **Dedicated RVC Specialization**: Rather than fragmenting maintenance resources across incompatible DSP engines and dual-UI designs, Forge focuses exclusively on being a dedicated RVC client (see [OKF-8: Deprecating and Removing Beatrice Support](deprecating-and-removing-beatrice.md)).
-- **Hardware-Accelerated Pure-ONNX Runtime**: By running real-time inference on ONNX Runtime across hardware-accelerated execution providers (TensorRT-RTX, CUDA, OpenVINO, DirectML, CoreML, and Linux WebGPU) while isolating CPU-only PyTorch to offline `.pth`-to-`.onnx` import, Forge targets current GPU, NPU, and CPU runtimes without shipping a CUDA PyTorch stack.
+- **Hardware-Accelerated Pure-ONNX Runtime**: By running real-time inference on ONNX Runtime across hardware-accelerated execution providers (TensorRT-RTX, CUDA, OpenVINO, DirectML, MLX, and Linux WebGPU) while isolating CPU-only PyTorch to offline `.pth`-to-`.onnx` import, Forge targets current GPU, NPU, and CPU runtimes without shipping a CUDA PyTorch stack.
 - **Empowering User Identity**: Our guiding focus remains the user's primary goal—inhabiting their chosen vocal identity through the vast RVC model ecosystem.

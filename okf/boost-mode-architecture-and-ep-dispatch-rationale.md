@@ -61,11 +61,11 @@ Measured through `RVCPipeline(..., boost_mode=False|True)` (`10` warmups + `60` 
 
 ### `CUDA` Selective FP16 & CUDA Graph Measurements (RTX 4090 `P0` / `P2`)
 
-With `backend/vcclient/device/fp16_patch.py` (`FP16_PATCH_VERSION = "v2"`, `BOOST_RECIPE_VERSION = "v10"`), canonical `.onnx` assets remain FP32 while derived Boost caches convert:
+With `backend/vcclient/device/fp16_patch.py` (`FP16_PATCH_VERSION = "v2"`, introduced in `BOOST_RECIPE_VERSION = "v10"`, currently `"v12"`), canonical `.onnx` assets remain FP32 while derived Boost caches convert:
 
 - **Embedders (`ContentVec`, `rinna_hubert_base`)**: Transformer layers to `FLOAT16`, keeping `feature_extractor` and `InstanceNormalization` in `FLOAT32`.
 - **`RMVPE`**: ResU-Net subgraph to `FLOAT16` (reusing `_convert_rmvpe_resunet_to_fp16`), keeping `STFT` / Mel extraction, integer `Shape`/`Pad` math, and `BiGRU`/decode in `FLOAT32`/`INT64`.
-- **`FCPE`**: Across all four GPU EPs (`cuda`, `tensorrt_rtx`, `openvino` GPU, and `directml`), folds PyTorch's exported `/model/If` squeeze guard (`fold_fcpe_squeeze_if`) and converts the Conformer backbone (`/model/input_stack/`, `/model/net/`, `/model/output_proj/`) to `FLOAT16` (`convert_fcpe_to_selective_fp16`), keeping `STFT` / Mel extraction and pitch decode in `FLOAT32`.
+- **`FCPE`**: Across all five GPU EPs (`cuda`, `tensorrt_rtx`, `openvino` GPU, `directml`, and `mlx`), folds PyTorch's exported `/model/If` squeeze guard (`fold_fcpe_squeeze_if`) and converts the Conformer backbone (`/model/input_stack/`, `/model/net/`, `/model/output_proj/`) to `FLOAT16` (`convert_fcpe_to_selective_fp16`), keeping `STFT` / Mel extraction and pitch decode in `FLOAT32`.
 - **`RVC`**: Eligible `Conv`/`ConvTranspose`/`MatMul`/activation ops to `FLOAT16` **after** `patch_rvc_model_for_progressive_trim` (so original FP32 weight names remain intact during trimming), keeping norms, `Softmax`, `Exp`, `m_source` (`CumSum`/`Sin`/`Resize`), speaker-conditioning `1x1` convs (`cond_layer`, `dec/cond` — avoids `+20% to +38%` RMS inflation on OpenVINO GPU), RNG ops, and graph I/O in `FLOAT32`.
 
 Measured through production `RVCPipeline(..., boost_mode=True)` on RTX 4090 (`onnxruntime-gpu 1.32.0`, `P0` locked clocks, `jvs003.wav`, `p50 / p95 ms`; the `F0 + FCPE` row below predates `v10` FCPE Conformer-backbone FP16):

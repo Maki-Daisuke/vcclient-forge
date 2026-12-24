@@ -15,7 +15,7 @@ Extract the release archive for your platform to any folder. Two launch options 
 | **Ubuntu Linux** | Run `./vcclient-forge` in Terminal | Run `./start.sh` in Terminal (or `./main` on a headless server) |
 
 > [!NOTE]
-> On **NVIDIA editions** (Windows / Linux), install a CUDA 13-compatible NVIDIA driver (R580 or newer) before launching. On **Ubuntu Linux**, install the required packages first (`libportaudio2`, `libwebkitgtk-6.0-4`, `7zip`; see [Troubleshooting](troubleshooting.md#linux-dependencies-and-webgpu-vulkan-issues) for details).
+> On **NVIDIA editions** (Windows / Linux), install a CUDA 13-compatible NVIDIA driver (R580 or newer) before launching. On **Ubuntu Linux**, install the required packages first (`libportaudio2`, `libwebkitgtk-6.0-4`, `7zip`; see [Troubleshooting](troubleshooting.md#linux-dependencies-and-webgpu--vulkan-issues) for details).
 
 ### First-Launch Module Download
 

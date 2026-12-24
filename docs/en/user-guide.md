@@ -38,6 +38,7 @@ Legacy `.pth` files are converted to ONNX during import.
 
 Next to the selected model portrait and heading:
 
+- **Boost Mode** checkbox (default OFF, saved per model): Reduces conversion time by fusing inference stages. Changeable while stopped (on macOS, pitch-enabled models require the **FCPE** pitch estimator); hovering shows a summary tooltip. While enabled, **Index Rate** is disabled (saved value preserved) and **Formant Shift** is locked during conversion; **Pitch Adjustment** and **Input Pitch Shift** remain live-adjustable.
 - **Advanced Settings** button: Opens **Model Advanced Settings** (see below).
 - **Pitch Estimator**: Selects `RMVPE` (default) or `FCPE`. Can be changed only while stopped; disabled if the model does not support pitch.
 - **Index Rate**: `0%`–`100%` (step `1%`, default `0%`). Enabled only when the model includes an index file and **Boost Mode** is off (disabled while **Boost Mode** is on; the saved value is kept).
@@ -76,7 +77,6 @@ Each section can be expanded or collapsed, and its open/closed state is remember
 | **Auto-select** | Action button | Tests available devices against a ready model and chooses a device and recommended chunk size. |
 | **Chunk frames (seconds)** | `0.05`–`1` s (log slider; default `0.5` s) | Audio duration processed per step. Changeable while stopped. |
 | **Extra frames (seconds)** | `0.01`–`2` s (log slider; default `0.5` s) | Additional context passed to conversion. Changeable while stopped. |
-| **Boost Mode** | On / Off (default OFF) | Reduces conversion time by fusing inference stages. Changeable while stopped (on macOS, pitch-enabled models require the **FCPE** pitch estimator). While enabled, **Index Rate** is disabled (saved value preserved) and **Formant Shift** is locked during conversion; **Pitch Adjustment** and **Input Pitch Shift** remain live-adjustable. |
 
 <img width="680" alt="Inference Settings panel" src="https://github.com/user-attachments/assets/2e51f439-b5da-4ad2-99af-0eaabb351063" />
 

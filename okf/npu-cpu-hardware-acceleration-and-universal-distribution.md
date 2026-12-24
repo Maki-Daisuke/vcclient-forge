@@ -208,12 +208,12 @@ Client NPUs (e.g., Intel AI Boost) enforce deterministic, ahead-of-time (AOT) me
 In VCClient Forge's streaming pipeline, the input audio tensor dimensions passed to acoustic models are not arbitrary; they derive deterministically from active slot configurations and audio buffering rules:
 
 - **Chunk Frame Size**: $S_{\text{chunk}} = \text{chunk\_sec} \times 16000$ (UI-configurable; default `0.5s` = 8,000 samples).
-- **Crossfade Overlap**: $S_{\text{cf}} = \min(\text{chunk\_sec}, \text{CROSSFADE\_SEC}) \times 16000$ (fixed pipeline constant `0.05s` = 800 samples).
+- **Crossfade Overlap**: $S_{\text{cf}} = \min(\text{chunk\_sec}, \text{CROSSFADE\_SEC}) \times 16000$ (fixed pipeline constant `0.03s` = 480 samples; previously `0.05s`).
 - **SOLA Search Window**: $S_{\text{sola}} = \text{SOLA\_SEARCH\_FRAME\_SEC} \times 16000$ (fixed pipeline constant `0.012s` = 192 samples).
-- **Past Context Frame (EXTRA)**: $S_{\text{extra}} = \text{extra\_frame\_sec} \times 16000$ (configurable via EXTRA dropdown; default `0.08s` = 1,280 samples).
+- **Past Context Frame (EXTRA)**: $S_{\text{extra}} = \text{extra\_frame\_sec} \times 16000$ (configurable via `0.01`–`2.0` s logarithmic slider; default `0.5s` = 8,000 samples; previously `0.08s` dropdown).
 - **Hop Alignment**: Padded to a multiple of the 160-sample hop size ($\Delta_{\text{hop}}$).
 
-In `rvc_pipeline.py` and `onnxrmvpe_pitch_estimator.py`, past context is sliced off prior to RMVPE inference, yielding the exact input waveform length:
+> *Update note*: Current `rvc_pipeline.py` and `onnxrmvpe_pitch_estimator.py` track `extra_frame_sec` and align RMVPE inputs to 32-mel-frame boundaries ($160 \times (32n - 1)$ samples, minimum `4,960` samples / `310 ms`; see [RMVPE Input-Length Alignment & Extra-Frame Rationale](./rmvpe-input-length-and-extra-frame-rationale.md)). The formula and table below are retained as the earlier pre-alignment NPU sizing baseline where past context was sliced off prior to RMVPE inference:
 
 $$S_{\text{RMVPE}} = (\text{chunk\_sec} \times 16000) + 1120 \text{ samples}$$
 
@@ -255,7 +255,7 @@ Executing RVC on OpenVINO GPU uncovered two compiler barriers:
 
 #### 2.3.5 Dynamic Plugin Session Factory Contract (`DeviceConfig.create_session`)
 
-When using standalone dynamically registered execution provider plugins (`onnxruntime-ep-openvino`, `onnxruntime-ep-nv-tensorrt-rtx-cu13`, `onnxruntime-ep-webgpu`), ONNX Runtime exhibits a subtle initialization constraint:
+When using standalone dynamically registered execution provider plugins (`onnxruntime-ep-openvino`, `onnxruntime-ep-nv-tensorrt-rtx-cu13`, `onnxruntime-ep-webgpu`, `onnxruntime-ep-mlx`), ONNX Runtime exhibits a subtle initialization constraint:
 
 - Calling `so.add_provider_for_devices([ep_device], opts)` binds the target hardware device into `SessionOptions`.
 - However, if the caller subsequently instantiates `ort.InferenceSession(model, sess_options=so, providers=providers, provider_options=provider_options)`, ONNX Runtime detects the collision, logs a `UserWarning`, and discards the `SessionOptions` provider binding.
@@ -272,6 +272,7 @@ def create_session(
     *,
     target_frames: int | None = None,
     upsample_rate: int = 400,
+    trim_plan: RvcTrimPlan | None = None,
 ) -> tuple[onnxruntime.InferenceSession, list[str], list[dict[str, Any]]]:
     ...
 ```

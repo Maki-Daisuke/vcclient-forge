@@ -26,7 +26,7 @@ Forge's later removal of PyTorch from the real-time inference path is a separate
 
 The upstream repository grew organically as a multi-purpose monorepo housing unrelated sub-projects (all five upstream directories below were removed in Forge, with `frontend/` replacing `web_front/`, `desktop/` replacing `client/`, and `docs/` now holding only user-facing quick-start and troubleshooting documentation):
 
-* **`docs/` (Upstream Voice Recorder, Removed)**: Not documentation, but a standalone client-side Web application ("Voice Recorder") hosted on GitHub Pages (`https://w-okada.github.io/voice-changer/`). Used in 2022 to record reading scripts (including Natsume Soseki's *I Am a Cat* and the ITA corpus) to build training datasets for MMVC. Not used by VCClient. (In Forge, `docs/` contains `README.txt`, `README_ja.txt`, and `en/troubleshooting.md`.)
+* **`docs/` (Upstream Voice Recorder, Removed)**: Not documentation, but a standalone client-side Web application ("Voice Recorder") hosted on GitHub Pages (`https://w-okada.github.io/voice-changer/`). Used in 2022 to record reading scripts (including Natsume Soseki's *I Am a Cat* and the ITA corpus) to build training datasets for MMVC. Not used by VCClient. (In Forge, `docs/` contains `README.txt`, `README_ja.txt`, and English user guides under `docs/en/`.)
 * **`trainer/` (Removed)**: Dockerfiles and notebooks for training MMVC models on Google Colab or local GPU rigs.
 * **`client/` (Removed)**: Electron wrapper assets for desktop packaging, superseded by `desktop/` (Wails v3).
 * **`server/` (Removed)**: The frozen 2024 source of the v1.x server, superseded by `vcclient_dev` / `backend/vcclient/`.

@@ -17,6 +17,7 @@ Forge configures `CPUExecutionProvider` sessions via `onnxruntime.SessionOptions
   - `so.execution_mode = onnxruntime.ExecutionMode.ORT_SEQUENTIAL`
   - `so.intra_op_num_threads = max(1, min(MAX_CPU_INTRA_OP_THREADS, (os.cpu_count() or 2) // 2))` (`MAX_CPU_INTRA_OP_THREADS = 8`)
   - `so.add_session_config_entry("session.intra_op.allow_spinning", "1" if allow_spinning else "0")` (`"0"` in Standard Mode; `"1"` when `patch_type == "rvc_boost_fused"`)
+- `resolve_or_build_cpu_embedder_payload()` caches per-channel asymmetric `QUInt8` dynamic quantization for constant-weight Transformer `MatMul` nodes in HuBERT/ContentVec embedders under `CpuOnnxCacheDir`, reused in Standard Mode, GPU-to-CPU fallback, and CPU Boost Mode (§5).
 
 ---
 
@@ -79,12 +80,25 @@ Two independent ceilings converge at `8`:
 
 ---
 
-## 5. Per-Channel `QUInt8` Embedder Dynamic Quantization on `CPUExecutionProvider`
+## 5. Precision Optimization on CPU: Why `QUInt8` (Not `FP16`) Accelerates Embedders
 
 On `CPUExecutionProvider`, `resolve_or_build_cpu_embedder_payload()` in `backend/vcclient/device/providers/cpu.py` dynamically quantizes constant-weight (`input[1]` is a 2D+ `FLOAT` initializer) Transformer `MatMul` nodes in HuBERT/ContentVec embedders (`contentvec-f.onnx`, `rinna_hubert_base-f.onnx`) to per-channel asymmetric `QUInt8` (`_quantize_matmul_per_channel_quint8()`).
 
+### 5.1 Why `FP16` Regresses While `QUInt8` Accelerates CPU `MatMul`
+
+- **Why selective `FP16` (`fp16_patch.py`) was rejected on x86-64 `CPUExecutionProvider`**: Slowed Boost Mode `1.6–1.8x` on Ryzen 9 7950X (`F0+RMVPE` `57.99 -> 91.05 ms`; `noF0` `49.69 -> 87.47 ms` unpaced) because `CPUExecutionProvider` lacks x86-64 FP16 `Conv`/`Gemm`/`LeakyRelu` kernels, inserting `342–356` `Cast` nodes, dropping `FusedConv` fusions (`44 -> 7`), and decomposing `LeakyRelu` into `Where` (`26–33 ms`).
+- **Why per-channel `QUInt8` `MatMulInteger` accelerates CPU embedders**:
+  - **Native integer SIMD dispatch via MLAS**: ONNX Runtime's MLAS (`QGemm`) dispatches 8-bit integer dot-product kernels via runtime CPUID detection (`AVX-512 VNNI` / `AVX-VNNI` `VPDPBUSD`, or `AVX2` fallback on x86-64; `ARM NEON` `UDOT`/`SDOT` on ARM64), executing quantized `MatMulInteger` natively without falling back to FP32 kernels.
+  - **Weight bandwidth and cache footprint reduction**: Storing Transformer `MatMul` weights as 8-bit integers reduces each quantized weight tensor by ~4× and cuts total embedder size from `378.6` to `122.45 MB`, improving L2/L3 cache residency for `batch=1` 12-layer Transformer `MatMul` execution.
+  - **Selective scope boundary**: Only constant-weight Transformer `MatMul` nodes in embedders are quantized; `feature_extractor` CNN layers, `InstanceNormalization`, pitch estimators (`RMVPE` / `FCPE`), and `RVC` HiFi-GAN synthesis remain in `FLOAT32`.
+
+### 5.2 Pure ONNX/NumPy Graph Rewrite & Shared Cache
+
 - **Why pure `onnx` + `numpy` instead of `onnxruntime.quantization.quantize_dynamic`**: On Windows `standard` builds (`onnxruntime-directml 1.24.4`), importing `onnxruntime.quantization` transitively executes `onnxruntime.tools` -> `onnxruntime.tools.pytorch_export_helpers` -> `import torch`, pulling PyTorch into runtime inference processes (and failing `test_onnx_exporter.py`'s `assert "torch" not in sys.modules` check). Replacing it with a direct `onnx` + `numpy` graph rewrite (`DynamicQuantizeLinear` deduplicated per shared activation + `MatMulInteger` + `Cast` + two `Mul` nodes, clearing stale `value_info` entries so ORT re-infers types and fuses `LayerNormalization`) eliminates the `onnxruntime.quantization` / `torch` import chain on both `onnxruntime-directml 1.24.4` and `onnxruntime 1.32.0` while avoiding `quantize_dynamic`'s pre-processing warning and temporary directory round-trip.
-- **Shared cache & scope**: Derived files are stored under `<tempdir>/vcclient/cpu_onnx_cache/embedder_quint8_<hash>.onnx` (`CpuOnnxCacheDir`, `CPU_EMBEDDER_QUANT_VERSION = "v2"`, LRU `CPU_EMBEDDER_CACHE_MAX_ENTRIES = 2`), keeping canonical `.onnx` assets in `modules/` untouched FP32. `feature_extractor` CNN layers, `InstanceNormalization`, pitch estimators (`RMVPE` / `FCPE`), and `RVC` synthesis remain in `FLOAT32`. The same cache is reused across Standard Mode (`DeviceConfig.create_session(..., patch_type="embedder")`, including GPU-to-CPU fallback) and CPU Boost Mode (`_build_boost_fused_file(..., apply_cpu_embedder_quant=True)`, `BOOST_RECIPE_VERSION = "v11"`).
+- **Shared cache & scope**: Derived files are stored under `<tempdir>/vcclient/cpu_onnx_cache/embedder_quint8_<hash>.onnx` (`CpuOnnxCacheDir`, `CPU_EMBEDDER_QUANT_VERSION = "v2"`, LRU `CPU_EMBEDDER_CACHE_MAX_ENTRIES = 2`), keeping canonical `.onnx` assets in `modules/` untouched FP32. `feature_extractor` CNN layers, `InstanceNormalization`, pitch estimators (`RMVPE` / `FCPE`), and `RVC` synthesis remain in `FLOAT32`. The same cache is reused across Standard Mode (`DeviceConfig.create_session(..., patch_type="embedder")`, including GPU-to-CPU fallback) and CPU Boost Mode (`_build_boost_fused_file(..., apply_cpu_embedder_quant=True)`, introduced in `BOOST_RECIPE_VERSION = "v11"`, currently `"v12"`).
+
+### 5.3 Build Time, Latency & Fidelity Measurements
+
 - **Compatibility, build time & standalone latency** (Ryzen 9 7950X, `intra=8`, `allow_spinning="1"`, voiced `10,080`-sample `jvs003.wav` window, `378.6 -> 122.45 MB`):
   - **Build time**: Pure ONNX/NumPy quantization takes `0.76–0.82 s` once per embedder, compared with `4.79–9.00 s` for `onnxruntime.quantization.quantize_dynamic`.
   - **`onnxruntime 1.32.0`** (same-run comparison): `contentvec-f.onnx` `ref=23.38 ms` -> `pure=18.98 ms` (`quantize_dynamic=20.43 ms`), `cos=[0.996683, 0.994213]` (`quantize_dynamic=[0.996612, 0.989702]`); `rinna_hubert_base-f.onnx` `ref=25.23 ms` -> `pure=19.87 ms` (`quantize_dynamic=20.30 ms`), `cos=[0.995610, 0.997590]` (`quantize_dynamic=[0.995610, 0.997588]`). Neither `torch` nor `onnxruntime.quantization` is imported.
@@ -96,7 +110,7 @@ On `CPUExecutionProvider`, `resolve_or_build_cpu_embedder_payload()` in `backend
 
 ---
 
-## 6. Why Alternatives Were Rejected
+## 6. Why Threading & Runtime Alternatives Were Rejected
 
 - **`session.intra_op.spin_duration_us="100"`**:
   - Binary inspection of `onnxruntime-directml 1.24.4` (locked for Windows `standard` editions) confirmed `spin_duration_us` is absent and ignored; results stayed near `s1` (`822.06 ms` at `i0` and `887.04 ms` at `i8` on Core Ultra 7 268V; `792.79 ms` at `i0` and `637.92 ms` at `i12` on Core i7-12700H).
@@ -106,7 +120,6 @@ On `CPUExecutionProvider`, `resolve_or_build_cpu_embedder_payload()` in `backend
 - **OS-specific `fast_physical_cores` detection and host-specific caps**: ONNX Runtime's Python API (`get_ep_devices()`, `capi._pybind_state`) exposes only the CPU description string, not core counts or P/E topology. A host-specific cap such as `10` reflects a single machine (GB10) rather than a general property, whereas `MAX_CPU_INTRA_OP_THREADS = 8` reflects both RVC's `batch=1` operator grain-size saturation and the single-L3 / P-core cluster ceiling across client CPUs (§4) without per-OS `ctypes` / `sysctl` / `/sys` detection code.
 - **Shared global spinning thread pool in Standard Mode (`set_global_thread_pool_sizes(8, 1)` + `so.use_per_session_threads = False`)**: Reduced Standard Mode `F0+RMVPE` `80 ms` paced latency on Ryzen 9 7950X from `59.40 / 64.48 ms` (`3.57c`) to `51.88 / 57.53 ms`, but kept worker threads spinning at `7.49c`, reducing CPU headroom for concurrent applications. Standard Mode retains `allow_spinning="0"` for cooperative CPU sharing while Boost Mode (`allow_spinning="1"`) serves latency-priority workloads.
 - **Manual `session.intra_op_thread_affinities` pinning**: Pinning 8 threads to specific logical processors degraded `noF0` `80 ms` paced `p95` from `42.50` to `59.24 ms` due to collisions with other OS threads, whereas unpinned `intra=8` stayed within 1 CCD via the OS scheduler (`48.45` vs `47.29 ms`).
-- **Selective FP16 (`fp16_patch.py`) on x86-64 `CPUExecutionProvider`**: Slowed Boost Mode `1.6–1.8x` on Ryzen 9 7950X (`F0+RMVPE` `57.99 -> 91.05 ms`; `noF0` `49.69 -> 87.47 ms` unpaced) because `CPUExecutionProvider` lacks x86-64 FP16 `Conv`/`Gemm`/`LeakyRelu` kernels, inserting `342–356` `Cast` nodes, dropping `FusedConv` fusions (`44 -> 7`), and decomposing `LeakyRelu` into `Where` (`26–33 ms`).
 - **Manual UI thread-count setting**: Omitted to avoid adding configuration burden when a single automatic rule stays near the best swept `s0` value on all five tested hosts.
 
 ---
@@ -115,4 +128,5 @@ On `CPUExecutionProvider`, `resolve_or_build_cpu_embedder_payload()` in `backend
 
 - **Non-SMT low-core symmetric CPUs** (e.g., 4C/4T N100 or older 6C/6T desktops): `logical // 2` halves available threads (`2` or `3`), which would reduce throughput. These processors are already below practical real-time CPU RVC budgets and are outside target CPU hardware.
 - **Unmeasured CPU topologies**: E-core-heavy Intel desktops (e.g., Core i9-14900K, Core Ultra 9 285K) and high-core-count workstations (32+ physical cores) have not been measured. If oversubscription or E-core straggling appears on such hardware, `get_default_cpu_intra_op_num_threads()` isolates any future adjustment to one function.
+- **Non-VNNI x86-64 CPUs**: `QUInt8` embedder speedups (§5.3) were measured on an `AVX-512 VNNI` Ryzen 9 7950X. Older non-VNNI `AVX2`-only CPUs have not been measured and may see smaller gains where `DynamicQuantizeLinear` overhead competes with weight-bandwidth savings.
 - **Single-session fused Boost Mode**: Because `allow_spinning="1"` was faster in single-session isolation (§2), [`configure_cpu_session_options()`](../backend/vcclient/device/providers/cpu.py) now accepts `allow_spinning: bool = False` and [`DeviceConfig._configure_session_options()`](../backend/vcclient/device/data_types.py) sets `allow_spinning=True` only for `patch_type == "rvc_boost_fused"`. Standard multi-session CPU execution remains at `allow_spinning="0"`. See [Boost Mode Architecture & Per-EP Dispatch Rationale](./boost-mode-architecture-and-ep-dispatch-rationale.md).
