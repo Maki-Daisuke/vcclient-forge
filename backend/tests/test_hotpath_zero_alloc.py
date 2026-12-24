@@ -18,7 +18,7 @@ from vcclient.voice_changer.voice_change_manager.local_voice_changer_interface i
 from vcclient.voice_changer.voice_change_manager.pitch_estimator.pitch_estimator import quantize_f0_mel_inplace
 from vcclient.voice_changer.voice_change_manager.rnnoise_processor import RnnoiseProcessor
 from vcclient.voice_changer.voice_change_manager.vc_pipelines.rvc_pipeline import RVCPipeline
-from vcclient.voice_changer.voice_change_manager.voice_changer import VoiceChanger
+from vcclient.voice_changer.voice_change_manager.voice_changer import IO_RESAMPLER_CONVERTER, VoiceChanger
 
 
 def _measure_peak_alloc_bytes(fn) -> int:
@@ -317,6 +317,31 @@ def test_unity_ratio_resamplers_bypass_libsamplerate() -> None:
         assert vc._exec_resample_monitor(samples) is samples
         assert vc._exec_resample_pass_through_in_out(samples) is samples
         assert vc._exec_resample_pass_through_in_monitor(samples) is samples
+    finally:
+        vc.rnnoise_processor.close()
+
+
+def test_io_resamplers_use_sinc_medium_on_init_and_rate_update() -> None:
+    assert IO_RESAMPLER_CONVERTER == "sinc_medium"
+    in_chunk = np.zeros(3840, dtype=np.float32)  # 80 ms @ 48 kHz
+    out_chunk = np.zeros(3200, dtype=np.float32)  # 80 ms @ 40 kHz
+    vc = VoiceChanger()
+    try:
+        assert vc.resampler_in.process(in_chunk, 16000 / 48000, end_of_input=False).shape[0] == 1234
+        assert vc.resampler_out.process(out_chunk, 48000 / 40000, end_of_input=False).shape[0] == 3784
+        assert vc.resampler_monitor.process(out_chunk, 48000 / 40000, end_of_input=False).shape[0] == 3784
+
+        vc.vc_info.slot_index = 0
+        vc.vc_info.input_sample_rate = 48000
+        vc.vc_info.output_sample_rate = 48000
+        vc.vc_info.monitor_sample_rate = 48000
+        vc.vc_info.vc_input_sample_rate = 16000
+        vc.vc_info.vc_output_sample_rate = 40000
+        vc._set_io_sample_rate()
+
+        assert vc.resampler_in.process(in_chunk, 16000 / 48000, end_of_input=False).shape[0] == 1234
+        assert vc.resampler_out.process(out_chunk, 48000 / 40000, end_of_input=False).shape[0] == 3784
+        assert vc.resampler_monitor.process(out_chunk, 48000 / 40000, end_of_input=False).shape[0] == 3784
     finally:
         vc.rnnoise_processor.close()
 

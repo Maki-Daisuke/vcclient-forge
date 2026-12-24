@@ -40,6 +40,7 @@ from .vc_pipelines.rvc_pipeline import RVCPipeline
 from .vc_pipelines.vc_pipeline import VCPipeline
 
 SILENCE_SKIP_DELAY_SEC = 0.2
+IO_RESAMPLER_CONVERTER = "sinc_medium"
 
 
 class VoiceChanger(EventEmitter):
@@ -105,9 +106,9 @@ class VoiceChanger(EventEmitter):
         self.vc_pipeline = None
         self._active_snapshot = None
         self.output_record = []
-        self.resampler_in = sr.Resampler("sinc_best", channels=1)
-        self.resampler_out = sr.Resampler("sinc_best", channels=1)
-        self.resampler_monitor = sr.Resampler("sinc_best", channels=1)
+        self.resampler_in = sr.Resampler(IO_RESAMPLER_CONVERTER, channels=1)
+        self.resampler_out = sr.Resampler(IO_RESAMPLER_CONVERTER, channels=1)
+        self.resampler_monitor = sr.Resampler(IO_RESAMPLER_CONVERTER, channels=1)
         self._passthrough_gate_active = False
         self._passthrough_gate_open = True
         self._passthrough_gate_below_samples = 0
@@ -271,11 +272,11 @@ class VoiceChanger(EventEmitter):
             self.monitor_sample_rate,
         )
 
-        self.resampler_in = sr.Resampler("sinc_best", channels=1)
+        self.resampler_in = sr.Resampler(IO_RESAMPLER_CONVERTER, channels=1)
 
-        self.resampler_out = sr.Resampler("sinc_best", channels=1)
+        self.resampler_out = sr.Resampler(IO_RESAMPLER_CONVERTER, channels=1)
 
-        self.resampler_monitor = sr.Resampler("sinc_best", channels=1)
+        self.resampler_monitor = sr.Resampler(IO_RESAMPLER_CONVERTER, channels=1)
 
     def _check_and_update_sample_rate(self) -> None:
         conf = ConfigurationManager.get_instance().get_voice_changer_configuration()

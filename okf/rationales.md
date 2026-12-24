@@ -3,7 +3,7 @@ type: index
 title: "VCClient Forge Architectural & Design Rationales"
 description: "Consolidated reference of why VCClient Forge made its core architectural and product decisions, with links to supporting OKF documents."
 tags: [rationales, architecture, decisions, tradeoffs, okf]
-timestamp: 2026-12-22T00:00:00Z
+timestamp: 2026-12-24T00:00:00Z
 ---
 
 # VCClient Forge Architectural & Design Rationales
@@ -145,3 +145,17 @@ Measurements on Windows (`Ryzen 9 7950X`, `RTX 4090`, `80 ms` chunk, `400 ms` ex
 
 - Details:
   - [Boost Mode Architecture & Per-EP Dispatch Rationale](./boost-mode-architecture-and-ep-dispatch-rationale.md)
+
+### Why Forge uses `sinc_medium` for `VoiceChanger` I/O resampling
+
+`VoiceChanger` (`resampler_in`, `resampler_out`, and `resampler_monitor`) previously used `libsamplerate`'s `sinc_best`. On an 80 ms chunk on the reference Windows workstation, `sinc_best` holds `143` samples (`8.94 ms`) on `48 kHz -> 16 kHz` input and `172` samples (`3.58 ms`) on `40 kHz -> 48 kHz` output (`215` samples / `4.48 ms` on `32 kHz -> 48 kHz`), totaling `12.52 ms` (`13.42 ms` for 32 kHz models) of streaming lookahead latency plus `~2.10 ms` of isolated CPU time (`~3.17 ms` with monitor output enabled).
+
+Switching `IO_RESAMPLER_CONVERTER` in `backend/vcclient/voice_changer/voice_change_manager/voice_changer.py` to `sinc_medium` lowers I/O lookahead to `4.05 ms` (`2.88 ms` in + `1.17 ms` out; `4.34 ms` for 32 kHz models)—a reduction of `8.47 ms` (`9.08 ms` for 32 kHz)—and cuts isolated CPU time to `~0.69 ms` (`~1.04 ms` with monitor output). That captures ~78–79% of the latency and CPU reduction available from `sinc_fastest` while keeping `libsamplerate`'s 90% Nyquist passband (~121 dB SNR; flat to 7.2 kHz at 16 kHz, 18.0 kHz at 40 kHz, and 14.4 kHz at 32 kHz).
+
+`sinc_fastest` was not selected for `VoiceChanger` I/O despite offering a further `1.69 ms` input and `0.67 ms` output lookahead reduction (`40 kHz -> 48 kHz`). In feature and pitch comparisons against `sinc_best` on `48 kHz -> 16 kHz` input:
+
+- On 48 kHz full-band speech (`~20 kHz` bandwidth), `sinc_fastest` lowered `ContentVec` `unit12` `p5` cosine similarity from `0.9953` (`sinc_medium`) to `0.9813` and reduced the FAISS Top-1 ID match rate on `つくよみちゃん` from `88.7%` to `83.2%`.
+- On JVS 3-speaker speech, `sinc_fastest` raised `FCPE` `p95` pitch deviation from `6.11` to `13.08 cents` (`V/UV` agreement `99.79% -> 99.24%`).
+- `RMVPE` stayed within `0.13 cents` median under both `sinc_medium` and `sinc_fastest`.
+
+Unity-ratio paths (`ratio == 1.0`, such as 48 kHz models paired with 48 kHz devices) continue to bypass `libsamplerate` entirely. Conditional helper stages—`RnnoiseProcessor` when `input_sample_rate != 48000`, `InputPitchShifter`, and stateless `_resample_formant_output`—remain on `sinc_fastest`.
