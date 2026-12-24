@@ -3,6 +3,7 @@
   import { Dialog, Tooltip } from 'bits-ui';
   import { onDestroy, untrack } from 'svelte';
   import PreviewDialog from './PreviewDialog.svelte';
+  import CheckField from './CheckField.svelte';
   import RangeField from './RangeField.svelte';
   import UploadDialog from './UploadDialog.svelte';
   import SampleModelsDialog from './SampleModelsDialog.svelte';
@@ -20,6 +21,19 @@
   const catalog = useCatalog();
   const session = useSession();
   const currentModel = $derived(session.currentModel);
+  const modelSettings = $derived(session.modelSettings);
+  const boostDisabled = $derived(
+    !session.canConfigure || !session.settings?.inputMode || currentModel?.status !== 'ready' || session.boostModeRequiresFcpe,
+  );
+  const boostTooltip = $derived(
+    !currentModel
+      ? undefined
+      : session.active === true
+        ? ui.t('forge.client_processing_stopped')
+        : session.active === false && session.boostModeRequiresFcpe
+          ? ui.t('forge.boost_mode_macos_fcpe_only')
+          : ui.t('forge.boost_mode_hint'),
+  );
   let initialCatalogChecked = false;
   let initialSamplesOpen = $state(false);
   let editOpen = $state(false);
@@ -233,7 +247,17 @@
       {#if currentModel.status !== 'ready'}<span class="tag">{ui.t(`forge.model_status_${currentModel.status}`)}</span>{/if}
     </div>
   {/if}
-  <PreviewDialog title={ui.t('forge.edit_model_info')} disabled={!currentModel} showCloseButton={false} preventClose={session.modelInfoSaving} bind:open={editOpen}>
+  <div class="model-heading-actions">
+    <span class="model-boost-toggle">
+      <CheckField
+        label={ui.t('forge.boost_mode')}
+        checked={modelSettings?.boostMode ?? null}
+        disabled={boostDisabled}
+        tooltip={boostTooltip}
+        onchange={value => session.setBoostMode(value)}
+      />
+    </span>
+    <PreviewDialog title={ui.t('forge.edit_model_info')} disabled={!currentModel} showCloseButton={false} preventClose={session.modelInfoSaving} bind:open={editOpen}>
     {#snippet trigger()}<SlidersHorizontal size={15} />{ui.t('common.advanced_area.advanced_settings')}{/snippet}
     <label class="select-field"><span>{ui.t('common.voice_character_editor.name')}</span><input bind:value={editName} disabled={!session.canManageModels || currentModel?.status !== 'ready'} /></label>
     <label class="select-field"><span>{ui.t('common.voice_character_editor.select_icon')}</span><input type="file" accept=".png,.jpg,.jpeg,.webp,.gif,.avif,.bmp" disabled={!session.canManageModels || currentModel?.status !== 'ready'} onchange={event => { editIcon = event.currentTarget.files?.[0] ?? null; }} /></label>
@@ -279,6 +303,7 @@
     <Dialog.Close class="button" disabled={session.modelInfoSaving}>{ui.t('forge.cancel')}</Dialog.Close>
     {/snippet}
   </PreviewDialog>
+  </div>
 </div>
   <VoiceControls />
   </div>
@@ -287,4 +312,7 @@
 
 <style>
   .field-hint { margin: -6px 0 4px; font-size: .78rem; }
+  .model-heading-actions { margin-inline-start: auto; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .model-boost-toggle :global(.check-field) { margin: 0; white-space: nowrap; }
+  .model-boost-toggle :global(.start-tooltip) { inset-inline-start: auto; inset-inline-end: 0; }
 </style>

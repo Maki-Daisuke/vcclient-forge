@@ -20,6 +20,7 @@ export const slots = [
     index_ratio: 0.25,
     chunk_sec: 0.5,
     pitch_estimator: 'fcpe',
+    boost_mode: false,
   },
   {
     id: 'model_b',
@@ -39,6 +40,7 @@ export const slots = [
     index_ratio: 0.63,
     chunk_sec: 0.3,
     pitch_estimator: 'rmvpe',
+    boost_mode: false,
   },
 ];
 
@@ -69,7 +71,6 @@ export const configuration = {
   compute_device_key: 'dml:0|[DirectML] Test GPU' as string | null,
   default_chunk_sec: 0.5 as number | null,
   extra_frame_sec: 0.68,
-  boost_mode: false,
   audio_input_device_index: 8,
   audio_input_device_channel: 1,
   audio_output_device_index: 11,

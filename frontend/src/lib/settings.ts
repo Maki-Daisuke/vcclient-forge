@@ -58,7 +58,6 @@ export interface ConfigurationSnapshot {
   noiseGate: number | null;
   defaultChunkSeconds: number | null;
   extraSeconds: number | null;
-  boostMode: boolean | null;
   ioAnalysisEnabled: boolean | null;
   processAnalysisEnabled: boolean | null;
   performanceMonitorEnabled: boolean | null;
@@ -76,6 +75,7 @@ export interface ModelSettingsSnapshot {
   metadataEmbedder?: string | null;
   embChannels?: 256 | 768 | null;
   chunkSeconds: number | null;
+  boostMode: boolean;
 }
 
 export interface ModelEdits {
@@ -85,6 +85,7 @@ export interface ModelEdits {
   indexRatio?: number;
   pitchEstimator?: PitchEstimator;
   chunkSeconds?: number;
+  boostMode?: boolean;
 }
 
 export interface ConfigurationEdits {
@@ -105,7 +106,6 @@ export interface ConfigurationEdits {
   outputDeviceExclusive?: boolean;
   monitorDeviceExclusive?: boolean;
   extraSeconds?: number;
-  boostMode?: boolean;
   ioAnalysisEnabled?: boolean;
   processAnalysisEnabled?: boolean;
   performanceMonitorEnabled?: boolean;
@@ -133,6 +133,7 @@ export interface SessionRuntimeSnapshot extends ConfigurationSnapshot {
   indexRatio: number | null;
   pitchEstimator: string | null;
   chunkSeconds: number | null;
+  boostMode: boolean;
 }
 
 export interface SessionStateSnapshot {

@@ -83,7 +83,6 @@ function parseSettingsFields(config: Record<string, unknown>): ConfigurationSnap
     noiseGate: numeric(config.noise_gate),
     defaultChunkSeconds,
     extraSeconds: numeric(config.extra_frame_sec),
-    boostMode: boolean(config.boost_mode) ?? false,
     ioAnalysisEnabled: boolean(config.realtime_output_status_enabled),
     processAnalysisEnabled: boolean(config.realtime_process_status_enabled),
     performanceMonitorEnabled: boolean(config.enable_performance_monitor),
@@ -119,6 +118,7 @@ function parseRuntimeSnapshot(raw: unknown): SessionRuntimeSnapshot {
     indexRatio: numeric(snap.index_ratio),
     pitchEstimator: pitchEstimator || null,
     chunkSeconds: numeric(snap.chunk_sec),
+    boostMode: boolean(snap.boost_mode) ?? false,
   };
 }
 
@@ -195,6 +195,7 @@ function parseModel(entry: Record<string, unknown>): ModelSummary {
       metadataEmbedder,
       embChannels,
       chunkSeconds: numeric(entry.chunk_sec),
+      boostMode: boolean(entry.boost_mode) ?? false,
     },
   };
 }
@@ -498,7 +499,6 @@ const settingsEditFields: Partial<Record<keyof ConfigurationEdits, string>> = {
   outputDeviceExclusive: 'audio_output_wasapi_exclusive',
   monitorDeviceExclusive: 'audio_monitor_wasapi_exclusive',
   extraSeconds: 'extra_frame_sec',
-  boostMode: 'boost_mode',
   ioAnalysisEnabled: 'realtime_output_status_enabled',
   processAnalysisEnabled: 'realtime_process_status_enabled',
   performanceMonitorEnabled: 'enable_performance_monitor',
@@ -683,7 +683,7 @@ export async function updateModelSettings(id: string, edits: ModelEdits, signal:
     const raw = object(data);
     const model = parseModel(raw);
     if (model.id !== id || !model.settings) invalidResponse();
-    const changes: Record<string, number | string> = {};
+    const changes: Record<string, number | string | boolean> = {};
     if (edits.inputPitch !== undefined) {
       if (!Number.isInteger(edits.inputPitch) || edits.inputPitch < -12 || edits.inputPitch > 12) invalidResponse();
       changes.input_pitch_shift = edits.inputPitch;
@@ -707,6 +707,10 @@ export async function updateModelSettings(id: string, edits: ModelEdits, signal:
     if (edits.chunkSeconds !== undefined) {
       if (model.settings.chunkSeconds === null || !Number.isFinite(edits.chunkSeconds) || edits.chunkSeconds < 0.05 || edits.chunkSeconds > 5) invalidResponse();
       changes.chunk_sec = edits.chunkSeconds;
+    }
+    if (edits.boostMode !== undefined) {
+      if (typeof edits.boostMode !== 'boolean') invalidResponse();
+      changes.boost_mode = edits.boostMode;
     }
     try {
       const confirmed = object(await responseJson(await fetch(url, {

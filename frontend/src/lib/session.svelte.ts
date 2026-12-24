@@ -53,7 +53,6 @@ const stagedKeys: (keyof ConfigurationEdits)[] = [
   'gpuDevice',
   'defaultChunkSeconds',
   'extraSeconds',
-  'boostMode',
 ];
 
 function mapLastErrorToApiError(lastError: SessionLastError): ApiError {
@@ -85,7 +84,7 @@ function buildSessionPayload(
   const inputMode = overrides.inputMode ?? base.inputMode;
   const computeDeviceId = overrides.gpuDevice ?? base.gpuDevice;
   const extraSeconds = overrides.extraSeconds ?? base.extraSeconds;
-  const boostMode = overrides.boostMode ?? base.boostMode ?? false;
+  const boostMode = overrides.boostMode ?? modelSettings.boostMode ?? false;
   const inputGain = overrides.inputGain ?? base.inputGain;
   const outputGain = overrides.outputGain ?? base.outputGain;
   const highPassEnabled = overrides.highPassEnabled ?? base.highPassEnabled;
@@ -244,7 +243,7 @@ export class NativeSession {
       ...(this.active !== true ? this.stagedConfiguration : {}),
       ...this.draft,
     };
-    return this.boostModeRequiresFcpe && !sessionSnap ? { ...merged, boostMode: false } : merged;
+    return merged;
   }
 
   get currentModelId() {
@@ -271,14 +270,20 @@ export class NativeSession {
           ...(snap.pitchEstimator === 'rmvpe' || snap.pitchEstimator === 'fcpe'
             ? { pitchEstimator: snap.pitchEstimator } : {}),
           ...(snap.chunkSeconds !== null ? { chunkSeconds: snap.chunkSeconds } : {}),
+          ...(snap.boostMode !== undefined ? { boostMode: snap.boostMode } : {}),
         }
       : {};
-    return {
+    const merged = {
       ...model.settings,
       ...liveOverrides,
       ...(this.active !== true ? this.stagedModels[model.id] : undefined),
       ...(this.modelDraft?.id === model.id ? this.modelDraft.edits : {}),
     };
+    const requiresFcpe = this.catalog.isMacBackend
+      && model.status === 'ready'
+      && merged.supportsPitch === true
+      && merged.pitchEstimator !== 'fcpe';
+    return requiresFcpe && !snap ? { ...merged, boostMode: false } : merged;
   }
 
   get dirty() { return Object.keys(this.draft).length > 0 || this.modelDraft !== null; }
@@ -684,11 +689,11 @@ export class NativeSession {
     if (key === 'pitch' && (!settings.supportsPitch || !Number.isInteger(nextValue) || nextValue < -24 || nextValue > 24)) return;
     if (key === 'formantShift') {
       if (!settings.supportsPitch || nextValue < -3 || nextValue > 3) return;
-      if (this.settings?.boostMode === true && (this.active !== false || this.starting)) return;
+      if (settings.boostMode === true && (this.active !== false || this.starting)) return;
       const rounded = Math.round(nextValue * 10) / 10;
       nextValue = Object.is(rounded, -0) ? 0 : rounded;
     }
-    if (key === 'indexRatio' && (!settings.hasIndex || this.settings?.boostMode === true || nextValue < 0 || nextValue > 1)) return;
+    if (key === 'indexRatio' && (!settings.hasIndex || settings.boostMode === true || nextValue < 0 || nextValue > 1)) return;
     if (settings[key] === nextValue) return;
     this.modelDraft = { id: model.id, edits: { ...this.modelDraft?.edits, [key]: nextValue } };
     this.saved = false;
@@ -699,10 +704,12 @@ export class NativeSession {
     const model = this.currentModel;
     if (!this.canConfigure || !this.settings?.inputMode || model?.status !== 'ready'
       || !model.settings?.supportsPitch || !this.modelSettings?.pitchEstimator || this.modelSettings.pitchEstimator === value) return;
-    this.stageModel(model.id, { pitchEstimator: value });
-    if (this.catalog.isMacBackend && value !== 'fcpe') {
-      this.edit({ boostMode: false }, true);
-    }
+    this.stageModel(
+      model.id,
+      this.catalog.isMacBackend && value !== 'fcpe'
+        ? { pitchEstimator: value, boostMode: false }
+        : { pitchEstimator: value },
+    );
   }
 
   selectModel(id: string) {
@@ -862,8 +869,16 @@ export class NativeSession {
   }
 
   setBoostMode(enabled: boolean) {
-    if (this.boostModeRequiresFcpe || !this.canConfigure || !this.settings?.inputMode || this.settings.boostMode === enabled) return;
-    this.edit({ boostMode: enabled }, true);
+    const model = this.currentModel;
+    if (
+      this.boostModeRequiresFcpe
+      || !this.canConfigure
+      || !this.settings?.inputMode
+      || model?.status !== 'ready'
+      || !this.modelSettings
+      || this.modelSettings.boostMode === enabled
+    ) return;
+    this.stageModel(model.id, { boostMode: enabled });
   }
 
   setChunkSeconds(value: number) {
@@ -1191,13 +1206,8 @@ export class NativeSession {
 
         this.warmingUp = true;
         const forceDisableBoost = this.boostModeRequiresFcpe;
-        if (forceDisableBoost) {
-          if (this.catalog.settings?.boostMode === true) {
-            this.stagedConfiguration = { ...this.stagedConfiguration, boostMode: false };
-          } else if (this.stagedConfiguration.boostMode !== undefined) {
-            const { boostMode: _ignored, ...rest } = this.stagedConfiguration;
-            this.stagedConfiguration = rest;
-          }
+        if (forceDisableBoost && this.currentModelId) {
+          this.stageModel(this.currentModelId, { boostMode: false });
         }
         await this.applyStagedSettings();
         if (this.disposed) return;

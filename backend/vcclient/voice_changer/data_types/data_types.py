@@ -93,7 +93,6 @@ class VoiceChangerConfiguration(BaseModel):
     enable_noise_suppression: bool = True
     noise_gate: float = -60
     extra_frame_sec: float = 0.5
-    boost_mode: bool = False
     default_chunk_sec: float | None = None
     gpu_device_id_int: int = Field(
         default=0,

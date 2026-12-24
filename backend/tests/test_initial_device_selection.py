@@ -372,7 +372,7 @@ def test_recommend_and_measure_with_real_pipeline_when_boost_mode_enabled(
     boost_cache = tmp_path / "boost_cache"
     monkeypatch.setattr(rvc_boost, "BoostOnnxCacheDir", boost_cache)
 
-    config = VoiceChangerConfiguration(boost_mode=True)
+    config = VoiceChangerConfiguration()
     manager = MagicMock()
     manager.get_voice_changer_configuration.return_value = config
     monkeypatch.setattr(ConfigurationManager, "get_instance", lambda: manager)
@@ -389,6 +389,7 @@ def test_recommend_and_measure_with_real_pipeline_when_boost_mode_enabled(
         is_f0=True,
         sample_rate=40000,
         emb_channels=768,
+        boost_mode=True,
     )
     selected_device, rec_chunk = device_selector.recommend_compute_device_and_chunk(slot=slot)
     measured_chunk = device_selector.measure_recommended_chunk_sec_for_device(0, slot=slot)
@@ -396,7 +397,7 @@ def test_recommend_and_measure_with_real_pipeline_when_boost_mode_enabled(
     assert selected_device.id == 0
     assert rec_chunk in (0.15, 0.20, 0.35, 0.50)
     assert measured_chunk in (0.15, 0.20, 0.35, 0.50)
-    assert config.boost_mode is True
+    assert slot.boost_mode is True
     assert not list(boost_cache.glob("*.onnx")) if boost_cache.exists() else True
 
 

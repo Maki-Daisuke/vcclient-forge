@@ -236,6 +236,7 @@ def _to_rvc_slot_info(stored: StoredModelParams, entry_dir: Path) -> RVCSlotInfo
         pitch_shift=stored.pitch_shift,
         index_ratio=stored.index_ratio,
         formant_shift=stored.formant_shift,
+        boost_mode=stored.boost_mode,
     )
 
 
@@ -513,6 +514,7 @@ def _migrate_single_legacy_slot(
         pitch_shift=int(raw_params.get("pitch_shift", 0)),
         index_ratio=float(raw_params.get("index_ratio", 0.0)),
         formant_shift=float(raw_params.get("formant_shift", 0.0)),
+        boost_mode=bool(raw_params.get("boost_mode", False)),
     )
     if estimated is None:
         stored.mark_onnx_migration_pending(
@@ -881,6 +883,7 @@ def create_model(
                 pitch_shift=estimated.pitch_shift,
                 index_ratio=estimated.index_ratio,
                 formant_shift=estimated.formant_shift,
+                boost_mode=estimated.boost_mode,
             )
             stored.chunk_sec = _resolve_imported_model_chunk_sec(
                 stored,
@@ -1004,6 +1007,8 @@ def update_model(
             stored.chunk_sec = update.chunk_sec
         if update.pitch_estimator is not None:
             stored.pitch_estimator = update.pitch_estimator
+        if update.boost_mode is not None:
+            stored.boost_mode = update.boost_mode
 
         try:
             _atomic_write_text(target_dir / voice_changer_const.SLOT_PARAM_FILE, stored.dump_params_json())

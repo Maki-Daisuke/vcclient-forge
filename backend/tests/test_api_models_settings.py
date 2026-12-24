@@ -257,6 +257,9 @@ def test_model_crud_rename_order_and_active_guards(domain_env: tuple[TestClient,
     # Parameter updates and renaming work even when running; delete fails with 409 model_in_use.
     set_active_model_id_getter(lambda: id1)
 
+    assert "boost_mode" not in client.get("/api/settings").json()
+    assert client.get(f"/api/models/{id1}").json()["boost_mode"] is False
+
     param_put = client.put(
         f"/api/models/{id1}",
         json={
@@ -266,6 +269,7 @@ def test_model_crud_rename_order_and_active_guards(domain_env: tuple[TestClient,
             "index_ratio": 0.6,
             "chunk_sec": 0.25,
             "pitch_estimator": "fcpe",
+            "boost_mode": True,
         },
     )
     assert param_put.status_code == 200
@@ -273,6 +277,8 @@ def test_model_crud_rename_order_and_active_guards(domain_env: tuple[TestClient,
     assert param_put.json()["pitch_shift"] == 5
     assert param_put.json()["formant_shift"] == -1.5
     assert param_put.json()["pitch_estimator"] == "fcpe"
+    assert param_put.json()["boost_mode"] is True
+    assert client.get(f"/api/models/{id1}").json()["boost_mode"] is True
 
     for invalid_input_pitch in (-13, 13):
         bad_input_pitch = client.put(f"/api/models/{id1}", json={"input_pitch_shift": invalid_input_pitch})

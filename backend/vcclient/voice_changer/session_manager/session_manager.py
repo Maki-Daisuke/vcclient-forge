@@ -414,6 +414,7 @@ def _run_startup(
             "pitch_shift": snapshot.pitch_shift,
             "index_ratio": snapshot.index_ratio,
             "formant_shift": snapshot.formant_shift,
+            "boost_mode": snapshot.boost_mode,
         }
     )
 

@@ -57,6 +57,7 @@ class RVCSlotInfo(SlotInfo):
     pitch_shift: int = 0
     index_ratio: float = 0
     formant_shift: float = 0.0
+    boost_mode: bool = False
 
     @field_validator("pitch_estimator", mode="before")
     @classmethod

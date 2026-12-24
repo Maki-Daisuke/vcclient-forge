@@ -112,7 +112,6 @@ svg { flex-shrink: 0; }
 .slot-number { position: absolute; inset-inline-start: 8px; top: 6px; font-size: .7rem; color: var(--muted); }
 .model-heading { margin: 0 0 10px; flex-wrap: wrap; }
 .model-heading h2 { overflow-wrap: anywhere; }
-.model-heading > .button { margin-inline-start: auto; }
 .tags { gap: 5px; flex-wrap: wrap; }
 .model-message { margin-top: 12px; padding: 12px 14px; border-radius: 5px; background: var(--surface-soft); color: var(--muted); font-size: .8rem; line-height: 1.6; overflow-wrap: anywhere; }
 .selected-model-layout { display: grid; grid-template-columns: 180px minmax(0, 1fr); gap: 24px; margin-top: 25px; }

@@ -176,23 +176,38 @@ test('applies staged settings for multiple models without losing the selected mo
 test('stages Boost Mode while stopped, locks it while running, and applies it on start', async ({ page }) => {
   const state = await mockSession(page);
   await page.goto('/');
-  await openControlSections(page);
-  const boost = page.getByRole('checkbox', { name: 'Boost Mode', exact: true });
+  const heading = page.locator('.model-heading');
+  const boost = heading.getByRole('checkbox', { name: 'Boost Mode', exact: true });
   await expect(boost).not.toBeChecked();
   await expect(boost).toBeEnabled();
+  await expect(page.getByText('推論ステージを統合して変換時間を短縮します。')).toBeHidden();
+
+  const group = heading.getByRole('group', { name: 'Boost Mode', exact: true });
+  const tooltip = group.getByRole('tooltip', { includeHidden: true });
+  await expect(tooltip).toHaveText('推論ステージを統合して変換時間を短縮します。有効時はIndex使用率が使えず、変換中のフォルマント変更ができなくなります。');
+  await boost.hover();
+  await expect(tooltip).toBeVisible();
+
   await boost.check();
   await expect(boost).toBeChecked();
   expect(state.writes).toHaveLength(0);
+  expect(state.modelWrites).toHaveLength(0);
+
+  // Per-model independence: switching to model_a keeps model_a unchecked while preserving model_b's staged state.
+  await page.getByRole('button', { name: 'Test model A', exact: true }).click();
+  await expect(boost).not.toBeChecked();
+  await page.getByRole('button', { name: 'Test model B', exact: true }).click();
+  await expect(boost).toBeChecked();
 
   await page.getByRole('button', { name: '開始', exact: true }).click();
   await expect(page.getByRole('button', { name: '停止', exact: true })).toBeVisible();
-  expect(state.writes).toHaveLength(1);
-  expect(state.config.boost_mode).toBe(true);
+  expect(state.writes).toHaveLength(0);
+  expect(state.modelWrites).toContainEqual({ id: 'model_b', data: { boost_mode: true } });
+  expect(state.models.find(model => model.id === 'model_b')?.boost_mode).toBe(true);
+  expect(state.models.find(model => model.id === 'model_a')?.boost_mode).toBe(false);
   expect(state.sessionWrites[0]?.boost_mode).toBe(true);
 
   await expect(boost).toBeDisabled();
-  const group = page.getByRole('group', { name: 'Boost Mode', exact: true });
-  const tooltip = group.getByRole('tooltip', { includeHidden: true });
   await expect(tooltip).toHaveText('音声の停止中に変更できます。');
   await group.hover();
   await expect(tooltip).toBeVisible();
@@ -218,7 +233,7 @@ test('gates Boost Mode on macOS F0 models to FCPE while allowing FCPE and noF0 m
   await page.goto('/');
   await openControlSections(page);
 
-  const boost = page.getByRole('checkbox', { name: 'Boost Mode', exact: true });
+  const boost = page.locator('.model-heading').getByRole('checkbox', { name: 'Boost Mode', exact: true });
   const indexSlider = page.getByRole('slider', { name: 'Index使用率', exact: true });
   await expect(page.getByRole('combobox', { name: '優先デバイス' })).toHaveValue('1');
 
@@ -234,7 +249,7 @@ test('gates Boost Mode on macOS F0 models to FCPE while allowing FCPE and noF0 m
   await expect(boost).toBeDisabled();
   await expect(boost).not.toBeChecked();
   await expect(indexSlider).toBeEnabled();
-  const group = page.getByRole('group', { name: 'Boost Mode', exact: true });
+  const group = page.locator('.model-heading').getByRole('group', { name: 'Boost Mode', exact: true });
   const tooltip = group.getByRole('tooltip', { includeHidden: true });
   await expect(tooltip).toHaveText('macOSでBoost Modeを使うには、ピッチ推定器にFCPEを選択してください。');
   await group.hover();
@@ -242,7 +257,7 @@ test('gates Boost Mode on macOS F0 models to FCPE while allowing FCPE and noF0 m
 
   await page.getByRole('button', { name: '開始', exact: true }).click();
   await expect(page.getByRole('button', { name: '停止', exact: true })).toBeVisible();
-  expect(state.config.boost_mode).toBe(false);
+  expect(state.models.find(model => model.id === 'model_a')?.boost_mode).toBe(false);
   expect(state.sessionWrites[0]?.boost_mode).toBe(false);
 
   // 3. Stop, switch back to FCPE, enable Boost Mode, and verify boost_mode: true is sent on start.
@@ -253,16 +268,18 @@ test('gates Boost Mode on macOS F0 models to FCPE while allowing FCPE and noF0 m
   await boost.check();
   await page.getByRole('button', { name: '開始', exact: true }).click();
   await expect(page.getByRole('button', { name: '停止', exact: true })).toBeVisible();
-  expect(state.config.boost_mode).toBe(true);
+  expect(state.models.find(model => model.id === 'model_a')?.boost_mode).toBe(true);
   expect(state.sessionWrites[1]?.boost_mode).toBe(true);
 
-  // 4. Stop and switch to model_b (noF0): Boost Mode stays enabled on macOS even without pitch estimation.
+  // 4. Stop and switch to model_b (noF0): Boost Mode starts unchecked (per-model) and stays enabled on macOS.
   await page.getByRole('button', { name: '停止', exact: true }).click();
   await page.getByRole('button', { name: 'Test model B', exact: true }).click();
   await expect(boost).toBeEnabled();
-  await expect(boost).toBeChecked();
+  await expect(boost).not.toBeChecked();
+  await boost.check();
   await page.getByRole('button', { name: '開始', exact: true }).click();
   await expect(page.getByRole('button', { name: '停止', exact: true })).toBeVisible();
+  expect(state.models.find(model => model.id === 'model_b')?.boost_mode).toBe(true);
   expect(state.sessionWrites[2]?.model_id).toBe('model_b');
   expect(state.sessionWrites[2]?.boost_mode).toBe(true);
 });

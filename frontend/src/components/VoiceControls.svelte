@@ -6,7 +6,7 @@
   const ui = useUi();
   const session = useSession();
   const modelSettings = $derived(session.modelSettings);
-  const boostMode = $derived(session.settings?.boostMode === true);
+  const boostMode = $derived(modelSettings?.boostMode === true);
   const indexReason = $derived(modelSettings && !modelSettings.hasIndex ? 'forge.index_unavailable'
     : modelSettings && boostMode ? 'forge.index_boost_disabled' : null);
   const formantLocked = $derived(boostMode && (session.active === true || session.starting));

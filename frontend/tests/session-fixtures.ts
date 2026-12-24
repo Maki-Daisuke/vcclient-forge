@@ -88,7 +88,7 @@ export async function mockSession(page: Page, options: { expandSections?: boolea
         index_ratio: activeModel?.index_ratio ?? 0,
         chunk_sec: activeModel?.chunk_sec ?? 0.5,
         pitch_estimator: activeModel?.pitch_estimator ?? 'rmvpe',
-        boost_mode: Boolean(state.config.boost_mode),
+        boost_mode: Boolean(activeModel?.boost_mode),
         ...snapshotValue,
         pass_through: state.passThrough,
         recording: state.recording,

@@ -8,7 +8,7 @@
 {/snippet}
 {#if tooltip}
   <!-- svelte-ignore a11y_no_noninteractive_tabindex: The disabled control's explanation must be keyboard accessible. -->
-  <span class="start-button-wrapper" role="group" aria-label={ariaLabel ?? label} aria-describedby={tooltipId} tabindex="0">
+  <span class="start-button-wrapper" role="group" aria-label={ariaLabel ?? label} aria-describedby={tooltipId} tabindex={disabled || checked === null ? 0 : undefined}>
     {@render field()}
     <span id={tooltipId} class="start-tooltip" role="tooltip">{tooltip}</span>
   </span>

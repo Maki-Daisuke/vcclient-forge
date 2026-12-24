@@ -210,8 +210,7 @@ class RVCPipeline(VCPipeline):
         elif snap is not None and hasattr(snap, "boost_mode"):
             self.boost_mode = bool(snap.boost_mode)
         else:
-            conf = ConfigurationManager.get_instance().get_voice_changer_configuration()
-            self.boost_mode = bool(getattr(conf, "boost_mode", False))
+            self.boost_mode = bool(slot_info.boost_mode)
 
         if self.boost_mode and slot_info.is_f0:
             raw_formant = snap.formant_shift if snap is not None else slot_info.formant_shift
