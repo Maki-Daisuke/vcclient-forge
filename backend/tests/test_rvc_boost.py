@@ -26,6 +26,7 @@ from vcclient.device.rvc_boost import (
 from vcclient.voice_changer.data_types.slot_manager_data_types import RVCSlotInfo
 from vcclient.voice_changer.session_manager.data_types import SessionSnapshot
 from vcclient.voice_changer.voice_change_manager.vc_pipelines.rvc_pipeline import RVCPipeline
+from vcclient.voice_changer.voice_changer_const import PitchEstimatorType
 
 
 def _build_structured_rvc_for_boost(
@@ -995,6 +996,75 @@ def _build_stft_pitch_onnx(path: Path, *, estimator_type: str) -> Path:
     onnx.checker.check_model(model)
     onnx.save(model, str(path))
     return path
+
+
+@pytest.mark.parametrize("pitch_estimator_type", ["fcpe", "rmvpe"])
+def test_cpu_pitch_session_rewrites_only_fcpe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pitch_estimator_type: str
+) -> None:
+    from vcclient.device.providers import cpu
+
+    monkeypatch.setattr(cpu, "CpuOnnxCacheDir", tmp_path / "cpu")
+    device = DeviceConfig(id=0, canonical_id="cpu", provider="cpu", device_type="CPU")
+    pitch_path = _build_stft_pitch_onnx(tmp_path / "pitch.onnx", estimator_type=pitch_estimator_type)
+    optimized_path = tmp_path / "optimized.onnx"
+    options = ort.SessionOptions()
+    options.optimized_model_filepath = str(optimized_path)
+    session, providers, _ = device.create_session(pitch_path, patch_type=pitch_estimator_type, so=options)
+
+    expected_rewrite = pitch_estimator_type == "fcpe"
+    assert providers == ["CPUExecutionProvider"]
+    has_stft = any(node.op_type == "STFT" for node in onnx.load(optimized_path).graph.node)
+    assert has_stft == (not expected_rewrite)
+    assert len(list((tmp_path / "cpu" / "fcpe").glob("*.onnx"))) == int(expected_rewrite)
+    assert any(node.op_type == "STFT" for node in onnx.load(pitch_path).graph.node)
+
+    audio = np.random.default_rng(19).standard_normal((1, 4960), dtype=np.float32)
+    inputs = (
+        {"audio": audio[:, :, None]}
+        if expected_rewrite
+        else {"waveform": audio, "threshold": np.array([0.3], dtype=np.float32)}
+    )
+    reference, _, _ = device.create_session(pitch_path)
+    np.testing.assert_allclose(session.run(None, inputs)[0], reference.run(None, inputs)[0], rtol=1e-5, atol=2e-4)
+
+
+@pytest.mark.parametrize("pitch_estimator_type", ["fcpe", "rmvpe"])
+def test_cpu_boost_rewrites_only_fcpe(
+    synthetic_rvc_modules: MinimalRvcOnnxModels,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pitch_estimator_type: PitchEstimatorType,
+) -> None:
+    from vcclient.device.rvc_trim_patch import calculate_rvc_trim_plan
+
+    boost_cache = tmp_path / "boost"
+    monkeypatch.setattr(rvc_boost, "BoostOnnxCacheDir", boost_cache)
+    pitch_path = _build_stft_pitch_onnx(tmp_path / "pitch.onnx", estimator_type=pitch_estimator_type)
+    rvc_path = _build_structured_rvc_for_boost(tmp_path / "rvc.onnx", is_f0=True, emb_channels=768)
+    device = DeviceConfig(id=0, canonical_id="cpu", provider="cpu", device_type="CPU")
+    runner = rvc_boost.try_build_boost_fused_runner(
+        device=device,
+        embedder_path=synthetic_rvc_modules.embedder,
+        embedder_output_name="unit12",
+        emb_channels=768,
+        pitch_path=pitch_path,
+        pitch_estimator_type=pitch_estimator_type,
+        rvc_path=rvc_path,
+        is_f0=True,
+        convert_size=8480,
+        hop_frames=8,
+        extra_frame_sec=0.4,
+        sample_rate=40000,
+        trim_plan=calculate_rvc_trim_plan(0.08, 0.4, max_formant_shift=0.0),
+        formant_shift=0.0,
+    )
+    assert runner is not None
+    assert runner.onnx_session.get_providers() == ["CPUExecutionProvider"]
+    (fused_path,) = boost_cache.glob("*.onnx")
+    pitch_nodes = [node for node in onnx.load(fused_path).graph.node if "pitch_stft" in node.name]
+    assert any(node.op_type == ("Conv" if pitch_estimator_type == "fcpe" else "STFT") for node in pitch_nodes)
+    assert np.isfinite(runner.run(np.full(8480, 0.2, dtype=np.float32), pitch_shift=0)).all()
 
 
 @pytest.mark.parametrize(

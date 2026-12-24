@@ -242,15 +242,52 @@ def resolve_or_build_cpu_embedder_payload(
     return cache_path
 
 
+def _prepare_cpu_fcpe_payload(
+    model_source: Path | str | bytes,
+    cache_dir: Path,
+) -> Path | str | bytes:
+    from ..rvc_boost import resolve_or_build_cached_onnx, rewrite_stft_nodes_to_conv1d
+
+    try:
+        if isinstance(model_source, bytes):
+            model = onnx.load_model_from_string(model_source)
+            if rewrite_stft_nodes_to_conv1d(model.graph) == 0:
+                return model_source
+            return model.SerializeToString()
+
+        source_path = Path(model_source)
+        if not source_path.is_file():
+            return model_source
+
+        source_stat = source_path.stat()
+        key = {
+            "kind": "fcpe_conv1d",
+            "recipe": 1,
+            "source": (str(source_path.resolve()), source_stat.st_size, source_stat.st_mtime_ns),
+        }
+
+        def build(output_path: Path) -> None:
+            model = onnx.load(source_path)
+            rewrite_stft_nodes_to_conv1d(model.graph)
+            onnx.save(model, output_path)
+
+        return resolve_or_build_cached_onnx(key, build, cache_dir=cache_dir)
+    except (OSError, ValueError) as exc:
+        logger.warning("Could not prepare CPU FCPE Conv1D graph; using the original model: %s", exc)
+        return model_source
+
+
 def prepare_cpu_model(
     model_payload: str | bytes | Path,
     patch_type: str | None = None,
     *,
     cache_dir: Path | None = None,
 ) -> str | bytes | Path:
-    """Prepare CPU-specific derived ONNX graphs (per-channel QUInt8 dynamic quantization for embedders)."""
+    """Prepare quantized embedders and FCPE's Conv1D frontend for the CPU EP."""
     if patch_type == "embedder":
         return resolve_or_build_cpu_embedder_payload(model_payload, cache_dir=cache_dir)
+    if patch_type == "fcpe":
+        return _prepare_cpu_fcpe_payload(model_payload, (CpuOnnxCacheDir if cache_dir is None else cache_dir) / "fcpe")
     return model_payload
 
 

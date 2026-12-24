@@ -12,7 +12,7 @@ formant warping, Mel quantization, and progressively trimmed RVC into one static
 - `openvino` GPU, `directml`: selective FP16 (same components) and baked `rvc_p_len` (plus
   `STFT -> Conv1D` rewrite for `openvino` GPU `FCPE` and 1D->2D `ConvTranspose` promotion for
   `openvino` GPU `RMVPE`) with double-buffered host `IOBinding`.
-- `cpu`: per-channel `QUInt8` embedder `MatMul` dynamic quantization via `CpuOnnxCacheDir` and
+- `cpu`: per-channel `QUInt8` embedder `MatMul` dynamic quantization via `CpuOnnxCacheDir`, FCPE STFT-to-Conv1D, and
   double-buffered host `IOBinding`; ORT stops spinning workers after each inference.
 - `mlx`: selective FP16, baked `rvc_p_len`, and `STFT -> Conv1D` rewrite for `FCPE` / `noF0`
   models with double-buffered host `IOBinding` (`RMVPE` skips monolithic MLX fusion).
@@ -153,7 +153,7 @@ def resolve_or_build_cached_onnx(
     cache_dir: Path | None = None,
     max_entries: int = BOOST_CACHE_MAX_ENTRIES,
 ) -> Path:
-    """Return a cached derived Boost ONNX file path, building and LRU-evicting atomically on miss."""
+    """Return a cached derived ONNX file path, building it atomically on miss and evicting old entries."""
     target_dir = BoostOnnxCacheDir if cache_dir is None else cache_dir
     target_dir.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256(
@@ -168,7 +168,7 @@ def resolve_or_build_cached_onnx(
         except OSError:
             pass
         _evict_boost_cache_lru(target_dir, max_entries=max_entries)
-        logger.info("Reusing cached Boost ONNX graph: %s", cache_path.name)
+        logger.info("Reusing cached ONNX graph: %s", cache_path.name)
         return cache_path
 
     tmp_path = target_dir / f".{cache_path.name}.{uuid.uuid4().hex}.tmp"
@@ -184,7 +184,7 @@ def resolve_or_build_cached_onnx(
                 pass
 
     _evict_boost_cache_lru(target_dir, max_entries=max_entries)
-    logger.info("Built and cached Boost ONNX graph: %s", cache_path.name)
+    logger.info("Built and cached ONNX graph: %s", cache_path.name)
     return cache_path
 
 
@@ -1296,7 +1296,7 @@ def _build_boost_fused_file(
             rewritten_stft = rewrite_stft_nodes_to_conv1d(pitch_model.graph)
             if rewritten_stft > 0:
                 logger.info(
-                    "Rewrote %d %s STFT node(s) to Conv1D DFT for GPU/CUDA Graph compatibility.",
+                    "Rewrote %d %s STFT node(s) to Conv1D DFT.",
                     rewritten_stft,
                     pitch_estimator_type.upper(),
                 )
@@ -1886,7 +1886,9 @@ def try_build_boost_fused_runner(
     apply_cuda_cg = device.provider == "cuda"
     is_mlx = device.provider == "mlx"
     bake_p_len = device.provider in ("cuda", "openvino", "directml", "mlx")
-    rewrite_stft = apply_cuda_cg or (is_mlx and is_f0) or (apply_ov and is_f0 and pitch_estimator_type == "fcpe")
+    rewrite_stft = apply_cuda_cg or (
+        is_f0 and (is_mlx or ((apply_ov or device.is_cpu()) and pitch_estimator_type == "fcpe"))
+    )
     promote_conv_transpose_2d = apply_ov and is_f0 and pitch_estimator_type == "rmvpe"
     apply_fp16 = device.provider in ("cuda", "tensorrt_rtx", "openvino", "directml", "mlx")
     apply_cpu_embedder_quant = device.is_cpu()
