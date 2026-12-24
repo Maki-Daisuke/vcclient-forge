@@ -229,6 +229,7 @@ def test_boost_fused_matches_standard_pipeline_without_index(
 
     boost_pipe.reset_buffers()
     assert boost_pipe.pitchf_buffer is None or not np.any(boost_pipe.pitchf_buffer)
+    assert boost_pipe._pitch_executor is None
 
 
 def test_boost_mode_gracefully_falls_back_for_applio_rate_graph(
@@ -295,6 +296,7 @@ def test_boost_mode_gracefully_falls_back_for_applio_rate_graph(
     assert pipe.trim_plan.dec_frames == 14
     out = pipe.run(np.full(1280, 0.2, dtype=np.float32), real_crossfade_sec=0.03)
     assert np.all(np.isfinite(out))
+    assert pipe._pitch_executor is None
 
 
 def test_boost_cpu_session_stops_spinning_after_run() -> None:

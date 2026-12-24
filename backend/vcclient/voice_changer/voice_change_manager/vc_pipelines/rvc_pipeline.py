@@ -1,6 +1,7 @@
 import math
 import os
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from pathlib import Path
 from statistics import median
 from time import perf_counter_ns
@@ -148,6 +149,8 @@ class RVCPipeline(VCPipeline):
     _boost_embedder_path: Path | None = None
     _boost_pitch_path: Path | None = None
     _boost_rvc_path: Path | None = None
+    _parallel_pitch_enabled: bool = False
+    _pitch_executor: ThreadPoolExecutor | None = None
 
     def _calculate_convert_size(self, chunk_sec: float, extra_frame_sec: float) -> int:
         input_sr = self.get_input_sample_rate()
@@ -211,6 +214,8 @@ class RVCPipeline(VCPipeline):
             self.boost_mode = bool(snap.boost_mode)
         else:
             self.boost_mode = bool(slot_info.boost_mode)
+
+        self._parallel_pitch_enabled = target_device.is_cpu() and slot_info.is_f0 and not self.boost_mode
 
         if self.boost_mode and slot_info.is_f0:
             raw_formant = snap.formant_shift if snap is not None else slot_info.formant_shift
@@ -327,6 +332,23 @@ class RVCPipeline(VCPipeline):
         else:
             self.index_data = None
         self.reset_buffers()
+
+    def _submit_pitch(self, audio: np.ndarray, extra_frame_sec: float) -> Future[np.ndarray]:
+        if self._pitch_executor is None:
+            self._pitch_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="rvc-pitch")
+        return self._pitch_executor.submit(
+            self.pitch_estimator.estimate_raw,
+            audio,
+            self.get_input_sample_rate(),
+            self.processing_window,
+            extra_frame_sec,
+        )
+
+    def stop_pitch_worker(self) -> None:
+        """Release the pitch worker after the conversion thread has stopped."""
+        if self._pitch_executor is not None:
+            self._pitch_executor.shutdown()
+            self._pitch_executor = None
 
     @property
     def _faiss_history_buf(self) -> np.ndarray | None:
@@ -1054,33 +1076,47 @@ class RVCPipeline(VCPipeline):
             converted = extract_onnx_audio_output(self._boost_fused_runner.run(audio, pitch_shift))
             self.pitchf_buffer = self._boost_fused_runner.pitchf_buffer
         else:
-            feats = self.embedder.extract_features(audio)
-            if index_data is not None and index_ratio > 0 and feats.shape[1] > 0 and index_data.ntotal > 0:
-                feats = self._apply_faiss_index(feats, index_data, index_ratio, query_len)
-            else:
-                self._advance_faiss_history_silence(query_len)
+            pitch_task = None
+            if self._parallel_pitch_enabled:
+                pitch_task = self._submit_pitch(audio, extra_frame_sec)
 
-            # Upsample full 50fps embedder context 2x to match the 100fps RVC TextEncoder input.
-            kept_100_len = feats.shape[1] * 2
-            feats_channels = feats.shape[2]
-            if self._upsampled_bufs is None or self._upsampled_bufs[0].shape != (1, kept_100_len, feats_channels):
-                self._upsampled_bufs = (
-                    np.empty((1, kept_100_len, feats_channels), dtype=np.float32),
-                    np.empty((1, kept_100_len, feats_channels), dtype=np.float32),
-                )
-            up_slot = self._upsampled_slot
-            self._upsampled_slot = up_slot ^ 1
-            upsampled = self._upsampled_bufs[up_slot]
-            np.copyto(upsampled[:, 0::2, :], feats, casting="unsafe")
-            np.copyto(upsampled[:, 1::2, :], feats, casting="unsafe")
-            feats = upsampled
+            try:
+                feats = self.embedder.extract_features(audio)
+                if index_data is not None and index_ratio > 0 and feats.shape[1] > 0 and index_data.ntotal > 0:
+                    feats = self._apply_faiss_index(feats, index_data, index_ratio, query_len)
+                else:
+                    self._advance_faiss_history_silence(query_len)
+
+                # Upsample full 50fps embedder context 2x to match the 100fps RVC TextEncoder input.
+                kept_100_len = feats.shape[1] * 2
+                feats_channels = feats.shape[2]
+                if self._upsampled_bufs is None or self._upsampled_bufs[0].shape != (1, kept_100_len, feats_channels):
+                    self._upsampled_bufs = (
+                        np.empty((1, kept_100_len, feats_channels), dtype=np.float32),
+                        np.empty((1, kept_100_len, feats_channels), dtype=np.float32),
+                    )
+                up_slot = self._upsampled_slot
+                self._upsampled_slot = up_slot ^ 1
+                upsampled = self._upsampled_bufs[up_slot]
+                np.copyto(upsampled[:, 0::2, :], feats, casting="unsafe")
+                np.copyto(upsampled[:, 1::2, :], feats, casting="unsafe")
+                feats = upsampled
+            except BaseException:
+                # Finish reading the shared audio before a retry can overwrite it.
+                if pitch_task is not None:
+                    wait((pitch_task,))
+                raise
 
             if is_f0:
-                raw_f0_tail = self.pitch_estimator.estimate_raw(
-                    audio,
-                    self.get_input_sample_rate(),
-                    self.processing_window,
-                    extra_frame_sec,
+                raw_f0_tail = (
+                    pitch_task.result()
+                    if pitch_task is not None
+                    else self.pitch_estimator.estimate_raw(
+                        audio,
+                        self.get_input_sample_rate(),
+                        self.processing_window,
+                        extra_frame_sec,
+                    )
                 )
                 pitch_coarse, pitch = self._update_rolling_f0(raw_f0_tail, kept_100_len, hop_frames, pitch_shift)
             else:

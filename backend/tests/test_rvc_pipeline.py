@@ -1,15 +1,19 @@
 from __future__ import annotations
 
 import math
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from pathlib import Path
+from threading import Event, get_ident
 
 import faiss
 import numpy as np
 import onnx
+import onnxruntime as ort
 import pytest
 from onnx import TensorProto, helper
 
 from tests.conftest import MinimalRvcOnnxModels
+from vcclient.device import DeviceConfig
 from vcclient.device.rvc_trim_patch import calculate_rvc_trim_plan
 from vcclient.voice_changer import voice_changer_const
 from vcclient.voice_changer.data_types.slot_manager_data_types import RVCSlotInfo
@@ -113,6 +117,7 @@ def _make_real_pipeline(
     index_ratio: float = 0.0,
     model_file: Path | None = None,
     noise_gate: float = -100.0,
+    device: DeviceConfig | int = 0,
 ) -> RVCPipeline:
     chosen_model = model_file or (
         (models.rvc_f0_768 if emb_channels == 768 else models.rvc_f0_256)
@@ -144,7 +149,80 @@ def _make_real_pipeline(
         index_ratio=index_ratio,
         noise_gate=noise_gate,
     )
-    return RVCPipeline(slot_info, device=0, extra_frame_sec=extra_frame_sec, snapshot_getter=lambda: snapshot)
+    return RVCPipeline(slot_info, device=device, extra_frame_sec=extra_frame_sec, snapshot_getter=lambda: snapshot)
+
+
+@pytest.mark.parametrize("feature_extraction_fails", [False, True])
+def test_cpu_standard_overlaps_pitch_and_joins_before_releasing_audio(
+    synthetic_rvc_modules: MinimalRvcOnnxModels,
+    monkeypatch: pytest.MonkeyPatch,
+    feature_extraction_fails: bool,
+) -> None:
+    pipeline = _make_real_pipeline(synthetic_rvc_modules, chunk_sec=0.08)
+    audio = np.full(1280, 0.2, dtype=np.float32)
+    pitch_started = Event()
+    allow_pitch_to_finish = Event()
+    features_finished = Event()
+    estimate_raw = pipeline.pitch_estimator.estimate_raw
+    extract_features = pipeline.embedder.extract_features
+    pitch_threads: list[int] = []
+
+    def blocked_estimate_raw(*args, **kwargs):
+        pitch_threads.append(get_ident())
+        pitch_started.set()
+        assert allow_pitch_to_finish.wait(5)
+        return estimate_raw(*args, **kwargs)
+
+    def checked_extract_features(input_audio):
+        assert pitch_started.wait(5)
+        assert pitch_threads[-1] != get_ident()
+        result = extract_features(input_audio)
+        features_finished.set()
+        if feature_extraction_fails:
+            raise ValueError("feature extraction failed")
+        return result
+
+    monkeypatch.setattr(pipeline.pitch_estimator, "estimate_raw", blocked_estimate_raw)
+    monkeypatch.setattr(pipeline.embedder, "extract_features", checked_extract_features)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as converter:
+            conversion = converter.submit(pipeline.run, audio, 0.03)
+            try:
+                assert features_finished.wait(5)
+                with pytest.raises(TimeoutError):
+                    conversion.result(timeout=0.05)
+            finally:
+                allow_pitch_to_finish.set()
+            if feature_extraction_fails:
+                with pytest.raises(ValueError, match="feature extraction failed"):
+                    conversion.result(timeout=5)
+            else:
+                assert np.isfinite(conversion.result(timeout=5)).all()
+
+        worker = pipeline._pitch_executor
+        assert worker is not None
+        pipeline.stop_pitch_worker()
+        assert pipeline._pitch_executor is None
+        with pytest.raises(RuntimeError, match="after shutdown"):
+            worker.submit(estimate_raw, audio)
+
+        monkeypatch.setattr(pipeline.embedder, "extract_features", extract_features)
+        pipeline.reset_buffers()
+        pipeline.run(audio, 0.03)
+        assert pipeline._pitch_executor is not None and pipeline._pitch_executor is not worker
+    finally:
+        pipeline.stop_pitch_worker()
+
+
+@pytest.mark.parametrize("uses_f0", [False, True], ids=["cpu-no-f0", "cuda-falls-back-to-cpu"])
+def test_pitch_worker_is_only_used_with_selected_cpu_and_f0(
+    synthetic_rvc_modules: MinimalRvcOnnxModels, monkeypatch: pytest.MonkeyPatch, uses_f0: bool
+) -> None:
+    monkeypatch.setattr(ort, "get_available_providers", lambda: ["CPUExecutionProvider"])
+    device = DeviceConfig(id=1, canonical_id="cuda:0", provider="cuda") if uses_f0 else 0
+    pipeline = _make_real_pipeline(synthetic_rvc_modules, device=device, is_f0=uses_f0, chunk_sec=0.08)
+    pipeline.run(np.full(1280, 0.2, dtype=np.float32), 0.03)
+    assert pipeline._pitch_executor is None
 
 
 def test_warmup_runs_real_sessions_and_resets_buffers_including_on_error(

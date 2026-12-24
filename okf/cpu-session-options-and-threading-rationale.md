@@ -25,7 +25,7 @@ Forge configures `CPUExecutionProvider` sessions via `onnxruntime.SessionOptions
 
 Previously, `resolve_cpu_provider()` placed `intra_op_num_threads: 8`, `execution_mode: ORT_PARALLEL`, and `inter_op_num_threads: 8` inside `CPUExecutionProvider`'s `provider_options` dictionary. ONNX Runtime ignores those keys in `provider_options` (`session.get_provider_options()` returns `{"CPUExecutionProvider": {}}`), leaving every CPU session at ONNX Runtime's defaults: `intra_op_num_threads=0` and `session.intra_op.allow_spinning="1"`.
 
-In Standard Mode, Forge runs separate `InferenceSession` instances sequentially per chunk (`ContentVec` -> `RMVPE` -> `RVC`). Each session maintains its own intra-op thread pool. With `allow_spinning="1"` alone, worker threads from a finished stage keep busy-spinning while subsequent stages execute, contending for the same cores:
+Standard Mode uses separate `InferenceSession` instances for feature extraction, pitch estimation, and synthesis. Each session maintains its own intra-op thread pool. Before the overlap described in §9, all three ran sequentially. With `allow_spinning="1"` alone, worker threads from a finished stage can keep busy-spinning while subsequent stages execute, contending for the same cores:
 
 - In our local test (`onnxruntime 1.32.0`, Ryzen 9 7950X), setting `session.use_per_session_threads` in Python did not merge thread pools across sessions (`cpu_cores_equiv` remained `15.66` cores).
 - In single-session isolation on Ryzen 9 7950X, `allow_spinning="1"` was faster than `"0"` (`15.27` vs `17.19 ms` on `ContentVec`; `28.87` vs `33.60 ms` on `RVC`). The original multi-session tuning disabled spinning between stages by disabling it for the whole run. `force_spinning_stop` now lets threads spin during inference and releases them between stages in Standard Mode and between chunks in Boost Mode.
@@ -136,3 +136,11 @@ On `CPUExecutionProvider`, `resolve_or_build_cpu_embedder_payload()` in `backend
 CPU FCPE uses the existing FP32 STFT-to-Conv1D rewrite. Standard Mode caches a derived FCPE file in `CpuOnnxCacheDir/fcpe`, keyed by the source file and rewrite recipe. CPU Boost applies the rewrite during graph fusion and includes it in the fused cache key. CPU RMVPE keeps the native STFT and its existing input alignment.
 
 On a Ryzen 9 7950X with eight intra-op threads and 10,080 input samples, FCPE median latency fell from 5.81 to 3.36 ms on ORT 1.32.0 and from 3.57 to 2.67 ms on ORT DirectML 1.24.4's CPU EP. In a paced Standard Mode test with 80 ms chunks and 500 ms Extra on the latter runtime, pipeline p50/p95 went from 43.9/50.0 to 43.5/46.8 ms. RMVPE improved at eight threads, while at two threads and 4,960 samples it went from 15.12 to 17.35 ms on ORT 1.32.0.
+
+## 9. Parallel Pitch Estimation in Standard Mode
+
+When the selected device is CPU and the Standard Mode model uses F0, `RVCPipeline` starts pitch estimation on one reusable worker. The conversion thread extracts features, applies the optional FAISS index, and upsamples the features before collecting the F0 result for synthesis. Both branches read the same chunk's audio window. If the feature path fails, it waits for pitch estimation to finish before allowing the audio buffer to be reused. Stopping conversion joins the conversion thread and releases the pitch worker. A cached pipeline can create a new worker on the next run.
+
+The CPU sessions keep their existing intra-op thread settings. Boost Mode, models without F0, and other selected devices keep their existing dispatch. Overlap can increase CPU usage even when it reduces conversion time.
+
+On Windows with a Ryzen 9 7950X and ORT 1.24.4, at 80 ms chunks and 500 ms Extra, the amitaro model with RMVPE went from 59.36/66.07 ms to 52.52/58.50 ms (p50/p95) and from 5.68 to 6.94 CPU core equivalents. FCPE went from 43.56/45.87 ms to 43.31/50.17 ms and from 4.19 to 4.62 core equivalents. These measurements cover 64 chunks per condition and exclude audio I/O. The two paths produced identical pitch history in this test.

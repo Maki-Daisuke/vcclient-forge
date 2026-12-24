@@ -576,6 +576,8 @@ class VoiceChanger(EventEmitter):
         if self.bulk_process is not None and self.bulk_process.is_alive():
             self.convert_chunk_bulk_queue_in.put_nowait(None)
             self.bulk_process.join()
+        if isinstance(self.vc_pipeline, RVCPipeline):
+            self.vc_pipeline.stop_pitch_worker()
         self.convert_chunk_bulk_queue_in = Queue()
         self.convert_chunk_bulk_queue_out = Queue()
         self.convert_chunk_bulk_queue_monitor = Queue()
