@@ -149,7 +149,7 @@ def patch_rvc_model_for_openvino(model_source: Path | str | bytes) -> bytes:
 def patch_rmvpe_model_for_openvino(model_source: Path | str | bytes) -> bytes:
     """In-memory ONNX patch: supply explicit min bound for Clip nodes with empty min.
 
-    OpenVINO's Intel GPU plugin has a compiler bug where an ONNX Clip node with an
+    Older Intel GPU plugins had a compiler bug where an ONNX Clip node with an
     omitted/empty `min` input (e.g. `[data, "", max]`) incorrectly zeroes out all elements
     instead of clamping to `(-inf, max]`. In RMVPE (`modules/rmvpe/rmvpe_20231006.onnx`),
     the centroid mask clipping node `/rmvpe/Clip_1` uses `inputs=['/rmvpe/Add_1_output_0', '', '/rmvpe/Cast_7_output_0']`.

@@ -45,7 +45,7 @@ from .fp16_patch import (
     convert_fcpe_to_selective_fp16,
     convert_rvc_to_selective_fp16,
 )
-from .openvino_patch import patch_rmvpe_model_for_openvino, patch_rvc_model_for_openvino
+from .openvino_patch import patch_rvc_model_for_openvino
 from .providers.cpu import CPU_EMBEDDER_QUANT_VERSION, resolve_or_build_cpu_embedder_payload
 from .rvc_trim_patch import RvcTrimPlan, patch_rvc_model_for_progressive_trim
 from .tensorrt_rtx_patch import _convert_rmvpe_resunet_to_fp16
@@ -171,7 +171,7 @@ def resolve_or_build_cached_onnx(
         logger.info("Reusing cached ONNX graph: %s", cache_path.name)
         return cache_path
 
-    tmp_path = target_dir / f".{cache_path.name}.{uuid.uuid4().hex}.tmp"
+    tmp_path = target_dir / f".{uuid.uuid4().hex}.tmp"
     try:
         builder_fn(tmp_path)
         onnx.checker.check_model(str(tmp_path))
@@ -1159,7 +1159,7 @@ def _build_boost_fused_file(
     if promote_conv_transpose_2d:
         n_ct2d = rewrite_1d_conv_transpose_to_2d(rvc_model.graph)
         if n_ct2d > 0:
-            logger.info("Promoted %d RVC 1D ConvTranspose node(s) to 2D for OpenVINO GPU.", n_ct2d)
+            logger.info("Promoted %d RVC 1D ConvTranspose node(s) to 2D for OpenVINO.", n_ct2d)
 
     if apply_fp16_patch:
         rvc_model, n_rvc_fp16 = convert_rvc_to_selective_fp16(rvc_model)
@@ -1254,14 +1254,7 @@ def _build_boost_fused_file(
             f0_out_name_orig, f0_out_frames, th_rank = _probe_pitch_out_frames(
                 pitch_path, pitch_estimator_type, f0_in_samples
             )
-            rmv_payload: Path | str | bytes = pitch_path
-            if apply_openvino_patch:
-                rmv_payload = patch_rmvpe_model_for_openvino(pitch_path)
-            pitch_model = (
-                onnx.load_model_from_string(rmv_payload)
-                if isinstance(rmv_payload, bytes)
-                else onnx.load(str(rmv_payload))
-            )
+            pitch_model = onnx.load(str(pitch_path))
         else:
             f0_in_samples = max(_FCPE_MIN_SAMPLES, convert_size)
             f0_out_name_orig, f0_out_frames, th_rank = _probe_pitch_out_frames(
@@ -1881,17 +1874,29 @@ def try_build_boost_fused_runner(
         logger.info("Skipping Boost fusion for non-standard RVC graph: %s", rvc_path.name)
         return None
 
-    apply_ov = device.provider == "openvino"
+    ov_cpu = device.is_openvino_cpu()
+    apply_ov = device.provider == "openvino" and not ov_cpu
+    if ov_cpu:
+        from .providers.openvino_cpu import prepare_module
+
+        embedder_path = prepare_module(embedder_path, "embedder", output=embedder_output_name)
+        if is_f0 and pitch_path is not None and pitch_estimator_type:
+            samples = (
+                compute_rmvpe_window_spec(convert_size, extra_frame_sec)[1]
+                if pitch_estimator_type == "rmvpe"
+                else convert_size
+            )
+            pitch_path = prepare_module(pitch_path, pitch_estimator_type, samples=samples)
     is_trt_rtx = device.provider == "tensorrt_rtx"
     apply_cuda_cg = device.provider == "cuda"
     is_mlx = device.provider == "mlx"
     bake_p_len = device.provider in ("cuda", "openvino", "directml", "mlx")
     rewrite_stft = apply_cuda_cg or (
-        is_f0 and (is_mlx or ((apply_ov or device.is_cpu()) and pitch_estimator_type == "fcpe"))
+        is_f0 and (is_mlx or ((apply_ov or device.provider == "cpu") and pitch_estimator_type == "fcpe"))
     )
-    promote_conv_transpose_2d = apply_ov and is_f0 and pitch_estimator_type == "rmvpe"
-    apply_fp16 = device.provider in ("cuda", "tensorrt_rtx", "openvino", "directml", "mlx")
-    apply_cpu_embedder_quant = device.is_cpu()
+    promote_conv_transpose_2d = ov_cpu or (apply_ov and is_f0 and pitch_estimator_type == "rmvpe")
+    apply_fp16 = apply_ov or device.provider in ("cuda", "tensorrt_rtx", "directml", "mlx")
+    apply_cpu_embedder_quant = device.provider == "cpu"
     formant_key = round(float(formant_shift), 4) if (is_f0 and abs(formant_shift) >= 1e-6) else 0.0
     key_payload: dict[str, Any] = {
         "kind": "fused",
@@ -1913,7 +1918,7 @@ def try_build_boost_fused_runner(
         "flow_frames": trim_plan.flow_frames,
         "dec_frames": trim_plan.dec_frames,
         "formant_shift": formant_key,
-        "ov_patch": apply_ov,
+        "ov_patch": "resize" if apply_ov else False,
         "cuda_cg": apply_cuda_cg,
         "bake_p_len": bake_p_len,
         "rewrite_stft": rewrite_stft,

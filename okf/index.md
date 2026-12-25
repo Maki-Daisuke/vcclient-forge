@@ -32,6 +32,7 @@ entries:
   - cpu-session-options-and-threading-rationale.md
   - rmvpe-input-length-and-extra-frame-rationale.md
   - boost-mode-architecture-and-ep-dispatch-rationale.md
+  - openvino-cpu-graph-experiments.md
 ---
 
 # VCClient Forge Knowledge Base
@@ -122,3 +123,6 @@ For recommended implementation order, dependencies, and conditional experiments,
 
 26. **[Boost Mode Architecture & Per-EP Dispatch Rationale](./boost-mode-architecture-and-ep-dispatch-rationale.md)**
     Documents the implemented per-model Boost Mode toggle (`boost_mode: bool = False`), the measured comparison across `DirectML`, `CPU`, `TensorRT-RTX`, `CUDA`, `OpenVINO` GPU, and `MLX` execution, why Forge unifies all supported EPs (`tensorrt_rtx`, `cuda`, `directml`, `cpu`, `openvino` GPU, `mlx`, and `webgpu`) onto monolithic static-shape graph fusion (`BoostFusedRunner`), `TensorRT-RTX` vs `CUDA` role positioning, Tier-2 LRU caching, and the UI/API constraints on `index_ratio` and `formant_shift`.
+
+27. **[OpenVINO CPU Graph Experiments](./openvino-cpu-graph-experiments.md)**
+    Covers the optional OpenVINO CPU QDQ device, offline calibration, Standard and Boost timings, and listening comparisons.

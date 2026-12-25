@@ -1221,11 +1221,11 @@ wheels = [
 
 [[package]]
 name = "onnxruntime-ep-openvino"
-version = "1.8.1"
+version = "1.9.0"
 source = { registry = "https://pypi.org/simple" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/88/01/4e72a8a65b584f01d6e59eb453bae397b82b2e51df1b5c94efa05e17800b/onnxruntime_ep_openvino-1.8.1-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:3832643158c8c187fcab6db661cde2a8c06a2b3559d95d0f2411ac0e51c5e924", size = 52587628, upload-time = "2026-10-26T05:00:42.704Z" },
-    { url = "https://files.pythonhosted.org/packages/75/98/224ead07344390258ae0515ed285ba2951e9c1405f4507443a03bb7dd5c7/onnxruntime_ep_openvino-1.8.1-py3-none-win_amd64.whl", hash = "sha256:1acd878be173b02bb8b953460f2f59b121e5f6e47ebc6aad490c0590cf6718fb", size = 75824318, upload-time = "2026-10-26T05:00:51.017Z" },
+    { url = "https://files.pythonhosted.org/packages/d8/01/456c195870a76af4e035046042910b4974d52ea5a8fb268765eea14e1766/onnxruntime_ep_openvino-1.9.0-py3-none-manylinux_2_28_x86_64.whl", hash = "sha256:dc354a128868312a98bce8adf2540b8eb4c40190f307d55f2227d8979b28bc40", size = 53313683, upload-time = "2026-12-15T09:34:42.784Z" },
+    { url = "https://files.pythonhosted.org/packages/56/6f/b841c536a08957bbad08690eb96de434cb2f73d0aa23a11cb9a394aea290/onnxruntime_ep_openvino-1.9.0-py3-none-win_amd64.whl", hash = "sha256:b972a7f4f8fe1221b51aab8b4caf05b64a88e281e78455357b116eae0d44ddd2", size = 77716817, upload-time = "2026-12-15T09:34:50.509Z" },
 ]
 
 [[package]]
@@ -2203,8 +2203,8 @@ requires-dist = [
     { name = "onnxruntime-directml", marker = "sys_platform == 'win32' and extra == 'standard'", specifier = ">=1.20.0" },
     { name = "onnxruntime-ep-mlx", marker = "platform_machine == 'arm64' and sys_platform == 'darwin' and extra == 'standard'", specifier = ">=0.31.2,<0.32.0" },
     { name = "onnxruntime-ep-nv-tensorrt-rtx-cu13", marker = "(platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'nvidia') or (sys_platform == 'linux' and extra == 'nvidia')", specifier = ">=0.5.0" },
-    { name = "onnxruntime-ep-openvino", marker = "(platform_machine == 'AMD64' and sys_platform == 'linux' and extra == 'nvidia') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'nvidia') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'nvidia') or (platform_machine == 'x86_64' and sys_platform == 'win32' and extra == 'nvidia')", specifier = ">=1.8.0" },
-    { name = "onnxruntime-ep-openvino", marker = "(platform_machine == 'AMD64' and sys_platform == 'linux' and extra == 'standard') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'standard') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'standard') or (platform_machine == 'x86_64' and sys_platform == 'win32' and extra == 'standard')", specifier = ">=1.8.0" },
+    { name = "onnxruntime-ep-openvino", marker = "(platform_machine == 'AMD64' and sys_platform == 'linux' and extra == 'nvidia') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'nvidia') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'nvidia') or (platform_machine == 'x86_64' and sys_platform == 'win32' and extra == 'nvidia')", specifier = ">=1.9.0" },
+    { name = "onnxruntime-ep-openvino", marker = "(platform_machine == 'AMD64' and sys_platform == 'linux' and extra == 'standard') or (platform_machine == 'x86_64' and sys_platform == 'linux' and extra == 'standard') or (platform_machine == 'AMD64' and sys_platform == 'win32' and extra == 'standard') or (platform_machine == 'x86_64' and sys_platform == 'win32' and extra == 'standard')", specifier = ">=1.9.0" },
     { name = "onnxruntime-ep-webgpu", marker = "sys_platform == 'linux' and extra == 'nvidia'", specifier = ">=0.6.0" },
     { name = "onnxruntime-ep-webgpu", marker = "sys_platform == 'linux' and extra == 'standard'", specifier = ">=0.6.0" },
     { name = "onnxruntime-gpu", marker = "(sys_platform == 'linux' and extra == 'nvidia') or (sys_platform == 'win32' and extra == 'nvidia')", specifier = ">=1.27.0,<1.33.0" },

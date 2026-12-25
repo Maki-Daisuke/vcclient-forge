@@ -63,6 +63,9 @@ class DeviceConfig(BaseModel):
     def is_cpu(self) -> bool:
         return self.provider == "cpu" or self.device_type == "CPU"
 
+    def is_openvino_cpu(self) -> bool:
+        return self.provider == "openvino" and self.device_type == "CPU"
+
     def _fallback_to_cpu(self, requested_ep: str) -> tuple[list[str], list[dict[str, Any]]]:
         from vcclient.logger import logger
 
@@ -84,7 +87,7 @@ class DeviceConfig(BaseModel):
         **kwargs: Any,
     ) -> tuple[list[str], list[dict[str, Any]]]:
         """Resolve ONNX Runtime execution provider and options for this device descriptor."""
-        if self.is_cpu():
+        if self.provider == "cpu":
             from .providers.cpu import resolve_cpu_provider
 
             return resolve_cpu_provider()
@@ -103,6 +106,8 @@ class DeviceConfig(BaseModel):
             from .providers.openvino import is_openvino_available, resolve_openvino_device_provider
 
             if not is_openvino_available():
+                if self.is_openvino_cpu():
+                    raise RuntimeError("OpenVINO CPU device unavailable")
                 return self._fallback_to_cpu("OpenVINOExecutionProvider")
             return resolve_openvino_device_provider(self)
 
@@ -147,7 +152,7 @@ class DeviceConfig(BaseModel):
             so = ort.SessionOptions()
             so.log_severity_level = 3
 
-        if self.is_cpu() or providers_list == ["CPUExecutionProvider"]:
+        if self.provider == "cpu" or providers_list == ["CPUExecutionProvider"]:
             from .providers.cpu import configure_cpu_session_options
 
             configure_cpu_session_options(so)
@@ -199,14 +204,18 @@ class DeviceConfig(BaseModel):
         target_device = self
         extra_resolve_kwargs: dict[str, Any] = {}
 
-        del target_frames, upsample_rate
+        del upsample_rate
         if patch_type == "rvc" and trim_plan is not None and trim_plan.is_trimmed:
             from .rvc_trim_patch import patch_rvc_model_for_progressive_trim
 
             model_payload, _ = patch_rvc_model_for_progressive_trim(model_payload, trim_plan)
 
         # 1. Delegate provider-specific device/model preparation
-        if target_device.provider == "openvino":
+        if target_device.is_openvino_cpu():
+            from .providers.openvino_cpu import prepare_model
+
+            model_payload = prepare_model(target_device, model_payload, patch_type, target_frames)
+        elif target_device.provider == "openvino":
             from .providers.openvino import prepare_openvino_model
 
             target_device, model_payload = prepare_openvino_model(target_device, model_payload, patch_type)
@@ -225,7 +234,7 @@ class DeviceConfig(BaseModel):
         # 2. Resolve provider options and configure session options
         providers_list, provider_options = target_device._resolve_provider(**extra_resolve_kwargs)
         if patch_type in ("embedder", "fcpe") and (
-            target_device.is_cpu() or providers_list == ["CPUExecutionProvider"]
+            target_device.provider == "cpu" or providers_list == ["CPUExecutionProvider"]
         ):
             from .providers.cpu import prepare_cpu_model
 
@@ -248,6 +257,10 @@ class DeviceConfig(BaseModel):
                 provider_options=provider_options,
             )
 
+        if target_device.is_openvino_cpu():
+            session.disable_fallback()
+            if "OpenVINOExecutionProvider" not in session.get_providers():
+                raise RuntimeError("OpenVINO CPU session unavailable")
         if target_device.provider == "mlx":
             from .providers.mlx import wrap_mlx_session
 
