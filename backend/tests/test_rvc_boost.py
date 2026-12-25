@@ -1892,7 +1892,7 @@ def test_boost_provider_graph_options(
     assert "fcpe_fp16" not in seen_keys[0]
     assert seen_keys[0]["cpu_emb_q8"] is None
     assert seen_keys[0]["cuda_cg"] is (provider == "cuda")
-    assert seen_keys[0]["ov_patch"] is (provider == "openvino" and device_type == "GPU")
+    assert seen_keys[0]["ov_patch"] == ("resize" if provider == "openvino" and device_type == "GPU" else False)
     assert runner._has_p_len_input is (provider == "tensorrt_rtx")
 
     if provider in ("openvino", "directml"):

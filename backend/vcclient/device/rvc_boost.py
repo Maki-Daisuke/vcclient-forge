@@ -45,7 +45,7 @@ from .fp16_patch import (
     convert_fcpe_to_selective_fp16,
     convert_rvc_to_selective_fp16,
 )
-from .openvino_patch import patch_rmvpe_model_for_openvino, patch_rvc_model_for_openvino
+from .openvino_patch import patch_rvc_model_for_openvino
 from .providers.cpu import CPU_EMBEDDER_QUANT_VERSION, resolve_or_build_cpu_embedder_payload
 from .rvc_trim_patch import RvcTrimPlan, patch_rvc_model_for_progressive_trim
 from .tensorrt_rtx_patch import _convert_rmvpe_resunet_to_fp16
@@ -1254,14 +1254,7 @@ def _build_boost_fused_file(
             f0_out_name_orig, f0_out_frames, th_rank = _probe_pitch_out_frames(
                 pitch_path, pitch_estimator_type, f0_in_samples
             )
-            rmv_payload: Path | str | bytes = pitch_path
-            if apply_openvino_patch:
-                rmv_payload = patch_rmvpe_model_for_openvino(pitch_path)
-            pitch_model = (
-                onnx.load_model_from_string(rmv_payload)
-                if isinstance(rmv_payload, bytes)
-                else onnx.load(str(rmv_payload))
-            )
+            pitch_model = onnx.load(str(pitch_path))
         else:
             f0_in_samples = max(_FCPE_MIN_SAMPLES, convert_size)
             f0_out_name_orig, f0_out_frames, th_rank = _probe_pitch_out_frames(
@@ -1925,7 +1918,7 @@ def try_build_boost_fused_runner(
         "flow_frames": trim_plan.flow_frames,
         "dec_frames": trim_plan.dec_frames,
         "formant_shift": formant_key,
-        "ov_patch": apply_ov,
+        "ov_patch": "resize" if apply_ov else False,
         "cuda_cg": apply_cuda_cg,
         "bake_p_len": bake_p_len,
         "rewrite_stft": rewrite_stft,

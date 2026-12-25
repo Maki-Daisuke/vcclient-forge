@@ -165,9 +165,6 @@ def configure_openvino_session_options(
             opts: dict[str, str] = {
                 "load_config": _build_openvino_load_config(ov_device, cache_dir=cache_dir_str),
             }
-            if cache_dir_str:
-                opts["cache_dir"] = cache_dir_str
-
             so.add_provider_for_devices([target_dev], opts)
             dev_type = getattr(getattr(target_dev, "device", None), "type", "Unknown")
             logger.info("Bound OpenVINO EP device: %s (ov_device=%s, type=%s)", target_dev, ov_device, dev_type)
@@ -186,8 +183,6 @@ def resolve_openvino_device_provider(
         "device_type": ov_device,
         "load_config": _build_openvino_load_config(ov_device, cache_dir=cache_dir_str),
     }
-    if cache_dir_str:
-        options["cache_dir"] = cache_dir_str
     if device.is_openvino_cpu():
         return ["OpenVINOExecutionProvider"], [options]
     return (["OpenVINOExecutionProvider", "CPUExecutionProvider"], [options, {}])
@@ -293,7 +288,8 @@ def prepare_openvino_model(
         from ..openvino_patch import patch_rvc_model_for_openvino
 
         model_payload = patch_rvc_model_for_openvino(model_payload)
-    elif patch_type == "rmvpe":
+    elif patch_type == "rmvpe" and target_device.device_type == "NPU":
+        # The GPU Clip fix was verified on OpenVINO 2026.5.1. Keep the NPU path unchanged.
         from ..openvino_patch import patch_rmvpe_model_for_openvino
 
         model_payload = patch_rmvpe_model_for_openvino(model_payload)

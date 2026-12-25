@@ -87,6 +87,12 @@ def test_patch_rmvpe_model_for_openvino_supplies_min_bound():
     init_names = [init.name for init in patched_model.graph.initializer]
     assert "/rmvpe/Clip_1_min_zero" in init_names
 
+    prepare = dm_module.providers.openvino.prepare_openvino_model
+    gpu = DeviceConfig(id=1, canonical_id="openvino:gpu:0", provider="openvino", device_type="GPU")
+    npu = DeviceConfig(id=2, canonical_id="openvino:npu:0", provider="openvino", device_type="NPU")
+    assert prepare(gpu, model_bytes, "rmvpe")[1] == model_bytes
+    assert prepare(npu, model_bytes, "rmvpe")[1] == patched_bytes
+
 
 def test_device_manager_openvino_provider_configuration(monkeypatch: pytest.MonkeyPatch):
     dev_ov = DeviceConfig(
@@ -108,7 +114,7 @@ def test_device_manager_openvino_provider_configuration(monkeypatch: pytest.Monk
     assert len(provider_options) == 2
     assert provider_options[0]["device_type"] == "GPU.0"
     assert "EXECUTION_MODE_HINT" in provider_options[0]["load_config"]
-    assert provider_options[0]["cache_dir"] == str(OpenVinoCacheDir.resolve())
+    assert "cache_dir" not in provider_options[0]  # EP 1.9 reads CACHE_DIR from load_config.
 
     # 2. When OpenVINO is unavailable, fallback safely to CPU (even if DirectML is present)
     monkeypatch.setattr("vcclient.device.providers.openvino.is_openvino_available", lambda: False)

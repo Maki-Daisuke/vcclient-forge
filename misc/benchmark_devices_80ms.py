@@ -3,6 +3,7 @@
 import argparse
 import json
 import time
+from pathlib import Path
 
 import benchmark_openvino_pipeline as p
 import numpy as np
@@ -119,6 +120,7 @@ def fp32_control(device, pitch):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pitch", choices=["fcpe", "rmvpe"])
+    parser.add_argument("--output-dir", default=p.ROOT / "tmp_dir/ov-cpu", type=Path)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--gpu-boost", action="store_true")
     modes.add_argument("--dml-control", action="store_true")
@@ -152,7 +154,7 @@ def main():
         p.RATE,
     )
     chunks = speech[: len(speech) // N * N].reshape(-1, N)
-    path = p.ROOT / f"tmp_dir/ov-cpu/{prefix}-{pitch}.json"
+    path = args.output_dir / f"{prefix}-{pitch}.json"
     path.parent.mkdir(exist_ok=True, parents=True)
     records = []
     active = {}

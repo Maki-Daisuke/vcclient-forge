@@ -281,11 +281,13 @@ If `so.has_providers()` evaluates to `True`, the `providers` and `provider_optio
 
 #### 2.3.6 OpenVINO GPU Operator Quirks & Workarounds (RMVPE Clip Mask Bug)
 
-During end-to-end audio validation, voice conversion produced a distorted, whispered voice (unvoiced noise).
+On Arc 140V with OpenVINO 2026.5.1, RMVPE pitch matched with and without the workaround in Standard and Boost. Only NPU still applies it pending validation. GPU still needs the RVC 4D `Resize` workaround. See the [retest](./openvino-cpu-graph-experiments.md#openvino-202651-on-arc-140v).
+
+Earlier GPU builds produced a distorted, whispered voice (unvoiced noise).
 
 1. **Root Cause**:
    - In `modules/rmvpe/rmvpe_20231006.onnx`, the post-processing centroid calculation uses `/rmvpe/Clip_1` (`inputs=['/rmvpe/Add_1_output_0', '', '/rmvpe/Cast_7_output_0']`), where the lower bound `min` is omitted (empty string `""`).
-   - The OpenVINO Intel GPU plugin (`intel_gpu`) has a compiler bug where an ONNX `Clip` node with missing `min` zeroes out all tensor elements instead of clamping to `(-inf, max]`.
+   - The OpenVINO Intel GPU plugin (`intel_gpu`) had a compiler bug where an ONNX `Clip` node with missing `min` zeroes out all tensor elements instead of clamping to `(-inf, max]`.
    - As a result, the centroid mask (`indices < Clip_1`) evaluated to False for all frequency bins, zeroing out the weighted centroid and causing RMVPE to emit a constant flat `10.0 Hz` (unvoiced silence). RVC's SineGen vocoder responded to the unvoiced pitch by injecting Gaussian noise rather than harmonic sine waves, producing a "whisper" artifact.
 2. **Resolution (`patch_rmvpe_model_for_openvino`)**:
    - An in-memory graph patch utility (`backend/vcclient/device/openvino_patch.py`) scans for `Clip` nodes with `min == ""` and injects an explicit constant initializer `min = 0` (matching the dtype of `max`, `int64`).

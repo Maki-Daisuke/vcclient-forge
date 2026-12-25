@@ -398,3 +398,71 @@ A separate `--dml-control` run rotates three DirectML configurations. The FP32 c
 | RMVPE | 109.33 | 29.6 | 22.12 |
 
 Most of the observed DirectML median reduction was already present with FP32 Boost. The measurement does not distinguish fusion, shape specialization, reduced synthesis context or scheduling costs. Compare within each run because the Standard timings vary between runs.
+
+### Does the DirectML Boost graph help OpenVINO GPU?
+
+[Arc Boost harness](../misc/benchmark_arc_boost.py) on the same Arc 140V and 80 ms amitaro setup. Run `uv run --project backend python misc/benchmark_arc_boost.py rmvpe` and repeat for `fcpe`. Four blocks per case, eight warmup calls then 30 timed calls per block, reversing and rotating the order. Each column pools 120 calls. Burst measures back-to-back fused runner calls on 16 kHz windows. Paced measures the full 48 kHz conversion every 80 ms. Session construction is excluded. All sessions exposed their expected EP. Per-node kernel placement was not profiled.
+
+| Boost configuration | FCPE burst p50 | FCPE paced p50 / p95 | RMVPE burst p50 | RMVPE paced p50 / p95 |
+| --- | ---: | ---: | ---: | ---: |
+| OpenVINO stock | 11.67 | 17.38 / 19.17 | 16.48 | 21.43 / 23.38 |
+| DirectML, same OpenVINO ONNX file | 12.80 | 17.10 / 18.33 | 15.30 | 20.36 / 21.74 |
+| DirectML stock | 12.99 | 17.35 / 18.57 | 15.21 | 20.49 / 21.57 |
+| OpenVINO, latency hint and one stream | 11.80 | 17.55 / 19.62 | 16.51 | 21.46 / 24.83 |
+| Above plus high queue priority and throttle hints | 11.85 | 17.22 / 19.66 | 16.30 | 21.47 / 23.57 |
+| OpenVINO, both STFT and upsampler rewrites | 12.04 | 17.45 / 19.12 | 16.24 | 21.14 / 23.26 |
+| OpenVINO, neither rewrite | 19.89 | 24.34 / 26.34 | 20.97 | 26.20 / 28.39 |
+
+OpenVINO retained its Resize and Clip compatibility fixes throughout. Removing the FCPE STFT-to-Conv1D rewrite cost 6.96 ms. Removing the RMVPE 1D-to-2D ConvTranspose promotion cost 4.77 ms. Keep both existing specializations. Adding the STFT rewrite to RMVPE saved only 0.29 ms overall and lost in one of the four blocks. No consistent queue setting win. Comparing the same ONNX file on the two EPs still includes differences in ORT optimization, graph partitioning, drivers and scheduling. The previous 150-call timings came from separate runs and the gap did not fully reproduce.
+
+### Separate pacing from audio processing
+
+Append `--name tune --cases ov same qkv basic thread --pace-runner`. Compare back-to-back and paced calls on identical 16 kHz inputs to the same fused runner, then repeat the full paced conversion. Values are burst p50 / paced runner p50 / full p50 / full p95 in ms.
+
+| Configuration | FCPE | RMVPE |
+| --- | ---: | ---: |
+| OpenVINO GPU | 11.88 / 15.81 / 17.25 / 19.45 | 16.32 / 20.35 / 21.79 / 23.50 |
+| DirectML on the OpenVINO graph | 12.74 / 15.29 / 17.16 / 18.27 | 14.99 / 18.70 / 20.35 / 21.81 |
+| OpenVINO, packed ContentVec Q/K/V | 12.37 / 16.27 / 17.60 / 19.48 | 17.22 / 21.00 / 22.51 / 24.70 |
+| OpenVINO, ORT basic graph optimization | 11.75 / 15.78 / 17.46 / 18.91 | 16.13 / 19.58 / 21.12 / 23.53 |
+| OpenVINO, ORT intra-op threads = 1 | 12.03 / 14.82 / 16.37 / 19.08 | 16.54 / 19.13 / 20.72 / 23.13 |
+
+Pacing changed the FCPE ranking before resampling or crossfade. With RMVPE the gap was already present in back-to-back inference. One ORT intra-op thread reduced the paced median despite slightly slower bursts. No GPU frequency or kernel traces were collected, so idle-state transitions and dispatch overhead remain hypotheses. The sampled rolling F0 values matched OpenVINO stock exactly for the thread setting. Between providers the largest differences were 5.91 Hz (FCPE) and 1.66 Hz (RMVPE), with no voicing flips in these windows. Synthesized waveforms were not compared.
+
+Repeat with only OpenVINO sessions loaded using `--name repeat --cases ov thread spin`. Full paced p50 / p95 in ms:
+
+| ORT setting | FCPE | RMVPE |
+| --- | ---: | ---: |
+| Default | 17.45 / 19.21 | 21.54 / 23.78 |
+| `intra_op_num_threads=1` | 17.52 / 19.40 | 21.65 / 24.77 |
+| `session.intra_op.allow_spinning=0` | 16.47 / 18.83 | 21.40 / 23.94 |
+
+The single-thread gain did not repeat. Disabling spinning improved all four FCPE block medians in this run but had little effect on RMVPE. A fresh FCPE process with `--name spincheck --cases ov spin` yielded 17.26 / 19.46 by default and 17.41 / 19.18 without spinning. Keep runtime defaults. The next useful measurement is a time trace separating CPU submission, GPU execution and output synchronization at both cadences.
+
+### OpenVINO 2026.5.1 on Arc 140V
+
+Updated `onnxruntime-ep-openvino` from 1.8.1 to 1.9.0 with ORT 1.24.4 unchanged. Run `misc/check_openvino_workarounds.py` with the backend interpreter, then repeat with `--boost clip resize both`. The Boost baseline restores both workarounds before omitting each named patch.
+
+- **Remove the GPU RMVPE Clip patch.** On 24 JVS002/003 windows at each of 4,960 and 10,080 samples, all 2,304 F0 values matched exactly with and without the explicit minimum. Maximum deviation from CPU EP was 0.1412 Hz with no voicing changes. All 24 rolling 52-frame Boost histories also matched at 80 ms. NPU retains the patch pending hardware validation.
+- **Keep the RVC Resize patch.** The Arc compiler rejected 3D `linear_onnx` in Standard at 80 and 150 ms and in Boost at 80 ms, regardless of Clip. The 4D rewrite produced finite nonzero audio. A separate deterministic-noise control hit a oneDNN compilation error on a modified graph at 80 ms. No waveform equivalence claim.
+
+Repeat the paced 80 ms runs above with `--output-dir tmp_dir/ov19` for each estimator, with and without `--gpu-boost`. Each row covers 150 calls. Times are in ms. Over counts calls longer than 80 ms. Late includes scheduling and backlog. The baseline comes from earlier runs on the same machine. Cooling and load were uncontrolled, and unchanged CPU EP and DirectML also moved. These differences cannot isolate the version effect.
+
+| Pitch | Device | Previous p50 | Current p50 | Current p95 | Over | Late |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| FCPE | CPU EP | 104.58 | 127.08 | 139.25 | 150 | 150 |
+| FCPE | OpenVINO CPU QDQ | 85.02 | 68.74 | 92.82 | 23 | 58 |
+| FCPE | OpenVINO CPU QDQ Boost | 71.49 | 64.50 | 84.91 | 12 | 20 |
+| FCPE | OpenVINO GPU | 48.57 | 36.89 | 45.35 | 0 | 0 |
+| FCPE | DirectML | 61.98 | 70.83 | 81.55 | 12 | 18 |
+| FCPE | OpenVINO GPU Boost | 21.51 | 20.01 | 27.24 | 0 | 0 |
+| FCPE | DirectML Boost | 19.22 | 18.94 | 20.34 | 0 | 0 |
+| RMVPE | CPU EP | 108.66 | 130.66 | 149.54 | 150 | 150 |
+| RMVPE | OpenVINO CPU QDQ | 91.95 | 81.34 | 117.68 | 81 | 111 |
+| RMVPE | OpenVINO CPU QDQ Boost | 83.01 | 73.80 | 97.24 | 48 | 77 |
+| RMVPE | OpenVINO GPU | 63.39 | 41.97 | 52.22 | 0 | 0 |
+| RMVPE | DirectML | 109.11 | 129.77 | 141.72 | 150 | 150 |
+| RMVPE | OpenVINO GPU Boost | 25.65 | 24.09 | 34.20 | 0 | 0 |
+| RMVPE | DirectML Boost | 22.31 | 22.33 | 23.70 | 0 | 0 |
+
+OpenVINO GPU met all 600 deadlines across both modes. DirectML Boost led by 1.07 ms with FCPE and 1.76 ms with RMVPE at the median. CPU QDQ Boost still missed 20 FCPE and 77 RMVPE deadlines, including backlog.
