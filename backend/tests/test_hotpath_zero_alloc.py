@@ -473,15 +473,19 @@ def test_rvc_pipeline_sliding_buffer_and_faiss_blending_match_reference(
 
     np.testing.assert_allclose(captured_feats_in[2], expected_feats_in, atol=1e-6)
 
-    # Steady-state real ORT + FAISS direct-map reconstruct_batch must not allocate a per-chunk feature matrix
+    # Steady-state real ORT + FAISS direct-map reconstruct_batch must not allocate a per-chunk feature matrix.
+    # Pin OpenMP threads to 1 so concurrent FAISS worker threads do not add nondeterministic 928 B transient peaks.
     capture_enabled = False
+    orig_omp_threads = faiss.omp_get_max_threads()
     was_gc_enabled = gc.isenabled()
     if was_gc_enabled:
         gc.disable()
+    faiss.omp_set_num_threads(1)
     try:
         pipeline.run(chunks[3], real_crossfade_sec=0.03)
         peak = _measure_peak_alloc_bytes(lambda: pipeline.run(chunks[4], real_crossfade_sec=0.03))
     finally:
+        faiss.omp_set_num_threads(orig_omp_threads)
         if was_gc_enabled:
             gc.enable()
     assert peak < 6144
