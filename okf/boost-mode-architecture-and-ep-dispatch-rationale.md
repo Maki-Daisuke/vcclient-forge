@@ -210,12 +210,13 @@ Measured through production `RVCPipeline` on `minagi` (`40 kHz`, `768-ch`, `rinn
 - On `minagi` (`500` standalone queries), signed `INT8` (SQ8) top-1 ID agreement vs FP32 FAISS `IndexIVFFlat(nprobe=1)` was `100.00%` (`500/500`, reconstructed vector cosine `mean = 0.999979, min = 0.999959`).
 - On `Iroha` (`v1`, `256-ch`, `7,272` vectors, `nlist=186`, `L_max=294`, `7.34 MB` `.index`), `index_ratio = 0.75` measured `68.95 ms` (`Standard CPU`), `42.17 ms` (`Boost CPU`), and `7.79 ms` (`Boost CUDA`).
 - Standalone subgraph benchmarks at Tsukuyomi scale (`ntotal = 306,258`, `d = 768`, `nlist = 7,852`, `L_max = 160`, `258.5 MB` shared `.bin`, `4` queries): `CUDA + CG 0.061 ms`, `DirectML 1.24.4 0.172–0.179 ms`, `CPU 8T 0.293 ms`, `TensorRT-RTX 0.786 ms` (`0` CPU fallback, `0` Memcpy).
+- Functional verification (latency benchmarks not yet recorded): confirmed working on Intel GPU and Apple M2 MacBook (`MLX`).
 
 ### Unmeasured Hardware Targets
 
 Performance and runtime behavior have **not** been measured on:
 
-- In-graph SQ8 index Boost Mode on `OpenVINO` GPU, `MLX` (Apple Silicon), and `WebGPU` (Linux)
+- In-graph SQ8 index Boost Mode latency benchmarks on `OpenVINO` GPU and `MLX` (functional operation confirmed on Intel GPU and Apple M2), and both functionality and performance on `WebGPU` (Linux)
 - NVIDIA Turing GPUs (`RTX 20` / `GTX 16`) under `CUDAExecutionProvider` Boost CUDA Graph or `NvTensorRTRTXExecutionProvider` Boost
 - Intel OpenVINO NPU
 - Apple Silicon variants beyond M2 (M1 / M3 / M4) under `MLXExecutionProvider`
