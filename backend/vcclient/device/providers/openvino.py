@@ -131,6 +131,8 @@ def _build_openvino_load_config(
         # Keep FP32 precision to avoid f16/f32 element-type mismatches on mixed ops (e.g. Gather + ScatterNDUpdate)
         "EXECUTION_MODE_HINT": "ACCURACY",
     }
+    if ov_device == "CPU":
+        target_cfg.update(PERFORMANCE_HINT="LATENCY", NUM_STREAMS="1")
     if cache_dir:
         target_cfg["CACHE_DIR"] = cache_dir
     return json.dumps({ov_device: target_cfg})
@@ -153,6 +155,9 @@ def configure_openvino_session_options(
     """Configure SessionOptions specifically for OpenVINOExecutionProvider."""
     so.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_DISABLE_ALL
     ov_device = _get_device_ov_name(device)
+    if device.is_openvino_cpu():
+        so.intra_op_num_threads = 1
+        so.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
     if hasattr(onnxruntime, "get_ep_devices") and hasattr(so, "add_provider_for_devices"):
         target_dev = find_openvino_ep_device(preferred_ov_device=ov_device)
         if target_dev is not None:
@@ -166,6 +171,9 @@ def configure_openvino_session_options(
             so.add_provider_for_devices([target_dev], opts)
             dev_type = getattr(getattr(target_dev, "device", None), "type", "Unknown")
             logger.info("Bound OpenVINO EP device: %s (ov_device=%s, type=%s)", target_dev, ov_device, dev_type)
+            return
+    if device.is_openvino_cpu():
+        raise RuntimeError("OpenVINO CPU device unavailable")
 
 
 def resolve_openvino_device_provider(
@@ -180,6 +188,8 @@ def resolve_openvino_device_provider(
     }
     if cache_dir_str:
         options["cache_dir"] = cache_dir_str
+    if device.is_openvino_cpu():
+        return ["OpenVINOExecutionProvider"], [options]
     return (["OpenVINOExecutionProvider", "CPUExecutionProvider"], [options, {}])
 
 
@@ -196,7 +206,7 @@ def _is_discrete_gpu(hw_device: Any) -> bool:
 
 
 def detect_openvino_devices() -> list[DeviceConfig]:
-    """Detect available OpenVINO devices (GPU, NPU) and return DeviceConfig templates."""
+    """Detect available OpenVINO devices and return DeviceConfig templates."""
     if not is_openvino_available() or not hasattr(onnxruntime, "get_ep_devices"):
         return []
 
@@ -247,6 +257,19 @@ def detect_openvino_devices() -> list[DeviceConfig]:
             )
             npu_count += 1
 
+    cpu = find_openvino_ep_device(preferred_ov_device="CPU")
+    if cpu is not None:
+        name = (getattr(cpu, "ep_metadata", None) or {}).get("FULL_DEVICE_NAME", "")
+        devices.append(
+            DeviceConfig(
+                id=0,
+                canonical_id="openvino:cpu:0",
+                provider="openvino",
+                device_type="CPU",
+                name=f"[OpenVINO] CPU (QDQ) {name}".rstrip(),
+                metadata={"ov_device": "CPU"},
+            )
+        )
     return devices
 
 

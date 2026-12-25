@@ -302,6 +302,16 @@ class RVCPipeline(VCPipeline):
                 self._boost_fused_runner = None
 
         if self._boost_fused_runner is None:
+            if self.device.is_openvino_cpu():
+                from vcclient.device.rvc_boost import compute_rmvpe_window_spec
+
+                extra = self._resolve_extra_frame_sec()
+                samples = self._calculate_convert_size(self.get_chunk_sec(), extra)
+                if slot_info.pitch_estimator == "rmvpe":
+                    samples = compute_rmvpe_window_spec(samples, extra)[1]
+                # Session-local dimensions must not leak into the shared device catalog.
+                metadata = dict(self.device.metadata, embedder_output=embedder_output_name, pitch_samples=samples)
+                self.device = self.device.model_copy(update={"metadata": metadata})
             self.pitch_estimator = PitchEstimatorManager.get_pitch_estimator(
                 slot_info.pitch_estimator,
                 self.device,

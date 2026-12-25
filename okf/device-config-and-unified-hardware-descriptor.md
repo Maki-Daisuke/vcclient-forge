@@ -27,6 +27,8 @@ The session and settings APIs accept a catalog index as `compute_device_id` (rea
 
 ## Discovery, auto-selection, and chunk sizing
 
+`openvino:cpu:0` is a [manual QDQ option](./openvino-cpu-graph-experiments.md) when the plugin reports `ov_device=CPU`. Both CPU targets support parallel Standard inference. The provider determines the session configuration and quantization recipe. Index zero remains the native CPU EP.
+
 - `GET /api/devices/compute` reads the catalog. `POST /api/devices/compute/reload` rescans devices while conversion is stopped.
 - `POST /api/devices/compute/auto-select` tries ranked candidates against a valid RVC model at `PROBE_CHUNK_SEC = 0.20` s, verifies that all three ONNX sessions (`pitch_estimator`, `embedder`, and `rvc`) expose the requested provider with `session.disable_fallback()`, warms up the pipeline, and benchmarks 3 post-warmup iterations to derive `recommended_chunk_sec` (`0.15`, `0.20`, `0.35`, or `0.50` s from median latency thresholds `<= 60`, `<= 80`, `<= 115`, and `> 115` ms). It returns `{"compute_device_id", "device", "recommended_chunk_sec"}` without mutating persisted settings or reporting per-node placement.
 - Startup runs auto-selection and chunk measurement when `vc_conf.json` is new or `compute_device_key` is `null` and at least one model is available. When startup begins with zero models, or when `default_chunk_sec` was cleared by a manual device switch or upgrade, the next model import while conversion is stopped runs the probe once (falling back to `0.50` s on error; imports during an active session skip probing and keep `0.50` s for that model). Probing adds 3 post-warmup inference passes once per hardware/device selection in exchange for matching default chunk size to the target device.

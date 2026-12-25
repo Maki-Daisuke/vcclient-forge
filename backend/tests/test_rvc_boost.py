@@ -1790,13 +1790,15 @@ def test_rewrite_1d_conv_transpose_to_2d_matches_ort_and_prunes_3d_weights(
         ("openvino", "GPU", "OpenVINOExecutionProvider", False, None, False),
         ("openvino", "GPU", "OpenVINOExecutionProvider", True, "rmvpe", False),
         ("openvino", "GPU", "OpenVINOExecutionProvider", True, "fcpe", True),
+        ("openvino", "CPU", "OpenVINOExecutionProvider", True, "fcpe", False),
+        ("openvino", "CPU", "OpenVINOExecutionProvider", True, "rmvpe", False),
         ("directml", "GPU", "DmlExecutionProvider", False, None, False),
         ("directml", "GPU", "DmlExecutionProvider", True, "fcpe", False),
         ("cuda", "GPU", "CUDAExecutionProvider", True, "fcpe", True),
         ("tensorrt_rtx", "GPU", "NvTensorRTRTXExecutionProvider", True, "fcpe", False),
     ],
 )
-def test_try_build_boost_fused_runner_openvino_and_directml_enable_fp16_and_bake_p_len(
+def test_boost_provider_graph_options(
     synthetic_rvc_modules: MinimalRvcOnnxModels,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1811,6 +1813,8 @@ def test_try_build_boost_fused_runner_openvino_and_directml_enable_fp16_and_bake
 
     from vcclient.device.rvc_trim_patch import calculate_rvc_trim_plan
 
+    if device_type == "CPU":
+        monkeypatch.setattr("vcclient.device.providers.openvino_cpu.OpenVinoCacheDir", tmp_path)
     seen_keys: list[dict[str, object]] = []
     fake_cache = tmp_path / f"{provider}_{pitch_estimator_type or 'nof0'}_fused.onnx"
     fake_cache.write_bytes(b"placeholder")
@@ -1879,14 +1883,16 @@ def test_try_build_boost_fused_runner_openvino_and_directml_enable_fp16_and_bake
     )
     assert runner is not None
     assert len(seen_keys) == 1
-    assert seen_keys[0]["fp16"] is True
+    assert seen_keys[0]["fp16"] is (device_type == "GPU")
     assert seen_keys[0]["bake_p_len"] is (provider in ("cuda", "openvino", "directml"))
     assert seen_keys[0]["rewrite_stft"] is expected_rewrite_stft
-    assert seen_keys[0]["promote_ct2d"] is (provider == "openvino" and is_f0 and pitch_estimator_type == "rmvpe")
+    assert seen_keys[0]["promote_ct2d"] is (
+        device_type == "CPU" or (provider == "openvino" and is_f0 and pitch_estimator_type == "rmvpe")
+    )
     assert "fcpe_fp16" not in seen_keys[0]
     assert seen_keys[0]["cpu_emb_q8"] is None
     assert seen_keys[0]["cuda_cg"] is (provider == "cuda")
-    assert seen_keys[0]["ov_patch"] is (provider == "openvino")
+    assert seen_keys[0]["ov_patch"] is (provider == "openvino" and device_type == "GPU")
     assert runner._has_p_len_input is (provider == "tensorrt_rtx")
 
     if provider in ("openvino", "directml"):

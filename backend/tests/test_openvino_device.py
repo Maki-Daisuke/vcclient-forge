@@ -395,3 +395,85 @@ def test_openvino_device_selection_and_load_config(
     assert set(so_load_cfg.keys()) == {ov_device}
     assert so_load_cfg[ov_device]["EXECUTION_MODE_HINT"] == "ACCURACY"
     assert so_load_cfg[ov_device]["CACHE_DIR"] == str(OpenVinoCacheDir.resolve())
+
+
+def test_openvino_cpu_is_manual_and_distinct_from_cpu_ep(monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from vcclient.device.device_selector import _initial_device_candidates
+    from vcclient.device.providers import openvino
+
+    ep = SimpleNamespace(
+        ep_name="OpenVINOExecutionProvider",
+        device=SimpleNamespace(type="CPU"),
+        ep_metadata={"ov_device": "CPU", "FULL_DEVICE_NAME": "Intel CPU"},
+    )
+    monkeypatch.setattr(ort, "get_ep_devices", lambda: [ep])
+    (dev,) = openvino.detect_openvino_devices()
+    assert dev.is_cpu() and dev.is_openvino_cpu()
+    assert dev.canonical_id == "openvino:cpu:0"
+    assert not _initial_device_candidates([dev])
+    providers, options = dev._resolve_provider()
+    assert providers == ["OpenVINOExecutionProvider"]
+    config = json.loads(options[0]["load_config"])["CPU"]
+    assert config["NUM_STREAMS"] == "1" and config["PERFORMANCE_HINT"] == "LATENCY"
+    so = MagicMock()
+    dev._configure_session_options(so, providers_list=providers)
+    so.add_provider_for_devices.assert_called_once_with(
+        [ep], {k: v for k, v in options[0].items() if k != "device_type"}
+    )
+    so.add_session_config_entry.assert_called_once_with("session.disable_cpu_ep_fallback", "1")
+
+
+def test_openvino_cpu_qdq_requires_matching_model_and_reuses_cache(tmp_path, monkeypatch):
+    import hashlib
+
+    from vcclient.device.providers import openvino_cpu as ov
+
+    monkeypatch.setattr(ov, "OpenVinoCacheDir", tmp_path)
+    inp = helper.make_tensor_value_info("audio", TensorProto.FLOAT, [1, 2])
+    out = helper.make_tensor_value_info("unit12", TensorProto.FLOAT, [1, 2])
+    weight = helper.make_tensor("w", TensorProto.FLOAT, [2, 2], [1, 0, 0, 1])
+    node = helper.make_node("MatMul", ["audio", "w"], ["unit12"], name="/hubert/encoder/layers.0/test")
+    model = helper.make_model(
+        helper.make_graph([node], "test", [inp], [out], [weight]), opset_imports=[helper.make_opsetid("", 17)]
+    )
+    src = tmp_path / "embedder.onnx"
+    onnx.save(model, src)
+    digest = hashlib.sha256(src.read_bytes()).hexdigest()
+    monkeypatch.setattr(ov, "BOUNDS", {digest: [(-1.0, 1.0, -1.0, 1.0)]})
+    cached = ov.prepare_module(src, "embedder", output="unit12")
+    graph = onnx.load(cached).graph
+    assert sum(n.op_type == "QuantizeLinear" for n in graph.node) == 2
+    assert {TensorProto.INT8, TensorProto.UINT8} <= {t.data_type for t in graph.initializer}
+    assert hashlib.sha256(src.read_bytes()).hexdigest() == digest
+    monkeypatch.setattr(ov, "_quantize", lambda *_: pytest.fail("repeated quantization"))
+    assert ov.prepare_module(src, "embedder", output="unit12") == cached
+    model.doc_string = "changed"
+    onnx.save(model, src)
+    other = ov.prepare_module(src, "embedder", output="unit12")
+    assert other != cached
+    assert not any(n.op_type == "QuantizeLinear" for n in onnx.load(other).graph.node)
+
+
+def test_openvino_cpu_conv_per_channel_bias(monkeypatch):
+    from vcclient.device.providers import openvino_cpu as ov
+
+    inp = helper.make_tensor_value_info("audio", TensorProto.FLOAT, [1, 1, 2])
+    out = helper.make_tensor_value_info("out", TensorProto.FLOAT, [1, 2, 2])
+    weights = helper.make_tensor("weights", TensorProto.FLOAT, [2, 1, 1], [1, -2])
+    bias = helper.make_tensor("bias", TensorProto.FLOAT, [2], [0.5, -0.5])
+    conv = helper.make_node("Conv", ["audio", "weights", "bias"], ["out"], name="/model/net/encoder_layers.0/Conv")
+    model = helper.make_model(
+        helper.make_graph([conv], "test", [inp], [out], [weights, bias]), opset_imports=[helper.make_opsetid("", 17)]
+    )
+    monkeypatch.setattr(ov, "BOUNDS", {"test": [(-1.0, 1.0, -2.5, 2.5)]})
+    ov._quantize(model, "fcpe", "test")
+    onnx.checker.check_model(model)
+    params = {t.name: onnx.numpy_helper.to_array(t) for t in model.graph.initializer}
+    np.testing.assert_allclose(params["weights_scale"], [1 / 127, 2 / 127])
+    np.testing.assert_allclose(params["bias_scale"], params["weights_scale"] * (2 / 255))
+    assert params["bias_quantized"].dtype == np.int32
+    np.testing.assert_allclose(params["bias_quantized"] * params["bias_scale"], [0.5, -0.5], atol=1e-4)
