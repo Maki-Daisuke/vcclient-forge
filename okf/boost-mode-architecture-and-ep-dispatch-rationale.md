@@ -220,8 +220,8 @@ Performance and runtime behavior have **not** been measured on:
 - NVIDIA Turing GPUs (`RTX 20` / `GTX 16`) under `CUDAExecutionProvider` Boost CUDA Graph or `NvTensorRTRTXExecutionProvider` Boost
 - Intel OpenVINO NPU
 - Apple Silicon variants beyond M2 (M1 / M3 / M4) under `MLXExecutionProvider`
-- AMD Radeon GPUs under DirectML
-- Linux WebGPU
+- AMD Radeon GPUs under DirectML and Linux WebGPU (Vulkan)
+- Intel GPUs under Linux WebGPU (Vulkan)
 - `noF0` models and subjective listening tests on Intel Arc 140V
 - Singing voices and additional speakers beyond `jvs001`–`jvs003.wav` (and synthetic 4 s audio on RTX 3050 Laptop)
 
@@ -271,6 +271,7 @@ EP-specific lowering and runtime binding:
 - **`cpu`**: Applies per-channel `QUInt8` dynamic quantization to embedder Transformer `MatMul` ops via the shared `CpuOnnxCacheDir` cache (`resolve_or_build_cpu_embedder_payload()`, keeping `feature_extractor`, pitch estimators, and `RVC` in `FLOAT32`). Uses FP32 Conv1D for FCPE's STFT in Standard and Boost modes. RMVPE keeps native STFT. Both modes enable intra-op spinning with `session.force_spinning_stop="1"`.
 - **`openvino`**: Promotes RVC `Resize` to 4D during fusion on GPU, keeps `EXECUTION_MODE_HINT="ACCURACY"` (avoiding SineGen `Gather`/`ScatterND` f16/f32 mismatch), bakes `rvc_p_len` (required for oneDNN FP16 Conv primitive selection), applies selective FP16 (`fp16_patch.py` `v2`, keeping `cond_layer` and `dec/cond` FP32 to prevent `+20% to +38%` RMS inflation, plus FCPE Conformer-backbone selective FP16 via `fold_fcpe_squeeze_if()` + `convert_fcpe_to_selective_fp16()`), enables `rewrite_stft_nodes_to_conv1d()` specifically for `FCPE` (cutting `FCPE` latency to `11.83 ms` on `あみたろ` and `21.56 ms` on `Iroha` unpaced in `v9`), and promotes RVC 1D `ConvTranspose` nodes to 2D (`rewrite_1d_conv_transpose_to_2d()`) specifically for `RMVPE` (preventing oneDNN `conv:any+ocl:ref:any` fallback triggered when RMVPE's `GRU` disables graph-wide `aBcd16b` blocked layouts). Skips monolithic fusion on NPU because the RVC vocoder falls back to CPU.
 - **`mlx`**: Applies selective FP16 (embedder, `FCPE` Conformer backbone via `fold_fcpe_squeeze_if()` + `convert_fcpe_to_selective_fp16()`, and trimmed `RVC`), bakes `rvc_p_len`, and rewrites `FCPE` onesided `STFT` nodes to constant DFT `Conv1D` graphs (`rewrite_stft_nodes_to_conv1d()` with explicit `pads=[0, 0]`). Skips monolithic fusion when `is_f0` and `pitch_estimator_type != "fcpe"`, and falls back to Standard Mode if `MLXExecutionProvider` is absent from the created session.
+- **`webgpu`**: Applies selective FP16 (embedder, `RMVPE` ResU-Net / `FCPE` Conformer backbone, and trimmed `RVC`), bakes `rvc_p_len`, and rewrites onesided `STFT` nodes to constant DFT `Conv1D` graphs for F0 models. Keeps execution GPU-only with double-buffered host `IOBinding` (no CPU offloading).
 - **Non-standard RVC fallback**: `is_standard_boostable_rvc_graph()` skips specialization for graphs with unexpected inputs (such as Applio's `"rate"` input) and falls back to Standard Mode.
 
 ### Standard Mode `TensorRT-RTX` Optimizations (Unchanged)

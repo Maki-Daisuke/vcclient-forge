@@ -16,7 +16,9 @@ formant warping, Mel quantization, and progressively trimmed RVC into one static
   double-buffered host `IOBinding`; ORT stops spinning workers after each inference.
 - `mlx`: selective FP16, baked `rvc_p_len`, and `STFT -> Conv1D` rewrite for `FCPE` / `noF0`
   models with double-buffered host `IOBinding` (`RMVPE` skips monolithic MLX fusion).
-- `webgpu` and CPU fallback: double-buffered host `IOBinding`.
+- `webgpu`: selective FP16, baked `rvc_p_len`, and `STFT -> Conv1D` rewrite for F0 models with
+  double-buffered host `IOBinding`.
+- CPU fallback: double-buffered host `IOBinding`.
 """
 
 from __future__ import annotations
@@ -2156,12 +2158,13 @@ def try_build_boost_fused_runner(
     is_trt_rtx = device.provider == "tensorrt_rtx"
     apply_cuda_cg = device.provider == "cuda"
     is_mlx = device.provider == "mlx"
-    bake_p_len = device.provider in ("cuda", "openvino", "directml", "mlx")
+    is_webgpu = device.provider == "webgpu"
+    bake_p_len = device.provider in ("cuda", "openvino", "directml", "mlx", "webgpu")
     rewrite_stft = apply_cuda_cg or (
-        is_f0 and (is_mlx or ((apply_ov or device.provider == "cpu") and pitch_estimator_type == "fcpe"))
+        is_f0 and (is_mlx or is_webgpu or ((apply_ov or device.provider == "cpu") and pitch_estimator_type == "fcpe"))
     )
     promote_conv_transpose_2d = ov_cpu or (apply_ov and is_f0 and pitch_estimator_type == "rmvpe")
-    apply_fp16 = apply_ov or device.provider in ("cuda", "tensorrt_rtx", "directml", "mlx")
+    apply_fp16 = apply_ov or device.provider in ("cuda", "tensorrt_rtx", "directml", "mlx", "webgpu")
     apply_cpu_embedder_quant = device.provider == "cpu"
     external_index_inputs = (boost_index is not None) and device.provider in ("cuda", "tensorrt_rtx")
     formant_key = round(float(formant_shift), 4) if (is_f0 and abs(formant_shift) >= 1e-6) else 0.0

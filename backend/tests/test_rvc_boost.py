@@ -1800,6 +1800,9 @@ def test_rewrite_1d_conv_transpose_to_2d_matches_ort_and_prunes_3d_weights(
         ("directml", "GPU", "DmlExecutionProvider", True, "fcpe", False),
         ("cuda", "GPU", "CUDAExecutionProvider", True, "fcpe", True),
         ("tensorrt_rtx", "GPU", "NvTensorRTRTXExecutionProvider", True, "fcpe", False),
+        ("webgpu", "GPU", "WebGpuExecutionProvider", False, None, False),
+        ("webgpu", "GPU", "WebGpuExecutionProvider", True, "rmvpe", True),
+        ("webgpu", "GPU", "WebGpuExecutionProvider", True, "fcpe", True),
     ],
 )
 def test_boost_provider_graph_options(
@@ -1888,7 +1891,7 @@ def test_boost_provider_graph_options(
     assert runner is not None
     assert len(seen_keys) == 1
     assert seen_keys[0]["fp16"] is (device_type == "GPU")
-    assert seen_keys[0]["bake_p_len"] is (provider in ("cuda", "openvino", "directml"))
+    assert seen_keys[0]["bake_p_len"] is (provider in ("cuda", "openvino", "directml", "webgpu"))
     assert seen_keys[0]["rewrite_stft"] is expected_rewrite_stft
     assert seen_keys[0]["promote_ct2d"] is (
         device_type == "CPU" or (provider == "openvino" and is_f0 and pitch_estimator_type == "rmvpe")
@@ -1899,7 +1902,7 @@ def test_boost_provider_graph_options(
     assert seen_keys[0]["ov_patch"] == ("resize" if provider == "openvino" and device_type == "GPU" else False)
     assert runner._has_p_len_input is (provider == "tensorrt_rtx")
 
-    if provider in ("openvino", "directml"):
+    if provider in ("openvino", "directml", "webgpu"):
         runner.run(np.zeros(8480, dtype=np.float32), pitch_shift=0)
         assert "audio" in bound_inputs
         assert "p_len" not in bound_inputs
