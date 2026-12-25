@@ -1,6 +1,13 @@
 from __future__ import annotations
 
 from . import providers
+from .boost_index import (
+    BOOST_INDEX_CACHE_MAX_ENTRIES,
+    BoostIndexArtifact,
+    BoostIndexSkipReason,
+    compute_boost_index_budget_bytes,
+    resolve_boost_index_for_device,
+)
 from .data_types import DeviceConfig
 from .device_manager import (
     find_mlx_ep_device,
@@ -65,8 +72,11 @@ from .tensorrt_rtx_patch import patch_rmvpe_model_for_tensorrt_rtx
 __all__ = [
     "BENCHMARK_ITERATIONS",
     "BOOST_CACHE_MAX_ENTRIES",
+    "BOOST_INDEX_CACHE_MAX_ENTRIES",
     "CPU_EMBEDDER_QUANT_VERSION",
     "BoostFusedRunner",
+    "BoostIndexArtifact",
+    "BoostIndexSkipReason",
     "BoostOnnxCacheDir",
     "CpuOnnxCacheDir",
     "DeviceConfig",
@@ -76,6 +86,7 @@ __all__ = [
     "PROBE_CHUNK_SEC",
     "RvcTrimPlan",
     "calculate_rvc_trim_plan",
+    "compute_boost_index_budget_bytes",
     "compute_rmvpe_window_spec",
     "convert_embedder_to_selective_fp16",
     "convert_fcpe_to_selective_fp16",
@@ -103,6 +114,7 @@ __all__ = [
     "recommend_compute_device_and_chunk",
     "reconcile_persisted_compute_device",
     "reload_device_catalog",
+    "resolve_boost_index_for_device",
     "resolve_device_by_key",
     "resolve_or_build_cpu_embedder_payload",
     "resolve_or_build_trt_rtx_embedder_payload",

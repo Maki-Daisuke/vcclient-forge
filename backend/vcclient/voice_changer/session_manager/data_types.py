@@ -9,6 +9,7 @@ from vcclient.server.api_common import ApiErrorResponse
 from ..voice_changer_const import PitchEstimatorType, VoiceChangerInputMode
 
 SessionStatus: TypeAlias = Literal["stopped", "starting", "running"]
+BoostIndexDisabledReason: TypeAlias = Literal["zero_ratio", "too_large", "unsupported"]
 
 LOCKED_SESSION_FIELDS: tuple[str, ...] = (
     "model_id",
@@ -96,4 +97,5 @@ class SessionState(BaseModel):
     input_sample_rate: int | None = None
     output_sample_rate: int | None = None
     monitor_sample_rate: int | None = None
+    boost_index_disabled_reason: BoostIndexDisabledReason | None = None
     last_error: ApiErrorResponse | None = None

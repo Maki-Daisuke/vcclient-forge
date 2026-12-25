@@ -39,6 +39,14 @@ from onnx import TensorProto, helper, numpy_helper
 
 from vcclient.logger import logger
 
+from .boost_index import (
+    BOOST_INDEX_CACHE_MAX_ENTRIES,
+    BoostIndexArtifact,
+    BoostIndexSkipReason,
+    append_boost_index_nodes,
+    load_boost_index_arrays,
+    resolve_boost_index_for_device,
+)
 from .data_types import DeviceConfig
 from .fp16_patch import (
     convert_embedder_to_selective_fp16,
@@ -52,7 +60,7 @@ from .tensorrt_rtx_patch import _convert_rmvpe_resunet_to_fp16
 
 BoostOnnxCacheDir = Path(tempfile.gettempdir()) / "vcclient" / "boost_onnx_cache"
 BOOST_CACHE_MAX_ENTRIES = 2
-BOOST_RECIPE_VERSION = "v12"
+BOOST_RECIPE_VERSION = "v13"
 
 _RMVPE_HOP_SAMPLES = 160
 _RMVPE_BLOCK_FRAMES = 32
@@ -127,7 +135,12 @@ def _file_fingerprint(path: Path) -> tuple[str, int, int]:
     return (str(path.resolve()), int(st.st_size), int(st.st_mtime_ns))
 
 
-def _evict_boost_cache_lru(cache_dir: Path, max_entries: int = BOOST_CACHE_MAX_ENTRIES) -> None:
+def _evict_boost_cache_lru(
+    cache_dir: Path,
+    max_entries: int = BOOST_CACHE_MAX_ENTRIES,
+    *,
+    protected_bins: set[str] | None = None,
+) -> None:
     if max_entries < 1 or not cache_dir.is_dir():
         return
     entries: list[tuple[int, Path]] = []
@@ -141,7 +154,36 @@ def _evict_boost_cache_lru(cache_dir: Path, max_entries: int = BOOST_CACHE_MAX_E
         _, oldest = entries.pop(0)
         try:
             oldest.unlink(missing_ok=True)
+            oldest.with_suffix(".idxref").unlink(missing_ok=True)
             logger.debug("Evicted old Boost ONNX cache entry: %s", oldest.name)
+        except OSError:
+            continue
+
+    referenced_bins: set[str] = set(protected_bins or ())
+    for _, surviving in entries:
+        ref_path = surviving.with_suffix(".idxref")
+        if ref_path.is_file():
+            try:
+                bin_name = ref_path.read_text(encoding="utf-8").strip()
+                if bin_name:
+                    referenced_bins.add(bin_name)
+            except OSError:
+                continue
+
+    bin_entries: list[tuple[int, Path]] = []
+    for bin_path in cache_dir.glob("index_sq8_*.bin"):
+        try:
+            bin_entries.append((int(bin_path.stat().st_mtime_ns), bin_path))
+        except OSError:
+            continue
+    bin_entries.sort(key=lambda item: item[0])
+    removable = [item for item in bin_entries if item[1].name not in referenced_bins]
+    excess = len(bin_entries) - BOOST_INDEX_CACHE_MAX_ENTRIES
+    for _, oldest_bin in removable[: max(0, excess)]:
+        try:
+            oldest_bin.unlink(missing_ok=True)
+            oldest_bin.with_suffix(".meta.json").unlink(missing_ok=True)
+            logger.debug("Evicted old Boost SQ8 index cache entry: %s", oldest_bin.name)
         except OSError:
             continue
 
@@ -152,6 +194,7 @@ def resolve_or_build_cached_onnx(
     *,
     cache_dir: Path | None = None,
     max_entries: int = BOOST_CACHE_MAX_ENTRIES,
+    index_bin_name: str | None = None,
 ) -> Path:
     """Return a cached derived ONNX file path, building it atomically on miss and evicting old entries."""
     target_dir = BoostOnnxCacheDir if cache_dir is None else cache_dir
@@ -161,13 +204,16 @@ def resolve_or_build_cached_onnx(
     ).hexdigest()[:24]
     prefix = str(cache_key_payload.get("kind", "boost"))
     cache_path = target_dir / f"{prefix}_{digest}.onnx"
+    protected_bins = {index_bin_name} if index_bin_name else None
 
     if cache_path.is_file() and cache_path.stat().st_size > 0:
         try:
             os.utime(cache_path, None)
+            if index_bin_name:
+                cache_path.with_suffix(".idxref").write_text(index_bin_name, encoding="utf-8")
         except OSError:
             pass
-        _evict_boost_cache_lru(target_dir, max_entries=max_entries)
+        _evict_boost_cache_lru(target_dir, max_entries=max_entries, protected_bins=protected_bins)
         logger.info("Reusing cached ONNX graph: %s", cache_path.name)
         return cache_path
 
@@ -176,6 +222,8 @@ def resolve_or_build_cached_onnx(
         builder_fn(tmp_path)
         onnx.checker.check_model(str(tmp_path))
         os.replace(tmp_path, cache_path)
+        if index_bin_name:
+            cache_path.with_suffix(".idxref").write_text(index_bin_name, encoding="utf-8")
     finally:
         if tmp_path.exists():
             try:
@@ -183,7 +231,7 @@ def resolve_or_build_cached_onnx(
             except OSError:
                 pass
 
-    _evict_boost_cache_lru(target_dir, max_entries=max_entries)
+    _evict_boost_cache_lru(target_dir, max_entries=max_entries, protected_bins=protected_bins)
     logger.info("Built and cached ONNX graph: %s", cache_path.name)
     return cache_path
 
@@ -1144,6 +1192,9 @@ def _build_boost_fused_file(
     bake_p_len: bool = False,
     rewrite_stft: bool = False,
     promote_conv_transpose_2d: bool = False,
+    boost_index: BoostIndexArtifact | None = None,
+    index_query_len: int = 0,
+    external_index_inputs: bool = False,
 ) -> tuple[int, int]:
     """Build a single static-shape fused ONNX model at `out_path`.
 
@@ -1212,10 +1263,28 @@ def _build_boost_fused_file(
                 node.input[i] = "audio"
     nodes.extend(emb_model.graph.node)
 
+    outputs: list[onnx.ValueInfoProto] = []
+    emb_feats_for_up = emb_out_pref
+    if boost_index is not None:
+        emb_feats_for_up = "__boost_idx_feats"
+        append_boost_index_nodes(
+            nodes,
+            inits,
+            inputs,
+            outputs,
+            artifact=boost_index,
+            input_name=emb_out_pref,
+            output_name=emb_feats_for_up,
+            emb_out_frames=emb_out_frames,
+            query_len=index_query_len,
+            apply_fp16_patch=apply_fp16_patch,
+            external_index_inputs=external_index_inputs,
+        )
+
     _append_upsample_2x_nodes(
         nodes,
         inits,
-        input_name=emb_out_pref,
+        input_name=emb_feats_for_up,
         output_name="__boost_up_feats",
         emb_out_frames=emb_out_frames,
         emb_channels=emb_channels,
@@ -1246,7 +1315,6 @@ def _build_boost_fused_file(
         if aligned_feats != "rvc_feats":
             nodes.append(helper.make_node("Identity", [aligned_feats], ["rvc_feats"], name="__boost_feats_id"))
 
-    outputs: list[onnx.ValueInfoProto] = []
     if is_f0:
         assert pitch_path is not None and pitch_estimator_type in ("rmvpe", "fcpe")
         if pitch_estimator_type == "rmvpe":
@@ -1580,6 +1648,12 @@ class BoostFusedRunner:
         fixed_gpu_iobinding: bool = False,
         bake_p_len: bool = False,
         device_index: int = 0,
+        emb_out_frames: int = 0,
+        emb_channels: int = 0,
+        has_index: bool = False,
+        index_query_len: int = 0,
+        index_skip_reason: BoostIndexSkipReason | None = None,
+        index_arrays: dict[str, np.ndarray] | None = None,
     ) -> None:
         self.onnx_session = session
         self.candidate_onnx_providers = providers_list
@@ -1594,6 +1668,11 @@ class BoostFusedRunner:
         self._has_p_len_input = not (cuda_graph_enabled or bake_p_len)
         self._fixed_gpu_iobinding = False
         self._device_index = device_index
+        self.emb_out_frames = emb_out_frames if emb_out_frames > 0 else up_frames // 2
+        self.emb_channels = emb_channels
+        self.has_index = has_index
+        self.index_skip_reason: BoostIndexSkipReason | None = index_skip_reason
+        self._index_query_len = min(self.emb_out_frames, max(1, index_query_len)) if has_index else 0
 
         self._audio_buf = np.empty((1, convert_size), dtype=np.float32)
         self._p_len_buf = np.array([enc_frames], dtype=np.int64)
@@ -1609,6 +1688,20 @@ class BoostFusedRunner:
                 np.zeros((1, up_frames), dtype=np.float32),
             )
 
+        self._retr_bufs: tuple[np.ndarray, np.ndarray] | None = None
+        self._valid_mask_buf = np.zeros((1, max(1, self.emb_out_frames), 1), dtype=np.float32)
+        self._index_ratio_buf = np.array([0.0], dtype=np.float32)
+        self._retr_valid_bits: int = 0
+        self._last_mask_bits: int = -1
+        self._last_index_ratio: float = -1.0
+        self._full_valid_mask_bits: int = (1 << self.emb_out_frames) - 1 if has_index else 0
+        if has_index:
+            assert emb_channels > 0 and self.emb_out_frames > 0
+            self._retr_bufs = (
+                np.zeros((1, self.emb_out_frames, emb_channels), dtype=np.float32),
+                np.zeros((1, self.emb_out_frames, emb_channels), dtype=np.float32),
+            )
+
         self._cuda_memcpy_d2h: Callable[[int, int, int], None] | None = None
         self._cuda_memcpy_d2d: Callable[[int, int, int], None] | None = None
         self._gpu_audio: ort.OrtValue | None = None
@@ -1616,10 +1709,16 @@ class BoostFusedRunner:
         self._gpu_out: ort.OrtValue | None = None
         self._gpu_pitch_scale: ort.OrtValue | None = None
         self._gpu_pitchf: tuple[ort.OrtValue, ort.OrtValue] | None = None
+        self._gpu_retr: tuple[ort.OrtValue, ort.OrtValue] | None = None
+        self._gpu_valid_mask: ort.OrtValue | None = None
+        self._gpu_index_ratio: ort.OrtValue | None = None
+        self._gpu_index_tables: dict[str, ort.OrtValue] = {}
+        self._cpu_index_tables: dict[str, ort.OrtValue] = {}
         self._run_options: tuple[ort.RunOptions, ort.RunOptions] | None = None
         self._last_pitch_shift: int = 0
         self._ov_out: tuple[ort.OrtValue, ort.OrtValue] | None = None
         self._ov_pitchf: tuple[ort.OrtValue, ort.OrtValue] | None = None
+        self._ov_retr: tuple[ort.OrtValue, ort.OrtValue] | None = None
 
         if cuda_graph_enabled:
             from .providers.cuda import get_cudart_memcpy_d2h
@@ -1631,36 +1730,78 @@ class BoostFusedRunner:
             self._gpu_out = ort.OrtValue.ortvalue_from_shape_and_type([out_samples], np.float32, "cuda", device_index)
             ro0 = ort.RunOptions()
             ro0.add_run_config_entry("gpu_graph_id", "0")
-            if is_f0:
-                assert self._pitchf_bufs is not None
-                self._gpu_pitch_scale = ort.OrtValue.ortvalue_from_shape_and_type([1], np.float32, "cuda", device_index)
-                self._gpu_pitch_scale.update_inplace(self._pitch_scale_buf)
-                pf_gpu0 = ort.OrtValue.ortvalue_from_shape_and_type([1, up_frames], np.float32, "cuda", device_index)
-                pf_gpu1 = ort.OrtValue.ortvalue_from_shape_and_type([1, up_frames], np.float32, "cuda", device_index)
-                pf_gpu0.update_inplace(self._pitchf_bufs[0])
-                pf_gpu1.update_inplace(self._pitchf_bufs[1])
-                self._gpu_pitchf = (pf_gpu0, pf_gpu1)
+            needs_ping_pong = is_f0 or has_index
+            io0 = session.io_binding()
+            io0.bind_ortvalue_input("audio", self._gpu_audio)
+            io0.bind_ortvalue_output("audio_out", self._gpu_out)
+
+            if needs_ping_pong:
                 ro1 = ort.RunOptions()
                 ro1.add_run_config_entry("gpu_graph_id", "1")
                 self._run_options = (ro0, ro1)
-                io0 = session.io_binding()
-                io0.bind_ortvalue_input("audio", self._gpu_audio)
-                io0.bind_ortvalue_input("prev_pitchf", pf_gpu0)
-                io0.bind_ortvalue_input("pitch_scale", self._gpu_pitch_scale)
-                io0.bind_ortvalue_output("audio_out", self._gpu_out)
-                io0.bind_ortvalue_output("next_pitchf", pf_gpu1)
                 io1 = session.io_binding()
                 io1.bind_ortvalue_input("audio", self._gpu_audio)
-                io1.bind_ortvalue_input("prev_pitchf", pf_gpu1)
-                io1.bind_ortvalue_input("pitch_scale", self._gpu_pitch_scale)
                 io1.bind_ortvalue_output("audio_out", self._gpu_out)
-                io1.bind_ortvalue_output("next_pitchf", pf_gpu0)
+
+                if is_f0:
+                    assert self._pitchf_bufs is not None
+                    self._gpu_pitch_scale = ort.OrtValue.ortvalue_from_shape_and_type(
+                        [1], np.float32, "cuda", device_index
+                    )
+                    self._gpu_pitch_scale.update_inplace(self._pitch_scale_buf)
+                    pf_gpu0 = ort.OrtValue.ortvalue_from_shape_and_type(
+                        [1, up_frames], np.float32, "cuda", device_index
+                    )
+                    pf_gpu1 = ort.OrtValue.ortvalue_from_shape_and_type(
+                        [1, up_frames], np.float32, "cuda", device_index
+                    )
+                    pf_gpu0.update_inplace(self._pitchf_bufs[0])
+                    pf_gpu1.update_inplace(self._pitchf_bufs[1])
+                    self._gpu_pitchf = (pf_gpu0, pf_gpu1)
+                    io0.bind_ortvalue_input("prev_pitchf", pf_gpu0)
+                    io0.bind_ortvalue_input("pitch_scale", self._gpu_pitch_scale)
+                    io0.bind_ortvalue_output("next_pitchf", pf_gpu1)
+                    io1.bind_ortvalue_input("prev_pitchf", pf_gpu1)
+                    io1.bind_ortvalue_input("pitch_scale", self._gpu_pitch_scale)
+                    io1.bind_ortvalue_output("next_pitchf", pf_gpu0)
+
+                if has_index:
+                    assert self._retr_bufs is not None
+                    retr_gpu0 = ort.OrtValue.ortvalue_from_shape_and_type(
+                        [1, self.emb_out_frames, emb_channels], np.float32, "cuda", device_index
+                    )
+                    retr_gpu1 = ort.OrtValue.ortvalue_from_shape_and_type(
+                        [1, self.emb_out_frames, emb_channels], np.float32, "cuda", device_index
+                    )
+                    retr_gpu0.update_inplace(self._retr_bufs[0])
+                    retr_gpu1.update_inplace(self._retr_bufs[1])
+                    self._gpu_retr = (retr_gpu0, retr_gpu1)
+                    self._gpu_valid_mask = ort.OrtValue.ortvalue_from_shape_and_type(
+                        [1, self.emb_out_frames, 1], np.float32, "cuda", device_index
+                    )
+                    self._gpu_valid_mask.update_inplace(self._valid_mask_buf)
+                    self._gpu_index_ratio = ort.OrtValue.ortvalue_from_shape_and_type(
+                        [1], np.float32, "cuda", device_index
+                    )
+                    self._gpu_index_ratio.update_inplace(self._index_ratio_buf)
+                    io0.bind_ortvalue_input("prev_retr_feats", retr_gpu0)
+                    io0.bind_ortvalue_input("retr_valid_mask", self._gpu_valid_mask)
+                    io0.bind_ortvalue_input("index_ratio", self._gpu_index_ratio)
+                    io0.bind_ortvalue_output("next_retr_feats", retr_gpu1)
+                    io1.bind_ortvalue_input("prev_retr_feats", retr_gpu1)
+                    io1.bind_ortvalue_input("retr_valid_mask", self._gpu_valid_mask)
+                    io1.bind_ortvalue_input("index_ratio", self._gpu_index_ratio)
+                    io1.bind_ortvalue_output("next_retr_feats", retr_gpu0)
+                    if index_arrays:
+                        for name, arr in index_arrays.items():
+                            gpu_tbl = ort.OrtValue.ortvalue_from_numpy(arr, "cuda", device_index)
+                            self._gpu_index_tables[name] = gpu_tbl
+                            io0.bind_ortvalue_input(name, gpu_tbl)
+                            io1.bind_ortvalue_input(name, gpu_tbl)
+
                 self._io_bindings = (io0, io1)
             else:
                 self._run_options = (ro0, ro0)
-                io0 = session.io_binding()
-                io0.bind_ortvalue_input("audio", self._gpu_audio)
-                io0.bind_ortvalue_output("audio_out", self._gpu_out)
                 self._io_bindings = (io0, io0)
         elif fixed_gpu_iobinding:
             try:
@@ -1698,6 +1839,34 @@ class BoostFusedRunner:
                     io0.bind_ortvalue_input("prev_pitchf", pf_prev)
                     io0.bind_ortvalue_input("pitch_scale", self._gpu_pitch_scale)
                     io0.bind_ortvalue_output("next_pitchf", pf_next)
+                if has_index:
+                    assert self._retr_bufs is not None
+                    retr_prev = ort.OrtValue.ortvalue_from_shape_and_type(
+                        [1, self.emb_out_frames, emb_channels], np.float32, "cuda", device_index
+                    )
+                    retr_next = ort.OrtValue.ortvalue_from_shape_and_type(
+                        [1, self.emb_out_frames, emb_channels], np.float32, "cuda", device_index
+                    )
+                    retr_prev.update_inplace(self._retr_bufs[0])
+                    retr_next.update_inplace(self._retr_bufs[1])
+                    self._gpu_retr = (retr_prev, retr_next)
+                    self._gpu_valid_mask = ort.OrtValue.ortvalue_from_shape_and_type(
+                        [1, self.emb_out_frames, 1], np.float32, "cuda", device_index
+                    )
+                    self._gpu_valid_mask.update_inplace(self._valid_mask_buf)
+                    self._gpu_index_ratio = ort.OrtValue.ortvalue_from_shape_and_type(
+                        [1], np.float32, "cuda", device_index
+                    )
+                    self._gpu_index_ratio.update_inplace(self._index_ratio_buf)
+                    io0.bind_ortvalue_input("prev_retr_feats", retr_prev)
+                    io0.bind_ortvalue_input("retr_valid_mask", self._gpu_valid_mask)
+                    io0.bind_ortvalue_input("index_ratio", self._gpu_index_ratio)
+                    io0.bind_ortvalue_output("next_retr_feats", retr_next)
+                    if index_arrays:
+                        for name, arr in index_arrays.items():
+                            gpu_tbl = ort.OrtValue.ortvalue_from_numpy(arr, "cuda", device_index)
+                            self._gpu_index_tables[name] = gpu_tbl
+                            io0.bind_ortvalue_input(name, gpu_tbl)
                 self._io_bindings = (io0, io0)
                 self._fixed_gpu_iobinding = True
             except (RuntimeError, ValueError) as exc:
@@ -1712,6 +1881,10 @@ class BoostFusedRunner:
                 self._gpu_out = None
                 self._gpu_pitch_scale = None
                 self._gpu_pitchf = None
+                self._gpu_retr = None
+                self._gpu_valid_mask = None
+                self._gpu_index_ratio = None
+                self._gpu_index_tables.clear()
                 self._fixed_gpu_iobinding = False
 
         if not self.cuda_graph_enabled and not self._fixed_gpu_iobinding:
@@ -1731,6 +1904,18 @@ class BoostFusedRunner:
                 )
                 self._io_bindings[0].bind_ortvalue_output("next_pitchf", self._ov_pitchf[1])
                 self._io_bindings[1].bind_ortvalue_output("next_pitchf", self._ov_pitchf[0])
+
+            if has_index:
+                assert self._retr_bufs is not None
+                self._ov_retr = (
+                    ort.OrtValue.ortvalue_from_numpy(self._retr_bufs[0]),
+                    ort.OrtValue.ortvalue_from_numpy(self._retr_bufs[1]),
+                )
+                self._io_bindings[0].bind_ortvalue_output("next_retr_feats", self._ov_retr[1])
+                self._io_bindings[1].bind_ortvalue_output("next_retr_feats", self._ov_retr[0])
+                if index_arrays:
+                    for name, arr in index_arrays.items():
+                        self._cpu_index_tables[name] = ort.OrtValue.ortvalue_from_numpy(arr)
 
         self._slot = 0
 
@@ -1754,34 +1939,85 @@ class BoostFusedRunner:
             if self._gpu_pitchf is not None:
                 self._gpu_pitchf[0].update_inplace(self._pitchf_bufs[0])
                 self._gpu_pitchf[1].update_inplace(self._pitchf_bufs[1])
+        if self._retr_bufs is not None:
+            self._retr_bufs[0].fill(0.0)
+            self._retr_bufs[1].fill(0.0)
+            self._valid_mask_buf.fill(0.0)
+            self._retr_valid_bits = 0
+            self._last_mask_bits = -1
+            self._last_index_ratio = -1.0
+            if self._gpu_retr is not None:
+                self._gpu_retr[0].update_inplace(self._retr_bufs[0])
+                self._gpu_retr[1].update_inplace(self._retr_bufs[1])
+
+    def advance_silence(self, hop_frames: int, query_len: int = 0) -> None:
+        """Advance rolling F0 and retrieved-feature histories across a gated silence chunk."""
+        slot = self._slot
+        if self._pitchf_bufs is not None and hop_frames > 0:
+            buf = self._pitchf_bufs[slot]
+            scratch = self._pitchf_bufs[slot ^ 1]
+            buf_len = buf.shape[1]
+            if hop_frames >= buf_len:
+                buf.fill(0.0)
+            else:
+                keep = buf_len - hop_frames
+                np.copyto(scratch[0, :keep], buf[0, hop_frames:])
+                scratch[0, keep:].fill(0.0)
+                np.copyto(buf, scratch)
+            if self._gpu_pitchf is not None:
+                target_slot = 0 if self._fixed_gpu_iobinding else slot
+                self._gpu_pitchf[target_slot].update_inplace(buf)
+
+        if self._retr_bufs is not None and query_len > 0:
+            buf = self._retr_bufs[slot]
+            scratch = self._retr_bufs[slot ^ 1]
+            if query_len >= self.emb_out_frames:
+                self._retr_valid_bits = 0
+                buf.fill(0.0)
+            else:
+                if self._gpu_retr is not None:
+                    target_slot = 0 if self._fixed_gpu_iobinding else slot
+                    self._copy_d2h(self._gpu_retr[target_slot], buf)
+                keep = self.emb_out_frames - query_len
+                np.copyto(scratch[0, :keep], buf[0, query_len:])
+                scratch[0, keep:].fill(0.0)
+                np.copyto(buf, scratch)
+                self._retr_valid_bits >>= query_len
+            if self._gpu_retr is not None:
+                target_slot = 0 if self._fixed_gpu_iobinding else slot
+                self._gpu_retr[target_slot].update_inplace(buf)
 
     def advance_pitch_history_silence(self, hop_frames: int) -> None:
-        if self._pitchf_bufs is None or hop_frames <= 0:
-            return
-        buf_len = self._pitchf_bufs[0].shape[1]
-        if hop_frames >= buf_len:
-            self._pitchf_bufs[self._slot].fill(0.0)
-            if self._gpu_pitchf is not None:
-                target_slot = 0 if self._fixed_gpu_iobinding else self._slot
-                self._gpu_pitchf[target_slot].update_inplace(self._pitchf_bufs[self._slot])
-            return
-        src = self._pitchf_bufs[self._slot]
-        next_slot = self._slot ^ 1
-        dst = self._pitchf_bufs[next_slot]
-        keep = buf_len - hop_frames
-        np.copyto(dst[0, :keep], src[0, hop_frames:])
-        dst[0, keep:].fill(0.0)
-        self._slot = next_slot
-        if self._gpu_pitchf is not None:
-            target_slot = 0 if self._fixed_gpu_iobinding else next_slot
-            self._gpu_pitchf[target_slot].update_inplace(dst)
+        self.advance_silence(hop_frames, 0)
 
-    def run(self, audio_1d: np.ndarray, pitch_shift: int) -> np.ndarray:
+    def _prepare_index_step(self, index_ratio: float) -> None:
+        q = self._index_query_len
+        rem = self.emb_out_frames - q
+        new_bits = ((self._retr_valid_bits >> q) | (((1 << q) - 1) << rem)) & self._full_valid_mask_bits
+        self._retr_valid_bits = new_bits
+        if new_bits != self._last_mask_bits:
+            mask_buf = self._valid_mask_buf
+            for i in range(self.emb_out_frames):
+                mask_buf[0, i, 0] = 1.0 if ((new_bits >> i) & 1) else 0.0
+            self._last_mask_bits = new_bits
+            if self._gpu_valid_mask is not None:
+                self._gpu_valid_mask.update_inplace(mask_buf)
+        ratio = float(index_ratio)
+        if ratio != self._last_index_ratio:
+            self._index_ratio_buf[0] = ratio
+            self._last_index_ratio = ratio
+            if self._gpu_index_ratio is not None:
+                self._gpu_index_ratio.update_inplace(self._index_ratio_buf)
+
+    def run(self, audio_1d: np.ndarray, pitch_shift: int, index_ratio: float = 0.0) -> np.ndarray:
         if audio_1d.dtype == np.float32 and audio_1d.flags.c_contiguous and audio_1d.shape[0] == self.convert_size:
             audio_2d = audio_1d.reshape(1, self.convert_size)
         else:
             np.copyto(self._audio_buf[0], audio_1d, casting="unsafe")
             audio_2d = self._audio_buf
+
+        if self.has_index:
+            self._prepare_index_step(index_ratio)
 
         slot = self._slot
         io = self._io_bindings[slot]
@@ -1823,6 +2059,14 @@ class BoostFusedRunner:
                     self._cuda_memcpy_d2d(int(pf_prev.data_ptr()), int(pf_next.data_ptr()), int(next_buf.nbytes))
                 else:
                     pf_prev.update_inplace(next_buf)
+            if self._gpu_retr is not None and self._retr_bufs is not None:
+                retr_prev, retr_next = self._gpu_retr
+                retr_nbytes = int(self._retr_bufs[0].nbytes)
+                if self._cuda_memcpy_d2d is not None:
+                    self._cuda_memcpy_d2d(int(retr_prev.data_ptr()), int(retr_next.data_ptr()), retr_nbytes)
+                else:
+                    self._copy_d2h(retr_next, self._retr_bufs[next_slot])
+                    retr_prev.update_inplace(self._retr_bufs[next_slot])
             self._slot = next_slot
             return out_buf
 
@@ -1834,6 +2078,12 @@ class BoostFusedRunner:
             self._pitch_scale_buf[0] = 1.0 if pitch_shift == 0 else float(2.0 ** (pitch_shift / 12.0))
             io.bind_cpu_input("prev_pitchf", self._pitchf_bufs[slot])
             io.bind_cpu_input("pitch_scale", self._pitch_scale_buf)
+        if self._retr_bufs is not None:
+            io.bind_cpu_input("prev_retr_feats", self._retr_bufs[slot])
+            io.bind_cpu_input("retr_valid_mask", self._valid_mask_buf)
+            io.bind_cpu_input("index_ratio", self._index_ratio_buf)
+            for name, cpu_tbl in self._cpu_index_tables.items():
+                io.bind_ortvalue_input(name, cpu_tbl)
 
         self.onnx_session.run_with_iobinding(io)
         io.synchronize_outputs()
@@ -1857,6 +2107,9 @@ def try_build_boost_fused_runner(
     sample_rate: int,
     trim_plan: RvcTrimPlan,
     formant_shift: float,
+    index_path: Path | None = None,
+    index_query_len: int = 0,
+    initial_index_ratio: float = 0.0,
 ) -> BoostFusedRunner | None:
     """Attempt to build and load a monolithic fused Boost session; return `None` to fall back cleanly."""
     if device.provider == "openvino" and device.device_type == "NPU":
@@ -1873,6 +2126,19 @@ def try_build_boost_fused_runner(
     if not is_standard_boostable_rvc_graph(rvc_check, is_f0=is_f0):
         logger.info("Skipping Boost fusion for non-standard RVC graph: %s", rvc_path.name)
         return None
+
+    boost_index: BoostIndexArtifact | None = None
+    index_skip_reason: BoostIndexSkipReason | None = None
+    if index_path is not None:
+        if float(initial_index_ratio) <= 0.0:
+            index_skip_reason = "zero_ratio"
+        elif index_query_len > 0:
+            boost_index, index_skip_reason = resolve_boost_index_for_device(
+                index_path,
+                device=device,
+                emb_channels=emb_channels,
+                cache_dir=BoostOnnxCacheDir,
+            )
 
     ov_cpu = device.is_openvino_cpu()
     apply_ov = device.provider == "openvino" and not ov_cpu
@@ -1897,6 +2163,7 @@ def try_build_boost_fused_runner(
     promote_conv_transpose_2d = ov_cpu or (apply_ov and is_f0 and pitch_estimator_type == "rmvpe")
     apply_fp16 = apply_ov or device.provider in ("cuda", "tensorrt_rtx", "directml", "mlx")
     apply_cpu_embedder_quant = device.provider == "cpu"
+    external_index_inputs = (boost_index is not None) and device.provider in ("cuda", "tensorrt_rtx")
     formant_key = round(float(formant_shift), 4) if (is_f0 and abs(formant_shift) >= 1e-6) else 0.0
     key_payload: dict[str, Any] = {
         "kind": "fused",
@@ -1925,6 +2192,9 @@ def try_build_boost_fused_runner(
         "promote_ct2d": promote_conv_transpose_2d,
         "fp16": apply_fp16,
         "cpu_emb_q8": CPU_EMBEDDER_QUANT_VERSION if apply_cpu_embedder_quant else None,
+        "index_key": boost_index.cache_key if boost_index is not None else None,
+        "index_q": index_query_len if boost_index is not None else 0,
+        "index_ext_in": external_index_inputs,
     }
 
     build_meta: dict[str, int] = {}
@@ -1951,11 +2221,18 @@ def try_build_boost_fused_runner(
             bake_p_len=bake_p_len,
             rewrite_stft=rewrite_stft,
             promote_conv_transpose_2d=promote_conv_transpose_2d,
+            boost_index=boost_index,
+            index_query_len=index_query_len,
+            external_index_inputs=external_index_inputs,
         )
         build_meta["up_frames"] = up_frames
         build_meta["out_samples"] = out_samples
 
-    cache_path = resolve_or_build_cached_onnx(key_payload, _build)
+    cache_path = resolve_or_build_cached_onnx(
+        key_payload,
+        _build,
+        index_bin_name=boost_index.bin_path.name if boost_index is not None else None,
+    )
     upsample_rate = sample_rate // 100 if sample_rate > 0 else 400
     session, providers_list, provider_options = device.create_session(
         cache_path,
@@ -1998,16 +2275,25 @@ def try_build_boost_fused_runner(
             )
         )
     )
-    if "up_frames" in build_meta:
+    if boost_index is not None:
+        retr_in = next(inp for inp in session.get_inputs() if inp.name == "prev_retr_feats")
+        emb_out_frames = int(retr_in.shape[1])
+        up_frames = emb_out_frames * 2
+    elif "up_frames" in build_meta:
         up_frames = build_meta["up_frames"]
+        emb_out_frames = up_frames // 2
     elif is_f0:
         pf_in = next(inp for inp in session.get_inputs() if inp.name == "prev_pitchf")
         up_frames = int(pf_in.shape[1])
+        emb_out_frames = up_frames // 2
     else:
         up_frames = trim_plan.enc_frames
+        emb_out_frames = up_frames // 2
+
+    index_arrays = load_boost_index_arrays(boost_index) if (boost_index is not None and external_index_inputs) else None
 
     logger.info(
-        "Boost fused session ready for %s (providers=%s, enc=%d, flow=%d, dec=%d, up=%d, out=%d)",
+        "Boost fused session ready for %s (providers=%s, enc=%d, flow=%d, dec=%d, up=%d, out=%d, index=%s, skip=%s)",
         rvc_path.name,
         session.get_providers(),
         trim_plan.enc_frames,
@@ -2015,6 +2301,8 @@ def try_build_boost_fused_runner(
         trim_plan.dec_frames,
         up_frames,
         out_samples,
+        boost_index.mode if boost_index is not None else "none",
+        index_skip_reason,
     )
     return BoostFusedRunner(
         session=session,
@@ -2030,6 +2318,12 @@ def try_build_boost_fused_runner(
         fixed_gpu_iobinding=is_trt_rtx,
         bake_p_len=bake_p_len,
         device_index=device.device_index,
+        emb_out_frames=emb_out_frames,
+        emb_channels=emb_channels,
+        has_index=boost_index is not None,
+        index_query_len=index_query_len,
+        index_skip_reason=index_skip_reason,
+        index_arrays=index_arrays,
     )
 
 

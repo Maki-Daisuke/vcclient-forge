@@ -289,7 +289,7 @@ test('stop waits for the active model write', async ({ page }) => {
   expect(state.operations).toEqual(['stop']);
 });
 
-test('disables Index Rate in Boost Mode while keeping stored ratio, and locks Formant Shift only while running', async ({ page }) => {
+test('supports Plan B Index Rate lifecycle in Boost Mode and locks Formant Shift while running', async ({ page }) => {
   const state = await mockEditableModel(page);
   await page.goto('/');
   await openControlSections(page);
@@ -297,24 +297,27 @@ test('disables Index Rate in Boost Mode while keeping stored ratio, and locks Fo
   const boost = page.getByRole('checkbox', { name: 'Boost Mode', exact: true });
   await boost.check();
 
-  // Index Rate is disabled with an explanatory tooltip while preserving the model's saved 63% display.
-  await expect(index(page)).toBeDisabled();
-  const indexGroup = page.getByRole('group', { name: 'Index使用率', exact: true });
-  const indexTooltip = indexGroup.getByRole('tooltip', { includeHidden: true });
-  await expect(indexTooltip).toHaveText('Boost Modeが有効な間はIndex使用率は無効になります。');
+  // While stopped in Boost Mode, both Index Rate and Formant Shift remain editable.
+  await expect(index(page)).toBeEnabled();
   await expect(page.locator('.range-field').filter({ hasText: 'Index使用率' }).locator('output')).toHaveText('63%');
-  await indexGroup.hover();
-  await expect(indexTooltip).toBeVisible();
+  await index(page).press('ArrowRight');
+  await saved(page);
+  expect(state.models.find(model => model.id === 'model_b')!.index_ratio).toBe(0.64);
 
-  // Formant Shift remains editable while stopped in Boost Mode.
   await expect(formant(page)).toBeEnabled();
   await formant(page).press('ArrowRight');
   await saved(page);
   expect(state.models.find(model => model.id === 'model_b')!.formant_shift).toBe(0.1);
 
-  // Start Boost Mode conversion: Formant Shift becomes locked, Pitch remains live-adjustable.
+  // Start Boost Mode with Index Rate > 0%: Index Rate stays live-adjustable, Formant Shift locks.
   await page.getByRole('button', { name: '開始', exact: true }).click();
   await expect(page.getByRole('button', { name: '停止', exact: true })).toBeVisible();
+  await expect(index(page)).toBeEnabled();
+  await expect(page.locator('.boost-index-notice')).toHaveCount(0);
+  await index(page).press('ArrowRight');
+  await saved(page);
+  expect(state.sessionWrites.at(-1)?.index_ratio).toBe(0.65);
+
   await expect(formant(page)).toBeDisabled();
   const formantGroup = page.getByRole('group', { name: 'フォルマント調整', exact: true });
   const formantTooltip = formantGroup.getByRole('tooltip', { includeHidden: true });
@@ -326,5 +329,33 @@ test('disables Index Rate in Boost Mode while keeping stored ratio, and locks Fo
   await pitch(page).press('ArrowRight');
   await saved(page);
   expect(state.sessionWrites.at(-1)?.pitch_shift).toBe(-4);
-  expect(state.models.find(model => model.id === 'model_b')!.index_ratio).toBe(0.63);
+
+  // Stop, set Index Rate to 0%, and start: Index Rate locks with zero_ratio tooltip and no inline notice.
+  await page.getByRole('button', { name: '停止', exact: true }).click();
+  await expect(index(page)).toBeEnabled();
+  await index(page).press('Home');
+  await saved(page);
+  expect(state.models.find(model => model.id === 'model_b')!.index_ratio).toBe(0);
+  await page.getByRole('button', { name: '開始', exact: true }).click();
+  await expect(page.getByRole('button', { name: '停止', exact: true })).toBeVisible();
+  await expect(index(page)).toBeDisabled();
+  await expect(page.locator('.boost-index-notice')).toHaveCount(0);
+  const indexGroup = page.getByRole('group', { name: 'Index使用率', exact: true });
+  const indexTooltip = indexGroup.getByRole('tooltip', { includeHidden: true });
+  await expect(indexTooltip).toHaveText('Boost ModeでIndexを使うには、停止してIndex使用率を0%より大きくしてから開始してください。');
+  await indexGroup.hover();
+  await expect(indexTooltip).toBeVisible();
+
+  // Stop, simulate an oversized index, set Index Rate > 0%, and start: disabled with inline status notice.
+  await page.getByRole('button', { name: '停止', exact: true }).click();
+  await index(page).press('End');
+  await saved(page);
+  state.boostIndexDisabledReason = 'too_large';
+  await page.getByRole('button', { name: '開始', exact: true }).click();
+  await expect(page.getByRole('button', { name: '停止', exact: true })).toBeVisible();
+  await expect(index(page)).toBeDisabled();
+  const notice = page.locator('.boost-index-notice');
+  await expect(notice).toBeVisible();
+  await expect(notice).toHaveAttribute('role', 'status');
+  await expect(notice).toHaveText('このIndexはBoost Modeのメモリ上限を超えているため無効化されました。Indexを使うにはStandard Modeに切り替えてください。');
 });

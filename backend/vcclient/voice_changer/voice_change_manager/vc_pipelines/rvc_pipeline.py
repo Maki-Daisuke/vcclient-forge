@@ -13,6 +13,7 @@ import samplerate as sr
 
 from vcclient.device import (
     BoostFusedRunner,
+    BoostIndexSkipReason,
     DeviceConfig,
     RvcTrimPlan,
     calculate_rvc_trim_plan,
@@ -144,6 +145,8 @@ class RVCPipeline(VCPipeline):
     _formant_coarse_buf: np.ndarray | None = None
     _formant_mel_scratch: np.ndarray | None = None
     boost_mode: bool = False
+    boost_index_active: bool = False
+    boost_index_skip_reason: BoostIndexSkipReason | None = None
     _fixed_formant_shift: float = 0.0
     _boost_fused_runner: BoostFusedRunner | None = None
     _boost_embedder_path: Path | None = None
@@ -265,16 +268,28 @@ class RVCPipeline(VCPipeline):
         )
 
         self._boost_fused_runner = None
+        self.boost_index_active = False
+        self.boost_index_skip_reason = None
         self._boost_embedder_path = get_module_filepath(_EMBEDDER_MODULE_FILES[resolved.embedder])
         self._boost_pitch_path = self._resolve_pitch_module_path(slot_info.pitch_estimator) if slot_info.is_f0 else None
         layer, _ = get_channel_layer_config(emb_channels)
         embedder_output_name = "units9" if layer == 9 else "unit12"
+        index_path: Path | None = None
+        if slot_info.index_file is not None:
+            index_path = (
+                slot_info.index_file
+                if slot_info.index_file.is_absolute()
+                else ModelDir / str(slot_info.slot_index) / slot_info.index_file
+            )
 
         if self.boost_mode:
             resolved_extra = self._resolve_extra_frame_sec()
             chunk_sec = self.get_chunk_sec()
             convert_size = self._calculate_convert_size(chunk_sec, resolved_extra)
-            hop_frames = max(0, round(int(round(chunk_sec * self.get_input_sample_rate())) / self.processing_window))
+            chunk_samples = int(round(chunk_sec * self.get_input_sample_rate()))
+            hop_frames = max(0, round(chunk_samples / self.processing_window))
+            index_query_len = max(0, round(chunk_samples / EMBEDDER_HOP_SAMPLES))
+            initial_index_ratio = float(snap.index_ratio if snap is not None else slot_info.index_ratio)
             try:
                 self._boost_fused_runner = try_build_boost_fused_runner(
                     device=self.device,
@@ -291,6 +306,9 @@ class RVCPipeline(VCPipeline):
                     sample_rate=self.get_output_sample_rate(),
                     trim_plan=trim_plan,
                     formant_shift=self._fixed_formant_shift,
+                    index_path=index_path,
+                    index_query_len=index_query_len,
+                    initial_index_ratio=initial_index_ratio,
                 )
             except Exception as exc:
                 logger.warning(
@@ -300,6 +318,9 @@ class RVCPipeline(VCPipeline):
                     exc_info=True,
                 )
                 self._boost_fused_runner = None
+            if self._boost_fused_runner is not None:
+                self.boost_index_active = self._boost_fused_runner.has_index
+                self.boost_index_skip_reason = self._boost_fused_runner.index_skip_reason
 
         if self._boost_fused_runner is None:
             if self.device.is_openvino_cpu():
@@ -330,14 +351,9 @@ class RVCPipeline(VCPipeline):
                 ),
             )
 
-        if self.boost_mode:
+        if self._boost_fused_runner is not None:
             self.index_data = None
-        elif slot_info.index_file is not None:
-            index_path = (
-                slot_info.index_file
-                if slot_info.index_file.is_absolute()
-                else ModelDir / str(slot_info.slot_index) / slot_info.index_file
-            )
+        elif index_path is not None:
             self.index_data = self._load_index(index_path)
         else:
             self.index_data = None
@@ -1030,7 +1046,7 @@ class RVCPipeline(VCPipeline):
             extra_frame_sec = float(snap.extra_frame_sec)
             noise_gate = float(snap.noise_gate)
             pitch_shift = int(snap.pitch_shift)
-            index_ratio = 0.0 if self.boost_mode else float(snap.index_ratio)
+            raw_index_ratio = float(snap.index_ratio)
             formant_shift = self._fixed_formant_shift if self.boost_mode else float(snap.formant_shift)
             is_f0 = bool(self._slot_info.is_f0)
         else:
@@ -1039,9 +1055,13 @@ class RVCPipeline(VCPipeline):
             extra_frame_sec = conf.extra_frame_sec
             noise_gate = conf.noise_gate
             pitch_shift = slot_info.pitch_shift
-            index_ratio = 0.0 if self.boost_mode else slot_info.index_ratio
+            raw_index_ratio = float(slot_info.index_ratio)
             formant_shift = self._fixed_formant_shift if self.boost_mode else float(slot_info.formant_shift)
             is_f0 = slot_info.is_f0
+        if self._boost_fused_runner is not None:
+            index_ratio = raw_index_ratio if self.boost_index_active else 0.0
+        else:
+            index_ratio = raw_index_ratio
         crossfacde_overlap_sec = real_crossfade_sec
         index_data = self.index_data
 
@@ -1068,7 +1088,7 @@ class RVCPipeline(VCPipeline):
                 noise_gate - 5.0,
             )
             if self._boost_fused_runner is not None:
-                self._boost_fused_runner.advance_pitch_history_silence(hop_frames)
+                self._boost_fused_runner.advance_silence(hop_frames, query_len)
                 self.pitchf_buffer = self._boost_fused_runner.pitchf_buffer
             else:
                 self._advance_pitch_history_silence(hop_frames)
@@ -1083,7 +1103,9 @@ class RVCPipeline(VCPipeline):
         alpha = 2.0 ** (formant_shift / 12.0) if apply_formant_shift else 1.0
 
         if self._boost_fused_runner is not None:
-            converted = extract_onnx_audio_output(self._boost_fused_runner.run(audio, pitch_shift))
+            converted = extract_onnx_audio_output(
+                self._boost_fused_runner.run(audio, pitch_shift, index_ratio=index_ratio)
+            )
             self.pitchf_buffer = self._boost_fused_runner.pitchf_buffer
         else:
             pitch_task = None

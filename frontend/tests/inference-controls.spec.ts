@@ -184,7 +184,7 @@ test('stages Boost Mode while stopped, locks it while running, and applies it on
 
   const group = heading.getByRole('group', { name: 'Boost Mode', exact: true });
   const tooltip = group.getByRole('tooltip', { includeHidden: true });
-  await expect(tooltip).toHaveText('推論ステージを統合して変換時間を短縮します。有効時はIndex使用率が使えず、変換中のフォルマント変更ができなくなります。');
+  await expect(tooltip).toHaveText('推論ステージを統合して変換時間を短縮します。');
   await boost.hover();
   await expect(tooltip).toBeVisible();
 
@@ -237,14 +237,14 @@ test('gates Boost Mode on macOS F0 models to FCPE while allowing FCPE and noF0 m
   const indexSlider = page.getByRole('slider', { name: 'Index使用率', exact: true });
   await expect(page.getByRole('combobox', { name: '優先デバイス' })).toHaveValue('1');
 
-  // 1. model_a (F0 + FCPE): Boost Mode is enabled and disables Index Rate when checked.
+  // 1. model_a (F0 + FCPE): Boost Mode is enabled and keeps Index Rate editable while stopped.
   await expect(boost).toBeEnabled();
   await expect(boost).not.toBeChecked();
   await boost.check();
   await expect(boost).toBeChecked();
-  await expect(indexSlider).toBeDisabled();
+  await expect(indexSlider).toBeEnabled();
 
-  // 2. Switching model_a to RMVPE unchecks & disables Boost Mode with tooltip and re-enables Index Rate.
+  // 2. Switching model_a to RMVPE unchecks & disables Boost Mode with tooltip while Index Rate stays enabled.
   await page.getByRole('radio', { name: 'RMVPE' }).check();
   await expect(boost).toBeDisabled();
   await expect(boost).not.toBeChecked();

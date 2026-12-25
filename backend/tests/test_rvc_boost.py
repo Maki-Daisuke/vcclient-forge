@@ -190,7 +190,7 @@ def test_boost_fused_matches_standard_pipeline_without_index(
             boost_mode=True,
             noise_gate=-40.0,
             pitch_shift=0,
-            index_ratio=0.75,  # Boost Mode must ignore index_ratio
+            index_ratio=0.0,  # Plan B: starting at 0% builds an index-free Boost graph
             formant_shift=formant_shift,
             pitch_estimator=pitch_estimator,  # type: ignore[arg-type]
         )
@@ -201,6 +201,8 @@ def test_boost_fused_matches_standard_pipeline_without_index(
 
     assert boost_pipe.boost_mode is True
     assert boost_pipe.index_data is None
+    assert boost_pipe.boost_index_active is False
+    assert boost_pipe.boost_index_skip_reason == "zero_ratio"
     assert boost_pipe._boost_fused_runner is not None
     assert not hasattr(boost_pipe, "embedder")
     assert not hasattr(boost_pipe, "rvc")
@@ -219,8 +221,8 @@ def test_boost_fused_matches_standard_pipeline_without_index(
             std_snap[0] = std_snap[0].model_copy(update={"pitch_shift": 5})
             boost_snap[0] = boost_snap[0].model_copy(update={"pitch_shift": 5})
         if idx == 5:
-            # Verify live formant_shift mutation on snapshot is ignored by Boost pipeline.
-            boost_snap[0] = boost_snap[0].model_copy(update={"formant_shift": -2.5})
+            # Verify live formant_shift / locked index_ratio mutation on snapshot is ignored by zero-ratio Boost pipeline.
+            boost_snap[0] = boost_snap[0].model_copy(update={"formant_shift": -2.5, "index_ratio": 0.75})
         std_out = std_pipe.run(ch, real_crossfade_sec=min(0.03, chunk_sec))
         boost_out = boost_pipe.run(ch, real_crossfade_sec=min(0.03, chunk_sec))
         assert boost_out.shape == std_out.shape
@@ -292,7 +294,9 @@ def test_boost_mode_gracefully_falls_back_for_applio_rate_graph(
     )
     pipe = RVCPipeline(slot, device=0, extra_frame_sec=0.40, snapshot_getter=lambda: snap)
     assert pipe._boost_fused_runner is None
-    assert pipe.index_data is None
+    assert pipe.index_data is not None
+    assert pipe.boost_index_active is False
+    assert pipe.boost_index_skip_reason is None
     assert pipe.trim_plan.dec_frames == 14
     out = pipe.run(np.full(1280, 0.2, dtype=np.float32), real_crossfade_sec=0.03)
     assert np.all(np.isfinite(out))
@@ -2149,3 +2153,483 @@ def test_try_build_boost_fused_runner_cpu_uses_shared_quint8_embedder_cache(
     )[0]
     assert np.all(np.isfinite(q_out))
     np.testing.assert_allclose(q_out, ref_out, atol=5e-2, rtol=5e-2)
+
+
+def _make_ivf_index(path: Path, dim: int, ntotal: int = 128, nlist: int = 8, *, nprobe: int = 1) -> Path:
+    rng = np.random.default_rng(123)
+    vecs = rng.normal(0.0, 0.5, (ntotal, dim)).astype(np.float32)
+    quantizer = faiss.IndexFlatL2(dim)
+    index = faiss.IndexIVFFlat(quantizer, dim, nlist, faiss.METRIC_L2)
+    index.train(vecs)
+    index.add(vecs)
+    index.nprobe = nprobe
+    path.write_bytes(bytes(faiss.serialize_index(index)))
+    return path
+
+
+def test_boost_index_budget_calculation(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vcclient.device import boost_index as bi
+
+    gib = 1024 * 1024 * 1024
+    mib = 1024 * 1024
+    monkeypatch.setattr(bi, "_get_system_ram_bytes", lambda: 16 * gib)
+
+    rtx_4gb = DeviceConfig(
+        id=1, canonical_id="cuda:0", provider="cuda", device_type="GPU", name="RTX 3050", adapter_ram=4 * gib
+    )
+    rtx_24gb = DeviceConfig(
+        id=2, canonical_id="cuda:1", provider="cuda", device_type="GPU", name="RTX 4090", adapter_ram=24 * gib
+    )
+    tiny_gpu = DeviceConfig(
+        id=3, canonical_id="cuda:2", provider="cuda", device_type="GPU", name="Tiny GPU", adapter_ram=64 * mib
+    )
+    igpu = DeviceConfig(
+        id=4,
+        canonical_id="dml:0",
+        provider="directml",
+        device_type="GPU",
+        name="Arc iGPU",
+        adapter_ram=128 * mib,
+        metadata={"discrete": False},
+    )
+    cpu_dev = DeviceConfig(id=0, canonical_id="cpu", provider="cpu", device_type="CPU", name="CPU", adapter_ram=0)
+    mlx_dev = DeviceConfig(
+        id=5, canonical_id="mlx:0", provider="mlx", device_type="GPU", name="Apple M2", adapter_ram=0
+    )
+
+    assert bi.compute_boost_index_budget_bytes(rtx_4gb) == int(4 * gib * 0.10)
+    assert bi.compute_boost_index_budget_bytes(rtx_24gb) == 512 * mib
+    assert bi.compute_boost_index_budget_bytes(tiny_gpu) == 16 * mib
+    assert bi.compute_boost_index_budget_bytes(igpu) == 512 * mib  # 5% of 16 GiB = 819 MiB -> capped at 512 MiB
+    assert bi.compute_boost_index_budget_bytes(cpu_dev) == 512 * mib
+    assert bi.compute_boost_index_budget_bytes(mlx_dev) == 512 * mib
+
+    monkeypatch.setattr(bi, "_get_system_ram_bytes", lambda: 4 * gib)
+    assert bi.compute_boost_index_budget_bytes(cpu_dev) == int(4 * gib * 0.05)
+
+
+def test_resolve_boost_index_for_device_modes_and_rejections(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vcclient.device import boost_index as bi
+
+    cache_dir = tmp_path / "idx_cache"
+    cpu_dev = DeviceConfig(id=0, canonical_id="cpu", provider="cpu", device_type="CPU", name="CPU")
+
+    ivf_path = _make_ivf_index(tmp_path / "valid_ivf.index", dim=256, ntotal=96, nlist=6, nprobe=1)
+    art, reason = bi.resolve_boost_index_for_device(ivf_path, device=cpu_dev, emb_channels=256, cache_dir=cache_dir)
+    assert reason is None and art is not None
+    assert art.mode == "ivf" and art.ntotal == 96 and art.nlist == 6 and art.bin_path.is_file()
+
+    # Second call reuses the cached SQ8 artifact without invoking FAISS reader.
+    def _fail_read(_path: Path) -> object:
+        raise AssertionError("FAISS index should not be re-read on SQ8 cache hit")
+
+    monkeypatch.setattr(bi, "_read_faiss_index", _fail_read)
+    art2, reason2 = bi.resolve_boost_index_for_device(ivf_path, device=cpu_dev, emb_channels=256, cache_dir=cache_dir)
+    assert reason2 is None and art2 is not None and art2.bin_path == art.bin_path
+    arrays = bi.load_boost_index_arrays(art2)
+    assert arrays["__idx_V"].dtype == np.int8
+    assert arrays["__idx_V"].shape == (97, 256)
+    assert arrays["__idx_CT16"].dtype == np.float16
+    assert arrays["__idx_c_ids"].dtype == np.int32
+    monkeypatch.undo()
+
+    # Valid Flat index.
+    flat_path = _make_dummy_index(tmp_path / "valid_flat.index", dim=256)
+    flat_art, flat_reason = bi.resolve_boost_index_for_device(
+        flat_path, device=cpu_dev, emb_channels=256, cache_dir=cache_dir
+    )
+    assert flat_reason is None and flat_art is not None and flat_art.mode == "flat"
+
+    # Rejections: nprobe > 1, dimension mismatch, inner product metric, non-IVFFlat/Flat (IVFPQ).
+    nprobe4_path = _make_ivf_index(tmp_path / "nprobe4.index", dim=256, ntotal=64, nlist=4, nprobe=4)
+    assert bi.resolve_boost_index_for_device(nprobe4_path, device=cpu_dev, emb_channels=256, cache_dir=cache_dir) == (
+        None,
+        "unsupported",
+    )
+    assert bi.resolve_boost_index_for_device(ivf_path, device=cpu_dev, emb_channels=768, cache_dir=cache_dir) == (
+        None,
+        "unsupported",
+    )
+
+    ip_index = faiss.IndexFlatIP(256)
+    ip_index.add(np.ones((8, 256), dtype=np.float32))
+    ip_path = tmp_path / "ip.index"
+    ip_path.write_bytes(bytes(faiss.serialize_index(ip_index)))
+    assert bi.resolve_boost_index_for_device(ip_path, device=cpu_dev, emb_channels=256, cache_dir=cache_dir) == (
+        None,
+        "unsupported",
+    )
+
+    pq_quantizer = faiss.IndexFlatL2(256)
+    pq_index = faiss.IndexIVFPQ(pq_quantizer, 256, 4, 8, 8)
+    pq_vecs = np.random.default_rng(7).normal(0.0, 1.0, (256, 256)).astype(np.float32)
+    pq_index.train(pq_vecs)
+    pq_index.add(pq_vecs)
+    pq_path = tmp_path / "ivfpq.index"
+    pq_path.write_bytes(bytes(faiss.serialize_index(pq_index)))
+    assert bi.resolve_boost_index_for_device(pq_path, device=cpu_dev, emb_channels=256, cache_dir=cache_dir) == (
+        None,
+        "unsupported",
+    )
+
+    # Rejections: oversized budget and cluster skew limit.
+    monkeypatch.setattr(bi, "compute_boost_index_budget_bytes", lambda _dev: 1024)
+    assert bi.resolve_boost_index_for_device(ivf_path, device=cpu_dev, emb_channels=256, cache_dir=cache_dir) == (
+        None,
+        "too_large",
+    )
+    monkeypatch.undo()
+
+    monkeypatch.setattr(bi, "BOOST_INDEX_MAX_CLUSTER_LEN", 4)
+    skewed_path = _make_ivf_index(tmp_path / "skewed.index", dim=256, ntotal=64, nlist=2, nprobe=1)
+    assert bi.resolve_boost_index_for_device(skewed_path, device=cpu_dev, emb_channels=256, cache_dir=cache_dir) == (
+        None,
+        "too_large",
+    )
+
+
+@pytest.mark.parametrize(
+    ("index_kind", "is_f0", "emb_channels", "formant_shift"),
+    [
+        ("ivf", True, 768, 0.0),
+        ("ivf", False, 256, 0.0),
+        ("flat", True, 768, 0.0),
+        ("ivf", True, 768, 1.2),
+    ],
+    ids=["ivf_f0_768", "ivf_nof0_256", "flat_f0_768", "ivf_f0_768_formant"],
+)
+def test_boost_fused_in_graph_index_parity_live_ratio_and_silence(
+    synthetic_rvc_modules: MinimalRvcOnnxModels,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    index_kind: str,
+    is_f0: bool,
+    emb_channels: int,
+    formant_shift: float,
+) -> None:
+    monkeypatch.setattr(rvc_boost, "BoostOnnxCacheDir", tmp_path / "boost_cache")
+
+    model_path = _build_structured_rvc_for_boost(
+        tmp_path / f"rvc_idx_{index_kind}_{'f0' if is_f0 else 'nof0'}_{emb_channels}.onnx",
+        is_f0=is_f0,
+        emb_channels=emb_channels,
+    )
+    if index_kind == "ivf":
+        index_path = _make_ivf_index(tmp_path / f"ivf_{emb_channels}.index", emb_channels, ntotal=96, nlist=6)
+    else:
+        rng_i = np.random.default_rng(77)
+        flat_idx = faiss.IndexFlatL2(emb_channels)
+        flat_idx.add(rng_i.normal(0.0, 0.5, (24, emb_channels)).astype(np.float32))
+        index_path = tmp_path / f"flat_{emb_channels}.index"
+        index_path.write_bytes(bytes(faiss.serialize_index(flat_idx)))
+
+    chunk_sec = 0.08
+    extra_sec = 0.40
+    slot = RVCSlotInfo(
+        slot_index=0,
+        model_id="boost_idx_eq",
+        voice_changer_type="RVC",
+        inferencer_type="onnxRVC" if is_f0 else "onnxRVCNono",
+        model_file=model_path,
+        index_file=index_path,
+        is_f0=is_f0,
+        sample_rate=40000,
+        emb_channels=emb_channels,
+        chunk_sec=chunk_sec,
+        pitch_estimator="rmvpe",
+        index_ratio=0.75,
+        formant_shift=formant_shift,
+    )
+    std_snap = [
+        SessionSnapshot(
+            model_id="boost_idx_eq",
+            chunk_sec=chunk_sec,
+            extra_frame_sec=extra_sec,
+            boost_mode=False,
+            noise_gate=-40.0,
+            pitch_shift=0,
+            index_ratio=0.75,
+            formant_shift=formant_shift,
+            pitch_estimator="rmvpe",
+        )
+    ]
+    boost_snap = [std_snap[0].model_copy(update={"boost_mode": True})]
+
+    std_pipe = RVCPipeline(slot, device=0, extra_frame_sec=extra_sec, snapshot_getter=lambda: std_snap[0])
+    boost_pipe = RVCPipeline(slot, device=0, extra_frame_sec=extra_sec, snapshot_getter=lambda: boost_snap[0])
+
+    assert boost_pipe._boost_fused_runner is not None
+    assert boost_pipe.boost_index_active is True
+    assert boost_pipe.boost_index_skip_reason is None
+    assert boost_pipe.index_data is None
+
+    chunk_samples = int(round(chunk_sec * 16000))
+    rng = np.random.default_rng(101)
+    speech_a = [rng.uniform(0.05, 0.35, chunk_samples).astype(np.float32) for _ in range(6)]
+    silence = [np.zeros(chunk_samples, dtype=np.float32) for _ in range(3)]
+    speech_b = [rng.uniform(0.05, 0.35, chunk_samples).astype(np.float32) for _ in range(4)]
+
+    # Live ratio changes (0.75 -> 0.30 -> 0.0 -> 0.80), gated silence, and recovery.
+    ratio_schedule = {2: 0.30, 4: 0.0, 9: 0.80}
+    for step, ch in enumerate(speech_a + silence + speech_b):
+        if step in ratio_schedule:
+            r = ratio_schedule[step]
+            std_snap[0] = std_snap[0].model_copy(update={"index_ratio": r})
+            boost_snap[0] = boost_snap[0].model_copy(update={"index_ratio": r})
+        std_out = std_pipe.run(ch, real_crossfade_sec=0.03)
+        boost_out = boost_pipe.run(ch, real_crossfade_sec=0.03)
+        assert boost_out.shape == std_out.shape
+        assert np.all(np.isfinite(boost_out))
+        if step == 4:
+            # Live index_ratio=0.0 must match unindexed output tightly.
+            np.testing.assert_allclose(boost_out, std_out, atol=3e-4, rtol=2e-4)
+        elif step < 4 or step >= 10:
+            # Active SQ8 retrieval matches FP32 FAISS within quantization tolerance.
+            np.testing.assert_allclose(boost_out, std_out, atol=2e-2, rtol=2e-2)
+
+    # Reset clears rolling retrieval history cleanly.
+    std_pipe.reset_buffers()
+    boost_pipe.reset_buffers()
+    std_snap[0] = std_snap[0].model_copy(update={"index_ratio": 0.6})
+    boost_snap[0] = boost_snap[0].model_copy(update={"index_ratio": 0.6})
+    fresh_chunk = rng.uniform(0.05, 0.35, chunk_samples).astype(np.float32)
+    np.testing.assert_allclose(
+        boost_pipe.run(fresh_chunk, real_crossfade_sec=0.03),
+        std_pipe.run(fresh_chunk, real_crossfade_sec=0.03),
+        atol=2e-2,
+        rtol=2e-2,
+    )
+
+
+def test_boost_fused_oversized_index_skips_cleanly_in_pipeline(
+    synthetic_rvc_modules: MinimalRvcOnnxModels,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vcclient.device import boost_index as bi
+
+    monkeypatch.setattr(rvc_boost, "BoostOnnxCacheDir", tmp_path / "boost_cache")
+    monkeypatch.setattr(bi, "compute_boost_index_budget_bytes", lambda _dev: 1024)
+
+    model_path = _build_structured_rvc_for_boost(tmp_path / "rvc_bigidx.onnx", is_f0=True, emb_channels=768)
+    index_path = _make_ivf_index(tmp_path / "big.index", dim=768, ntotal=96, nlist=6)
+    slot = RVCSlotInfo(
+        slot_index=0,
+        model_id="big_idx",
+        voice_changer_type="RVC",
+        inferencer_type="onnxRVC",
+        model_file=model_path,
+        index_file=index_path,
+        is_f0=True,
+        sample_rate=40000,
+        emb_channels=768,
+        chunk_sec=0.08,
+        pitch_estimator="rmvpe",
+        index_ratio=0.7,
+        formant_shift=0.0,
+    )
+    snap = SessionSnapshot(
+        model_id="big_idx",
+        chunk_sec=0.08,
+        extra_frame_sec=0.40,
+        boost_mode=True,
+        index_ratio=0.7,
+        formant_shift=0.0,
+    )
+    pipe = RVCPipeline(slot, device=0, extra_frame_sec=0.40, snapshot_getter=lambda: snap)
+    assert pipe._boost_fused_runner is not None
+    assert pipe.boost_index_active is False
+    assert pipe.boost_index_skip_reason == "too_large"
+    assert pipe.index_data is None
+    out = pipe.run(np.full(1280, 0.2, dtype=np.float32), real_crossfade_sec=0.03)
+    assert np.all(np.isfinite(out))
+
+
+def test_boost_cache_lru_protects_referenced_sq8_bin(tmp_path: Path) -> None:
+    cache_dir = tmp_path / "lru_idx_cache"
+    cache_dir.mkdir(parents=True)
+
+    def _make_bin(name: str, mtime: int) -> Path:
+        b = cache_dir / name
+        m = b.with_suffix(".meta.json")
+        b.write_bytes(b"0" * 64)
+        m.write_text("{}", encoding="utf-8")
+        os.utime(b, ns=(mtime, mtime))
+        os.utime(m, ns=(mtime, mtime))
+        return b
+
+    def _make_onnx(name: str, mtime: int, bin_ref: str | None) -> Path:
+        p = cache_dir / name
+        p.write_bytes(b"onnx")
+        os.utime(p, ns=(mtime, mtime))
+        if bin_ref is not None:
+            p.with_suffix(".idxref").write_text(bin_ref, encoding="utf-8")
+        return p
+
+    bin_a = _make_bin("index_sq8_aaa.bin", 100)
+    bin_b = _make_bin("index_sq8_bbb.bin", 200)
+    bin_c = _make_bin("index_sq8_ccc.bin", 300)
+    _make_onnx("fused_old.onnx", 100, "index_sq8_bbb.bin")
+    _make_onnx("fused_keep1.onnx", 200, "index_sq8_aaa.bin")
+    _make_onnx("fused_keep2.onnx", 300, "index_sq8_ccc.bin")
+
+    # Evicting fused_old leaves fused_keep1 (referencing oldest bin_a) and fused_keep2 (bin_c).
+    # bin_a MUST stay protected while unreferenced bin_b is evicted!
+    rvc_boost._evict_boost_cache_lru(cache_dir, max_entries=2)
+    assert bin_a.is_file()
+    assert bin_c.is_file()
+    assert not bin_b.exists()
+    assert not bin_b.with_suffix(".meta.json").exists()
+
+
+def test_boost_fused_runner_gpu_index_iobinding_cuda_graph_and_fixed_gpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ctypes
+    from unittest.mock import MagicMock
+
+    from vcclient.device.providers import cuda as cuda_mod
+
+    class _FakeGpuValue:
+        def __init__(self, arr: np.ndarray, ptr: int) -> None:
+            self.arr = arr.copy()
+            self._ptr = ptr
+            self.update_count = 0
+
+        def update_inplace(self, arr: np.ndarray) -> None:
+            np.copyto(self.arr, arr)
+            self.update_count += 1
+
+        def data_ptr(self) -> int:
+            return self._ptr
+
+        def numpy(self) -> np.ndarray:
+            return self.arr.copy()
+
+    created: list[_FakeGpuValue] = []
+    next_ptr = [1000]
+
+    def _fake_alloc(shape: list[int], dtype: type, device_type: str, device_id: int) -> _FakeGpuValue:
+        assert device_type == "cuda" and device_id == 0
+        val = _FakeGpuValue(np.zeros(shape, dtype=dtype), next_ptr[0])
+        next_ptr[0] += 100
+        created.append(val)
+        return val
+
+    def _fake_from_numpy(arr: np.ndarray, device_type: str = "cpu", device_id: int = 0) -> _FakeGpuValue:
+        assert device_type == "cuda" and device_id == 0
+        val = _FakeGpuValue(arr, next_ptr[0])
+        next_ptr[0] += 100
+        created.append(val)
+        return val
+
+    d2d_calls: list[tuple[int, int, int]] = []
+
+    def _fake_d2h(dst: int, src: int, nbytes: int) -> None:
+        src_ov = next(ov for ov in created if ov.data_ptr() == src)
+        ctypes.memmove(dst, src_ov.arr.ctypes.data, nbytes)
+
+    def _fake_d2d(dst: int, src: int, nbytes: int) -> None:
+        d2d_calls.append((dst, src, nbytes))
+        src_ov = next(ov for ov in created if ov.data_ptr() == src)
+        dst_ov = next(ov for ov in created if ov.data_ptr() == dst)
+        np.copyto(dst_ov.arr, src_ov.arr)
+
+    monkeypatch.setattr(ort.OrtValue, "ortvalue_from_shape_and_type", staticmethod(_fake_alloc))
+    monkeypatch.setattr(ort.OrtValue, "ortvalue_from_numpy", staticmethod(_fake_from_numpy))
+    monkeypatch.setattr(cuda_mod, "get_cudart_memcpy_d2h", lambda: _fake_d2h)
+    monkeypatch.setattr(cuda_mod, "get_cudart_memcpy_d2d", lambda: _fake_d2d)
+
+    tables = {"__idx_V": np.ones((5, 4), dtype=np.int8), "__idx_vscale": np.ones((4,), dtype=np.float32)}
+
+    # 1. CUDA Graph mode with noF0 + index: must create dual gpu_graph_id ("0", "1") ping-pong bindings.
+    cg_bindings: list[dict[str, _FakeGpuValue]] = []
+
+    def _make_io() -> MagicMock:
+        rec: dict[str, _FakeGpuValue] = {}
+        cg_bindings.append(rec)
+        io = MagicMock()
+        io.bind_ortvalue_input.side_effect = lambda name, ov: rec.__setitem__(f"in:{name}", ov)
+        io.bind_ortvalue_output.side_effect = lambda name, ov: rec.__setitem__(f"out:{name}", ov)
+        return io
+
+    cg_session = MagicMock()
+    cg_session.io_binding.side_effect = _make_io
+    cg_runner = rvc_boost.BoostFusedRunner(
+        session=cg_session,
+        providers_list=["CUDAExecutionProvider"],
+        provider_options=[{}],
+        cache_path=Path("dummy.onnx"),
+        convert_size=64,
+        enc_frames=8,
+        up_frames=8,
+        out_samples=16,
+        is_f0=False,
+        cuda_graph_enabled=True,
+        emb_out_frames=4,
+        emb_channels=4,
+        has_index=True,
+        index_query_len=2,
+        index_arrays=tables,
+    )
+    assert len(cg_bindings) == 2
+    assert cg_bindings[0]["in:prev_retr_feats"] is cg_bindings[1]["out:next_retr_feats"]
+    assert cg_bindings[1]["in:prev_retr_feats"] is cg_bindings[0]["out:next_retr_feats"]
+    assert "__idx_V" in cg_runner._gpu_index_tables
+
+    # Run 4 chunks with constant ratio: mask saturates on step 2, so step 3 & 4 do 0 mask/ratio H2D uploads.
+    audio = np.zeros(64, dtype=np.float32)
+    assert cg_runner._gpu_valid_mask is not None and cg_runner._gpu_index_ratio is not None
+    cg_runner.run(audio, 0, index_ratio=0.5)
+    cg_runner.run(audio, 0, index_ratio=0.5)
+    mask_uploads_at_2 = cg_runner._gpu_valid_mask.update_count
+    ratio_uploads_at_2 = cg_runner._gpu_index_ratio.update_count
+    cg_runner.run(audio, 0, index_ratio=0.5)
+    cg_runner.run(audio, 0, index_ratio=0.5)
+    assert cg_runner._gpu_valid_mask.update_count == mask_uploads_at_2
+    assert cg_runner._gpu_index_ratio.update_count == ratio_uploads_at_2
+
+    # 2. Fixed GPU IOBinding (TRT-RTX) with F0 + index: verifies D2D retr copy and advance_silence sync.
+    trt_bindings: list[dict[str, _FakeGpuValue]] = []
+
+    def _make_trt_io() -> MagicMock:
+        rec: dict[str, _FakeGpuValue] = {}
+        trt_bindings.append(rec)
+        io = MagicMock()
+        io.bind_ortvalue_input.side_effect = lambda name, ov: rec.__setitem__(f"in:{name}", ov)
+        io.bind_ortvalue_output.side_effect = lambda name, ov: rec.__setitem__(f"out:{name}", ov)
+        return io
+
+    trt_session = MagicMock()
+    trt_session.io_binding.side_effect = _make_trt_io
+    trt_runner = rvc_boost.BoostFusedRunner(
+        session=trt_session,
+        providers_list=["NvTensorRTRTXExecutionProvider"],
+        provider_options=[{}],
+        cache_path=Path("dummy_trt.onnx"),
+        convert_size=64,
+        enc_frames=8,
+        up_frames=8,
+        out_samples=16,
+        is_f0=True,
+        fixed_gpu_iobinding=True,
+        emb_out_frames=4,
+        emb_channels=4,
+        has_index=True,
+        index_query_len=2,
+        index_arrays=tables,
+    )
+    assert trt_runner._fixed_gpu_iobinding is True
+    assert trt_runner._gpu_retr is not None
+    trt_runner._gpu_retr[1].arr[:] = np.arange(16, dtype=np.float32).reshape(1, 4, 4)
+    d2d_calls.clear()
+    trt_runner.run(audio, 0, index_ratio=0.6)
+    assert len(d2d_calls) == 2  # pitchf D2D + retr_feats D2D
+    np.testing.assert_array_equal(trt_runner._gpu_retr[0].arr, trt_runner._gpu_retr[1].arr)
+    trt_runner.advance_silence(hop_frames=2, query_len=2)
+    assert trt_runner._retr_valid_bits == 0b0011
+    np.testing.assert_array_equal(trt_runner._gpu_retr[0].arr[0, :2], trt_runner._gpu_retr[1].arr[0, 2:])
+    np.testing.assert_array_equal(trt_runner._gpu_retr[0].arr[0, 2:], 0.0)

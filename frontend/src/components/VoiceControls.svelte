@@ -7,8 +7,22 @@
   const session = useSession();
   const modelSettings = $derived(session.modelSettings);
   const boostMode = $derived(modelSettings?.boostMode === true);
-  const indexReason = $derived(modelSettings && !modelSettings.hasIndex ? 'forge.index_unavailable'
-    : modelSettings && boostMode ? 'forge.index_boost_disabled' : null);
+  const indexLocked = $derived(session.indexRatioLockedInBoost);
+  const indexDisabledReason = $derived(session.boostIndexDisabledReason);
+  const indexReason = $derived(
+    modelSettings && !modelSettings.hasIndex
+      ? 'forge.index_unavailable'
+      : modelSettings && indexLocked
+        ? indexDisabledReason === 'too_large'
+          ? 'forge.index_boost_too_large'
+          : indexDisabledReason === 'unsupported'
+            ? 'forge.index_boost_unsupported'
+            : 'forge.index_boost_zero_locked'
+        : null,
+  );
+  const showIndexNotice = $derived(
+    session.active === true && (indexDisabledReason === 'too_large' || indexDisabledReason === 'unsupported'),
+  );
   const formantLocked = $derived(boostMode && (session.active === true || session.starting));
   const formantReason = $derived(modelSettings && !modelSettings.supportsPitch ? 'forge.formant_unavailable'
     : modelSettings && formantLocked ? 'forge.formant_boost_locked' : null);
@@ -41,9 +55,10 @@
       tabindex={indexReason ? 0 : undefined}
       aria-describedby={indexReason ? 'index-rate-reason' : undefined}>
       <RangeField label={ui.t('forge.index_rate')} heading value={modelSettings?.indexRatio == null ? null : Math.round(modelSettings.indexRatio * 100)} max={100} step={1} unit="%"
-        disabled={!session.canAdjustModel || !modelSettings?.hasIndex || boostMode}
+        disabled={!session.canAdjustModel || !modelSettings?.hasIndex || indexLocked}
         onchange={value => session.setModelValue('indexRatio', value / 100)} oncommit={() => session.flush()} />
       {#if indexReason}<span id="index-rate-reason" class="start-tooltip" role="tooltip">{ui.t(indexReason)}</span>{/if}
+      {#if showIndexNotice && indexReason}<p class="boost-index-notice muted" role="status">{ui.t(indexReason)}</p>{/if}
     </div>
     <!-- svelte-ignore a11y_no_noninteractive_tabindex: The disabled group must be focusable to expose its tooltip. -->
     <div class="model-range-wrapper start-button-wrapper" role={modelSettings && !modelSettings.supportsPitch ? 'group' : undefined}
@@ -72,4 +87,5 @@
   .estimator-field { flex-direction: column; align-items: flex-start; gap: 6px; padding: 7px 0; }
   .estimator-options { display: flex; flex-wrap: wrap; align-items: center; gap: 16px; min-height: 20px; }
   .estimator-wrapper:focus-visible, .model-range-wrapper:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .boost-index-notice { margin: 4px 0 0; font-size: 0.78rem; line-height: 1.35; }
 </style>

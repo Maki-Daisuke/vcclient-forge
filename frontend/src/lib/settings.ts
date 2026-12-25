@@ -1,4 +1,5 @@
 export type SessionStatus = 'stopped' | 'starting' | 'running';
+export type BoostIndexDisabledReason = 'zero_ratio' | 'too_large' | 'unsupported';
 export type InputMode = 'server' | 'client';
 export type PitchEstimator = 'rmvpe' | 'fcpe';
 export type EmbedderName = 'contentvec' | 'japanese-hubert-base';
@@ -143,6 +144,7 @@ export interface SessionStateSnapshot {
   inputSampleRate: number | null;
   outputSampleRate: number | null;
   monitorSampleRate: number | null;
+  boostIndexDisabledReason: BoostIndexDisabledReason | null;
   lastError: SessionLastError | null;
 }
 

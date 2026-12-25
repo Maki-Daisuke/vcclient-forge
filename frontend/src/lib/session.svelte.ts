@@ -18,6 +18,7 @@ import { ApiError } from './api-error';
 import { importModel, type ModelUploadOptions } from './model-upload';
 import type { ModelCatalogState } from './catalog.svelte';
 import type {
+  BoostIndexDisabledReason,
   ConfigurationEdits,
   ConfigurationSnapshot,
   ModelEdits,
@@ -219,6 +220,17 @@ export class NativeSession {
 
   get starting() {
     return this.sessionState?.status === 'starting';
+  }
+
+  get boostIndexDisabledReason(): BoostIndexDisabledReason | null {
+    if (this.sessionState?.status !== 'running') return null;
+    return this.sessionState.boostIndexDisabledReason ?? null;
+  }
+
+  get indexRatioLockedInBoost(): boolean {
+    if (this.modelSettings?.boostMode !== true) return false;
+    if (this.active !== true && !this.starting) return false;
+    return this.starting || (this.sessionState?.lockedFields.includes('index_ratio') ?? false);
   }
 
   get boostModeRequiresFcpe(): boolean {
@@ -693,7 +705,7 @@ export class NativeSession {
       const rounded = Math.round(nextValue * 10) / 10;
       nextValue = Object.is(rounded, -0) ? 0 : rounded;
     }
-    if (key === 'indexRatio' && (!settings.hasIndex || settings.boostMode === true || nextValue < 0 || nextValue > 1)) return;
+    if (key === 'indexRatio' && (!settings.hasIndex || this.indexRatioLockedInBoost || nextValue < 0 || nextValue > 1)) return;
     if (settings[key] === nextValue) return;
     this.modelDraft = { id: model.id, edits: { ...this.modelDraft?.edits, [key]: nextValue } };
     this.saved = false;

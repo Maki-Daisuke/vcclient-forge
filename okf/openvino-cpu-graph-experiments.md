@@ -228,7 +228,7 @@ C4 and H4 use pruned dynamic-shape FP32 controls and quantize the 54 or 72 const
 
 - **C4/H4** — Static QDQ reduced the averaged median by 28–43% relative to CPU dynamic QUInt8 across eight comparisons. QDQ also lowered p95 in all eight. The larger drift is especially visible in rinna's lower tail. The production CPU comparison includes full-graph versus pruned execution and different quantization coverage. Only the two OpenVINO arms isolate the QDQ effect.
 - **H4F** — Excluding attention from quantization improved the 100 ms fifth-percentile cosine from 0.621 to 0.717 on layer 9 and 0.695 to 0.744 on layer 12. Both remain well below CPU dynamic. Avoid automatic substitution.
-- **Index probe** — A separate C4 100 ms repeat queried all 2,700 layer-9 frame vectors against the local 256-channel NatsumeIroha ContentVec index. Top-1 IDs matched FP32 on 73.96% with QDQ and 81.63% with CPU dynamic. Different IDs can refer to similar vectors. This diagnostic measures retrieval changes, not audible quality. No matching rinna index was available.
+- **Index probe** — A separate C4 100 ms repeat queried all 2,700 layer-9 frame vectors against the local 256-channel Iroha ContentVec index. Top-1 IDs matched FP32 on 73.96% with QDQ and 81.63% with CPU dynamic. Different IDs can refer to similar vectors. This diagnostic measures retrieval changes, not audible quality. No matching rinna index was available.
 
 ### Pitch and synthesis
 

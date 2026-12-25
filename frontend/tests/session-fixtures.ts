@@ -35,6 +35,7 @@ export async function mockSession(page: Page, options: { expandSections?: boolea
     inputSampleRate: 48000,
     outputSampleRate: 48000,
     monitorSampleRate: null as number | null,
+    boostIndexDisabledReason: null as 'zero_ratio' | 'too_large' | 'unsupported' | null,
     lastError: null as { code: string; message: string; details: Record<string, unknown> } | null,
     get active() { return activeFlag; },
     set active(value: boolean) {
@@ -93,8 +94,20 @@ export async function mockSession(page: Page, options: { expandSections?: boolea
         pass_through: state.passThrough,
         recording: state.recording,
       };
+      let boostIndexReason: 'zero_ratio' | 'too_large' | 'unsupported' | null = null;
+      if (status === 'running' && snap?.boost_mode === true) {
+        if (state.boostIndexDisabledReason !== null) {
+          boostIndexReason = state.boostIndexDisabledReason;
+        } else if (activeModel?.has_index === true && Number(snap.index_ratio ?? 0) <= 0) {
+          boostIndexReason = 'zero_ratio';
+        }
+      }
       const lockedFields = snap?.boost_mode === true
-        ? [...LOCKED_SESSION_FIELDS, 'formant_shift']
+        ? [
+            ...LOCKED_SESSION_FIELDS,
+            'formant_shift',
+            ...(status === 'starting' || boostIndexReason !== null ? ['index_ratio'] : []),
+          ]
         : LOCKED_SESSION_FIELDS;
       return {
         status,
@@ -107,6 +120,7 @@ export async function mockSession(page: Page, options: { expandSections?: boolea
             ? (state.monitorSampleRate ?? 48000)
             : null)
           : null,
+        boost_index_disabled_reason: boostIndexReason,
         last_error: state.lastError,
       };
     },
@@ -345,10 +359,14 @@ export async function mockSession(page: Page, options: { expandSections?: boolea
       }
 
       // Live session update while running
-      const activeSnap = (state.buildSessionResponse().snapshot ?? {}) as Record<string, unknown>;
+      const currentResp = state.buildSessionResponse();
+      const activeSnap = (currentResp.snapshot ?? {}) as Record<string, unknown>;
       const conflicting = LOCKED_SESSION_FIELDS.filter(field => payload[field] !== activeSnap[field]);
       if (activeSnap.boost_mode === true && payload.formant_shift !== activeSnap.formant_shift) {
         conflicting.push('formant_shift');
+      }
+      if (currentResp.locked_fields.includes('index_ratio') && payload.index_ratio !== activeSnap.index_ratio) {
+        conflicting.push('index_ratio');
       }
       if (conflicting.length > 0) {
         --state.inFlight;

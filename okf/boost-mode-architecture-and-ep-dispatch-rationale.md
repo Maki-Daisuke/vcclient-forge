@@ -1,9 +1,9 @@
 ---
 type: decision
 title: "Boost Mode Architecture & Per-EP Dispatch Rationale"
-description: "Design rationale and benchmark measurements for unified monolithic Boost Mode (`BoostFusedRunner`), covering `TensorRT-RTX` vs `CUDA` role positioning and tradeoffs, GPU/VRAM clock behavior, RTX 3050 Laptop comparison, Tier-2 LRU caching, and UI/API constraints."
-tags: [boost-mode, onnxruntime, directml, tensorrt-rtx, cuda, cpu, graph-fusion, cache]
-timestamp: 2026-12-23T00:00:00Z
+description: "Design rationale and benchmark measurements for unified monolithic Boost Mode (`BoostFusedRunner`), covering in-graph `INT8` (SQ8) index retrieval, `TensorRT-RTX` vs `CUDA` role positioning and tradeoffs, GPU/VRAM clock behavior, RTX 3050 Laptop comparison, Tier-2 LRU caching, and UI/API constraints."
+tags: [boost-mode, onnxruntime, directml, tensorrt-rtx, cuda, cpu, graph-fusion, cache, index, sq8]
+timestamp: 2026-12-25T00:00:00Z
 ---
 
 # Boost Mode Architecture & Per-EP Dispatch Rationale
@@ -61,7 +61,7 @@ Measured through `RVCPipeline(..., boost_mode=False|True)` (`10` warmups + `60` 
 
 ### `CUDA` Selective FP16 & CUDA Graph Measurements (RTX 4090 `P0` / `P2`)
 
-With `backend/vcclient/device/fp16_patch.py` (`FP16_PATCH_VERSION = "v2"`, introduced in `BOOST_RECIPE_VERSION = "v10"`, currently `"v12"`), canonical `.onnx` assets remain FP32 while derived Boost caches convert:
+With `backend/vcclient/device/fp16_patch.py` (`FP16_PATCH_VERSION = "v2"`, introduced in `BOOST_RECIPE_VERSION = "v10"`, currently `"v13"`), canonical `.onnx` assets remain FP32 while derived Boost caches convert:
 
 - **Embedders (`ContentVec`, `rinna_hubert_base`)**: Transformer layers to `FLOAT16`, keeping `feature_extractor` and `InstanceNormalization` in `FLOAT32`.
 - **`RMVPE`**: ResU-Net subgraph to `FLOAT16` (reusing `_convert_rmvpe_resunet_to_fp16`), keeping `STFT` / Mel extraction, integer `Shape`/`Pad` math, and `BiGRU`/decode in `FLOAT32`/`INT64`.
@@ -195,10 +195,27 @@ Measured on Apple M2 (`16 GB`, Python `3.14.10`, `onnxruntime 1.32.0`, `onnxrunt
   - **`F0 + RMVPE`**: Monolithic MLX fusion measured `82.29 ms` unpaced (slower than 3-session Standard Mode at `~69 ms`) because `RMVPE`'s sequential `BiGRU` slows compiled graph fusion. Boost Mode therefore skips monolithic fusion for `mlx` + `rmvpe` and gates F0 Boost Mode to `FCPE` in the macOS UI (`noF0` models contain no pitch estimator and remain eligible).
 - **Thread-affinity constraint (`MlxInferenceSession`)**: `onnxruntime-ep-mlx` binds each `InferenceSession` to the OS thread ID that executes its first `Run()`. `DeviceConfig.create_session()` wraps MLX-backed sessions in `MlxInferenceSession` (`backend/vcclient/device/providers/mlx.py`), dispatching `run()` and `run_with_iobinding()` onto a single persistent `mlx-execution-worker` thread (`QOS_CLASS_USER_INTERACTIVE`) via reusable thread-local slots (`0` steady-state Python heap allocations).
 
+### In-Graph `INT8` (SQ8) Index Measurements (RTX 4090 / Ryzen 9 7950X)
+
+Measured through production `RVCPipeline` on `minagi` (`40 kHz`, `768-ch`, `rinna_hubert_base`, `RMVPE`, `IndexIVFFlat`: `ntotal=10,000`, `nlist=256`, `nprobe=1`, `L_max=138`, `30.13 MB` `.index` -> `~7.7 MB` SQ8 `.bin`), using `jvs003.wav`, `chunk_sec = 0.08`, `extra_frame_sec = 0.40`, `formant_shift = 0.0`, `noise_gate = -100.0`:
+
+| Mode / EP | `index_ratio = 0.0` `p50 / p95` (`ms`) | `index_ratio = 0.75` `p50 / p95` (`ms`) | `tracemalloc` Peak (`r=0.75`) | STFT Cos vs `Std CPU r=0.75` | EP Profiling (`r=0.75`) |
+| --- | --- | --- | ---: | ---: | --- |
+| **Standard CPU** (FAISS) | `42.68 / 44.83` | `72.12 / 73.15` | — | `1.000` (`vs r=0.0: 0.934`) | — |
+| **Boost CPU** (`QUInt8` + ext `.bin`) | `42.30 / 42.70` | `44.43 / 50.77` | `1,033 B` | `0.961` (`r=0.0 vs Std r=0.0: 0.959`) | CPU EP |
+| **Boost CUDA** (`enable_cuda_graph=1`) | `9.23 / 11.89` (cold clock) | `7.40 / 7.86` | `600 B` | `0.958` (`vs Std r=0.0: 0.906`) | `0` CPU fallback, `0` Memcpy |
+| **Boost TensorRT-RTX** (`fixed_gpu`) | `4.74 / 4.99` | `4.81 / 4.94` | `746 B` | `0.959` | `1` TRT node, `0` CPU fallback, `0` Memcpy |
+| **Boost DirectML** (`1.24.4`, ext `.bin`) | `5.39 / 5.68` | `5.49 / 5.83` | — | — | `DmlExecutionProvider` |
+
+- On `minagi` (`500` standalone queries), signed `INT8` (SQ8) top-1 ID agreement vs FP32 FAISS `IndexIVFFlat(nprobe=1)` was `100.00%` (`500/500`, reconstructed vector cosine `mean = 0.999979, min = 0.999959`).
+- On `Iroha` (`v1`, `256-ch`, `7,272` vectors, `nlist=186`, `L_max=294`, `7.34 MB` `.index`), `index_ratio = 0.75` measured `68.95 ms` (`Standard CPU`), `42.17 ms` (`Boost CPU`), and `7.79 ms` (`Boost CUDA`).
+- Standalone subgraph benchmarks at Tsukuyomi scale (`ntotal = 306,258`, `d = 768`, `nlist = 7,852`, `L_max = 160`, `258.5 MB` shared `.bin`, `4` queries): `CUDA + CG 0.061 ms`, `DirectML 1.24.4 0.172–0.179 ms`, `CPU 8T 0.293 ms`, `TensorRT-RTX 0.786 ms` (`0` CPU fallback, `0` Memcpy).
+
 ### Unmeasured Hardware Targets
 
 Performance and runtime behavior have **not** been measured on:
 
+- In-graph SQ8 index Boost Mode on `OpenVINO` GPU, `MLX` (Apple Silicon), and `WebGPU` (Linux)
 - NVIDIA Turing GPUs (`RTX 20` / `GTX 16`) under `CUDAExecutionProvider` Boost CUDA Graph or `NvTensorRTRTXExecutionProvider` Boost
 - Intel OpenVINO NPU
 - Apple Silicon variants beyond M2 (M1 / M3 / M4) under `MLXExecutionProvider`
@@ -232,14 +249,23 @@ Every machine supporting `[TensorRT-RTX]` also supports `[CUDA]`. Their tradeoff
 `_build_boost_fused_file()` produces one static-shape ONNX graph containing:
 
 1. `Embedder` pruned to its selected output (dropping ContentVec layers 10–12 on 256-ch v1 models using `units9`).
-2. `2x` upsampling + right-alignment or static formant warping (`FormantWarpSpec`).
-3. For F0 models: `RMVPE` (32-mel-frame slice/pad window) or `FCPE` (minimum 3,200-sample pad + NaN/negative sanitization), rolling raw-Hz F0 buffer update (`next_pitchf` -> `prev_pitchf`), live `pitch_scale` multiplication, right-alignment or fixed formant warping, and Mel-scale pitch quantization.
-4. Progressively trimmed `RVC` with `sid = 0` and 1D `audio_out: float32[out_samples]`.
+2. Optional static in-graph `INT8` (SQ8) FAISS index retrieval (`backend/vcclient/device/boost_index.py`, enabled when started with `index_ratio > 0.0` on a supported index within the device memory budget): per-dimension signed `INT8` (`[-128, 127]`) top-1 `IndexIVFFlat` (`nprobe == 1`, `METRIC_L2`) or small `IndexFlat` (`<= 2,048` vectors) search using universally supported ops (1D `Gather` via `best_c * lmax + local_idx`, avoiding `GatherElements`), rolling retrieved-feature history (`prev_retr_feats -> next_retr_feats`), and live `retr_valid_mask * index_ratio` blending.
+3. `2x` upsampling + right-alignment or static formant warping (`FormantWarpSpec`).
+4. For F0 models: `RMVPE` (32-mel-frame slice/pad window) or `FCPE` (minimum 3,200-sample pad + NaN/negative sanitization), rolling raw-Hz F0 buffer update (`next_pitchf` -> `prev_pitchf`), live `pitch_scale` multiplication, right-alignment or fixed formant warping, and Mel-scale pitch quantization.
+5. Progressively trimmed `RVC` with `sid = 0` and 1D `audio_out: float32[out_samples]`.
+
+In-graph SQ8 index table delivery and memory budgeting (`boost_index.py`):
+
+- **Signed `INT8` (`[-128, 127]`) quantization**: Quantizes vectors per dimension (`v_hat = Cast(V, f32) * vscale + vzero`, `v_bias = -0.5 * ||v_hat||^2`) into a 64-byte aligned binary file (`index_sq8_<hash>.bin` + `.meta.json`) at roughly `1/4` of raw FP32 `.index` size. Signed `INT8` is required because `TensorRT-RTX` rejects `UINT8` graph inputs and upcasts `UINT8` initializers to `INT32`.
+- **Two table delivery modes over one shared `.bin`**:
+  - **`CUDA` & `TensorRT-RTX` (`external_index_inputs=True`)**: Load arrays once at session init (`load_boost_index_arrays()`) and bind them as fixed `"cuda"` `OrtValue` graph inputs. This avoids `TensorRT-RTX`'s rejection of `INT8` constant initializers feeding `Gather` (`EP_FAIL: Quantized constant is only allowed before DQ or PLUGIN_V2`) and avoids duplicating index weights into `.onnx` or `.engine` caches.
+  - **`DirectML`, `CPU`, `OpenVINO`, `MLX`, `WebGPU` (`external_index_inputs=False`)**: Reference the shared `index_sq8_<hash>.bin` via `TensorProto.EXTERNAL` initializers (`location = bin_path.name`), keeping Boost `.onnx` cache files small and allowing multiple chunk/extra/formant `.onnx` variants to share one `.bin`. On CPU (`apply_fp16_patch=False`), `Cast(CT16 -> FP32)` is constant-folded at init for native FP32 SGEMM.
+- **Per-device memory budget & guards**: Discrete GPUs with reported `adapter_ram` allow `10%` of VRAM (clamped to `16–512 MiB`); CPU, Apple Silicon (`mlx`), and shared-memory iGPUs (`discrete=False` or `adapter_ram == 0`) allow `5%` of host RAM (clamped to `16–512 MiB`). IVF cluster skew is capped at `L_max <= 1,024` and `c_ids <= 32 MiB`; `IndexFlat` is capped at `2,048` vectors. Oversized or unsupported indexes (e.g. `nprobe > 1`, non-`METRIC_L2`, `IndexIVFPQ`) skip index embedding cleanly (`boost_index_skip_reason = "too_large" | "unsupported"`) instead of failing startup.
 
 EP-specific lowering and runtime binding:
 
-- **`tensorrt_rtx` (`fixed_gpu_iobinding=True`)**: Applies selective FP16 (embedder, `RMVPE` FP16 ResU-Net / `FCPE` Conformer backbone via `fold_fcpe_squeeze_if()` + `convert_fcpe_to_selective_fp16()`, and trimmed `RVC`), keeps `p_len` as a runtime `int64[1]` input (folding `p_len` triggers Myelin `CHECK_GE(crds.size(), input_dims.size()) LHS: 3, RHS: 4` on TextEncoder's 4D attention), binds one fixed `"cuda"` `OrtValue` `IOBinding` (avoiding the `+1.4–3.9 ms` dual-`IOBinding` pointer-swap penalty), copies `next_pitchf -> prev_pitchf` via `get_cudart_memcpy_d2d()` (`cudaMemcpyDeviceToDevice`), and copies outputs to double-buffered host arrays via `get_cudart_memcpy_d2h()`. Falls back cleanly to Standard Mode if `NvTensorRTRTXExecutionProvider` is absent from the created session, and to host `IOBinding` if `"cuda"` allocation is unavailable.
-- **`cuda` (`cuda_graph_enabled=True`)**: Applies selective FP16 (same components, including `FCPE` Conformer backbone after `fold_fcpe_squeeze_if()`), bakes `rvc_p_len` as an `INT64[1]` initializer (removing `Memcpy` nodes), rewrites onesided `STFT` nodes to constant float32 DFT `Conv` subgraphs (`rewrite_stft_nodes_to_conv1d()`), enables `enable_cuda_graph=1` only when `patch_type == "rvc_boost_fused"`, and replays dual `gpu_graph_id = "0" | "1"` ping-pong graphs with `cudart` D2H copies. Captured graphs replay a fixed `Philox` random offset per graph ID. Falls back to Standard Mode if `CUDAExecutionProvider` is absent.
+- **`tensorrt_rtx` (`fixed_gpu_iobinding=True`)**: Applies selective FP16 (embedder, `RMVPE` FP16 ResU-Net / `FCPE` Conformer backbone via `fold_fcpe_squeeze_if()` + `convert_fcpe_to_selective_fp16()`, and trimmed `RVC`), keeps `p_len` as a runtime `int64[1]` input (folding `p_len` triggers Myelin `CHECK_GE(crds.size(), input_dims.size()) LHS: 3, RHS: 4` on TextEncoder's 4D attention), binds one fixed `"cuda"` `OrtValue` `IOBinding` (avoiding the `+1.4–3.9 ms` dual-`IOBinding` pointer-swap penalty; also binds SQ8 index tables when enabled), copies `next_pitchf -> prev_pitchf` and `next_retr_feats -> prev_retr_feats` via `get_cudart_memcpy_d2d()` (`cudaMemcpyDeviceToDevice`), and copies `audio_out` to double-buffered host arrays via `get_cudart_memcpy_d2h()`. Falls back cleanly to Standard Mode if `NvTensorRTRTXExecutionProvider` is absent from the created session, and to host `IOBinding` if `"cuda"` allocation is unavailable.
+- **`cuda` (`cuda_graph_enabled=True`)**: Applies selective FP16 (same components, including `FCPE` Conformer backbone after `fold_fcpe_squeeze_if()`), bakes `rvc_p_len` as an `INT64[1]` initializer (removing `Memcpy` nodes), rewrites onesided `STFT` nodes to constant float32 DFT `Conv` subgraphs (`rewrite_stft_nodes_to_conv1d()`), enables `enable_cuda_graph=1` only when `patch_type == "rvc_boost_fused"`, binds SQ8 index tables once on GPU when enabled, and replays dual `gpu_graph_id = "0" | "1"` ping-pong graphs (whenever `is_f0 or has_index`) with `cudart` D2H copies. Captured graphs replay a fixed `Philox` random offset per graph ID. Falls back to Standard Mode if `CUDAExecutionProvider` is absent.
 - **`directml`**: Applies selective FP16 (`fp16_patch.py` `v2`, keeping `cond_layer` and `dec/cond` FP32, plus FCPE Conformer-backbone selective FP16 via `fold_fcpe_squeeze_if()` + `convert_fcpe_to_selective_fp16()`), bakes `rvc_p_len` (without `STFT -> Conv1D` rewrite), and applies `rewrite_fcpe_splits_to_slices()` to avoid the `onnxruntime-directml 1.24.4` Conformer GLU `Split(axis=1)` compiler bug that collapses `f0_hz` to `0.0 Hz` (`f0_max_diff = 0.00020 Hz`, `spec_cos = 1.00000` vs CPU after rewrite).
 - **`cpu`**: Applies per-channel `QUInt8` dynamic quantization to embedder Transformer `MatMul` ops via the shared `CpuOnnxCacheDir` cache (`resolve_or_build_cpu_embedder_payload()`, keeping `feature_extractor`, pitch estimators, and `RVC` in `FLOAT32`). Uses FP32 Conv1D for FCPE's STFT in Standard and Boost modes. RMVPE keeps native STFT. Both modes enable intra-op spinning with `session.force_spinning_stop="1"`.
 - **`openvino`**: Promotes RVC `Resize` to 4D during fusion on GPU, keeps `EXECUTION_MODE_HINT="ACCURACY"` (avoiding SineGen `Gather`/`ScatterND` f16/f32 mismatch), bakes `rvc_p_len` (required for oneDNN FP16 Conv primitive selection), applies selective FP16 (`fp16_patch.py` `v2`, keeping `cond_layer` and `dec/cond` FP32 to prevent `+20% to +38%` RMS inflation, plus FCPE Conformer-backbone selective FP16 via `fold_fcpe_squeeze_if()` + `convert_fcpe_to_selective_fp16()`), enables `rewrite_stft_nodes_to_conv1d()` specifically for `FCPE` (cutting `FCPE` latency to `11.83 ms` on `あみたろ` and `21.56 ms` on `Iroha` unpaced in `v9`), and promotes RVC 1D `ConvTranspose` nodes to 2D (`rewrite_1d_conv_transpose_to_2d()`) specifically for `RMVPE` (preventing oneDNN `conv:any+ocl:ref:any` fallback triggered when RMVPE's `GRU` disables graph-wide `aBcd16b` blocked layouts). Skips monolithic fusion on NPU because the RVC vocoder falls back to CPU.
@@ -260,9 +286,9 @@ When `boost_mode=False`, `TensorRT-RTX` continues to benefit from:
 
 Cached derived Boost graphs live under `<tempdir>/vcclient/boost_onnx_cache/` (`BoostOnnxCacheDir`):
 
-- Content-addressed SHA-256 keys (24 hex chars) include `kind` (`"fused"`), `BOOST_RECIPE_VERSION` (`"v12"`), `ort.__version__`, provider/device type, source model fingerprints (size + mtime + path), `embedder_out`, `emb_channels`, `convert_size`, `hop_frames`, `extra_frame_sec`, `trim_plan` (`enc_frames`, `flow_frames`, `dec_frames`), rounded `formant_shift`, `ov_patch`, `cuda_cg`, `bake_p_len`, `rewrite_stft`, `promote_ct2d`, `fp16`, and `cpu_emb_q8`.
+- Content-addressed SHA-256 keys (24 hex chars) include `kind` (`"fused"`), `BOOST_RECIPE_VERSION` (`"v13"`), `ort.__version__`, provider/device type, source model fingerprints (size + mtime + path), `embedder_out`, `emb_channels`, `convert_size`, `hop_frames`, `extra_frame_sec`, `trim_plan` (`enc_frames`, `flow_frames`, `dec_frames`), rounded `formant_shift`, `ov_patch`, `cuda_cg`, `bake_p_len`, `rewrite_stft`, `promote_ct2d`, `fp16`, `cpu_emb_q8`, `index_key`, `index_q`, and `index_ext_in`.
 - Writes go to a temporary `.tmp` file, pass `onnx.checker.check_model(str(tmp_path))`, and commit via `os.replace()`.
-- Strict LRU eviction keeps at most `BOOST_CACHE_MAX_ENTRIES = 2` derived `.onnx` files to bound temporary disk usage.
+- Strict LRU eviction keeps at most `BOOST_CACHE_MAX_ENTRIES = 2` derived `.onnx` files and `BOOST_INDEX_CACHE_MAX_ENTRIES = 2` shared `index_sq8_<hash>.bin` (+ `.meta.json`) files; tiny `.idxref` sidecars track `.onnx -> .bin` references so LRU eviction never deletes a `.bin` referenced by any surviving `.onnx`.
 - Static `[out_samples]` dimensions on `audio_out` allow cache hits to read `out_samples` directly from session metadata without re-probing.
 - Standard Mode `TensorRT-RTX` caches (`rmvpe_unet_fp16_<hash>.onnx` and `embedder_fp16_<hash>.onnx`) live under `TensorrtRtxCacheDir` (`<tempdir>/vcclient/tensorrt_rtx_cache/`) so they do not evict Boost entries.
 
@@ -271,7 +297,11 @@ Cached derived Boost graphs live under `<tempdir>/vcclient/boost_onnx_cache/` (`
 ## 5. UI & Session API Contract
 
 - **`boost_mode: bool = False`**: Stored per model in `StoredModelParams` (`params.json`), `RVCSlotInfo`, and `Model` (`/api/models/{model_id}`), and carried in `SessionSnapshot` (`/api/session`, listed in `LOCKED_SESSION_FIELDS`). Placed in `.model-heading` (`Models.svelte`) right before the Advanced Settings button with its explanation shown on hover/focus via tooltip; staged while stopped and disabled while running. When connected to a macOS backend (`mlx` compute catalog or `Core Audio` host API), Boost Mode is enabled for `FCPE` F0 models and `noF0` models, and disabled with a tooltip when an F0 model uses `RMVPE` (forcing effective `boost_mode = false` in that state).
-- **`Index Rate`**: Disabled in `VoiceControls.svelte` whenever `boost_mode` is ON (stopped or running). The model's saved `index_ratio` in `params.json` is preserved; `RVCPipeline` skips loading `index_file` (`index_data = None`) and forces effective `index_ratio = 0.0`.
+- **`Index Rate` (Plan B lifecycle)**: Remains editable in `VoiceControls.svelte` while stopped whenever `modelSettings.hasIndex` is true (preserving stored `params.json`).
+  - Starting Boost Mode at `index_ratio == 0.0` skips index embedding completely (`0 ms` / `0 MB` overhead) and locks `"index_ratio"` in `SessionState.locked_fields` with `boost_index_disabled_reason = "zero_ratio"` (disabled slider tooltip while running; `PUT /api/session` rejects live changes with `409`).
+  - Starting Boost Mode with `index_ratio > 0.0` on a supported index within the device memory budget embeds the SQ8 index and keeps `"index_ratio"` live-adjustable (`0.0..1.0`) while running (`boost_index_disabled_reason = null`).
+  - Starting Boost Mode with `index_ratio > 0.0` on an oversized or unsupported index builds index-free Boost Mode, locks `"index_ratio"` with `boost_index_disabled_reason = "too_large" | "unsupported"`, and shows both a tooltip and an inline `role="status"` notice in `VoiceControls.svelte` directing users to Standard Mode.
+  - `_build_pipeline_cache_key()` includes `bool(boost_mode and index_file is not None and index_ratio > 0.0)` so restarting after toggling between `0%` and `> 0%` rebuilds the pipeline.
 - **`Formant Shift`**: Editable while stopped so Boost Mode builds exact static `FormantWarpSpec` and `dec_frames` (omitting the `+3` semitone live reserve when `formant_shift == 0.0`), and locked while starting/running (`SessionState.locked_fields` includes `"formant_shift"`; `PUT /api/session` returns `409 session_rebuild_required` with `conflicting_fields: ["formant_shift"]`).
 - **Live pitch controls**: `pitch_shift` and `input_pitch_shift` remain live-adjustable during conversion.
 - **Device auto-selection**: `device_selector.py` continues probing Standard Mode (`boost_mode=False`) as a conservative baseline.

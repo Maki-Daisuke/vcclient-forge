@@ -266,6 +266,7 @@ def test_get_session_is_readonly_when_stopped(
         "input_sample_rate": None,
         "output_sample_rate": None,
         "monitor_sample_rate": None,
+        "boost_index_disabled_reason": None,
         "last_error": None,
     }
 
@@ -1332,3 +1333,89 @@ def test_session_boost_mode_locks_formant_and_boost_flag_while_keeping_pitch_liv
     assert client.put("/api/session", json={**base_snapshot, "formant_shift": 1.2}).status_code == 202
     _wait_for_status(client, "running")
     assert build_count == 2
+
+
+def test_session_boost_mode_plan_b_index_ratio_lifecycle(
+    session_env: tuple[TestClient, str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, _id1, _id2 = session_env
+    r_idx = client.post(
+        "/api/models",
+        data={"name": "Indexed Model"},
+        files={
+            "model_file": ("indexed.onnx", _make_rvc_onnx_bytes(), "application/octet-stream"),
+            "index_file": ("indexed.index", b"dummy-index", "application/octet-stream"),
+        },
+    )
+    assert r_idx.status_code == 201, r_idx.text
+    indexed_model_id = r_idx.json()["id"]
+    build_count = 0
+    forced_skip_reason: list[str | None] = [None]
+
+    def fake_get_pipeline(cls, slot_info, *, device=None, extra_frame_sec=None, snapshot_getter=None):
+        nonlocal build_count
+        build_count += 1
+        pipe = _DummyPipeline(slot_info, snapshot_getter=snapshot_getter, extra_frame_sec=extra_frame_sec)
+        snap = snapshot_getter() if snapshot_getter is not None else None
+        ratio = float(snap.index_ratio) if snap is not None else float(slot_info.index_ratio)
+        if forced_skip_reason[0] is not None:
+            pipe.boost_index_active = False  # type: ignore[attr-defined]
+            pipe.boost_index_skip_reason = forced_skip_reason[0]  # type: ignore[attr-defined]
+        elif ratio <= 0.0:
+            pipe.boost_index_active = False  # type: ignore[attr-defined]
+            pipe.boost_index_skip_reason = "zero_ratio"  # type: ignore[attr-defined]
+        else:
+            pipe.boost_index_active = True  # type: ignore[attr-defined]
+            pipe.boost_index_skip_reason = None  # type: ignore[attr-defined]
+        return pipe
+
+    monkeypatch.setattr(PipelineManager, "get_pipeline", classmethod(fake_get_pipeline))
+
+    # 1. Start Boost Mode with index_ratio > 0%: index_ratio stays live-adjustable (200 OK).
+    base_snapshot = {
+        "model_id": indexed_model_id,
+        "input_mode": "client",
+        "boost_mode": True,
+        "index_ratio": 0.6,
+        "formant_shift": 0.0,
+    }
+    assert client.put("/api/session", json=base_snapshot).status_code == 202
+    running = _wait_for_status(client, "running")
+    assert running["boost_index_disabled_reason"] is None
+    assert "index_ratio" not in running["locked_fields"]
+
+    live_index = client.put("/api/session", json={**base_snapshot, "index_ratio": 0.25})
+    assert live_index.status_code == 200
+    assert live_index.json()["snapshot"]["index_ratio"] == 0.25
+    assert live_index.json()["boost_index_disabled_reason"] is None
+
+    live_zero = client.put("/api/session", json={**base_snapshot, "index_ratio": 0.0})
+    assert live_zero.status_code == 200
+    assert live_zero.json()["snapshot"]["index_ratio"] == 0.0
+
+    # 2. Stop and restart at index_ratio == 0%: rebuilds pipeline and locks index_ratio with zero_ratio.
+    assert client.delete("/api/session").status_code == 200
+    assert client.put("/api/session", json={**base_snapshot, "index_ratio": 0.0}).status_code == 202
+    running_zero = _wait_for_status(client, "running")
+    assert build_count == 2
+    assert running_zero["boost_index_disabled_reason"] == "zero_ratio"
+    assert "index_ratio" in running_zero["locked_fields"]
+
+    locked_err = client.put("/api/session", json={**base_snapshot, "index_ratio": 0.5})
+    assert locked_err.status_code == 409
+    assert locked_err.json()["code"] == "session_rebuild_required"
+    assert "index_ratio" in locked_err.json()["details"]["conflicting_fields"]
+
+    # 3. Stop and restart with oversized index: rebuilds pipeline, locks index_ratio, reports too_large.
+    assert client.delete("/api/session").status_code == 200
+    forced_skip_reason[0] = "too_large"
+    assert client.put("/api/session", json={**base_snapshot, "index_ratio": 0.7}).status_code == 202
+    running_large = _wait_for_status(client, "running")
+    assert build_count == 3
+    assert running_large["boost_index_disabled_reason"] == "too_large"
+    assert "index_ratio" in running_large["locked_fields"]
+
+    large_err = client.put("/api/session", json={**base_snapshot, "index_ratio": 0.3})
+    assert large_err.status_code == 409
+    assert "index_ratio" in large_err.json()["details"]["conflicting_fields"]

@@ -3,6 +3,7 @@ import { ApiError, type ApiErrorCode } from './api-error';
 import {
   formatEmbedderLabel,
   isEmbedderSelection,
+  type BoostIndexDisabledReason,
   type ConfigurationEdits,
   type ConfigurationSnapshot,
   type ConfirmedConfiguration,
@@ -137,6 +138,15 @@ function parseSessionState(raw: unknown): SessionStateSnapshot {
   const snapshot = state.snapshot === undefined || state.snapshot === null ? null : parseRuntimeSnapshot(state.snapshot);
   const lockedRaw = state.locked_fields ?? [];
   if (!Array.isArray(lockedRaw) || lockedRaw.some(item => typeof item !== 'string')) invalidResponse();
+  const rawBoostIndexReason = state.boost_index_disabled_reason ?? null;
+  if (
+    rawBoostIndexReason !== null
+    && rawBoostIndexReason !== 'zero_ratio'
+    && rawBoostIndexReason !== 'too_large'
+    && rawBoostIndexReason !== 'unsupported'
+  ) {
+    invalidResponse();
+  }
   return {
     status: status as SessionStatus,
     snapshot,
@@ -144,6 +154,7 @@ function parseSessionState(raw: unknown): SessionStateSnapshot {
     inputSampleRate: numeric(state.input_sample_rate),
     outputSampleRate: numeric(state.output_sample_rate),
     monitorSampleRate: numeric(state.monitor_sample_rate),
+    boostIndexDisabledReason: rawBoostIndexReason as BoostIndexDisabledReason | null,
     lastError: parseLastError(state.last_error),
   };
 }
