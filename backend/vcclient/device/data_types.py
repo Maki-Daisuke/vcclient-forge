@@ -177,7 +177,7 @@ class DeviceConfig(BaseModel):
         elif self.provider == "webgpu":
             from .providers.webgpu import configure_webgpu_session_options
 
-            configure_webgpu_session_options(so, device=self)
+            configure_webgpu_session_options(so, device=self, patch_type=patch_type)
         return so
 
     def create_session(

@@ -2013,11 +2013,17 @@ def test_boost_provider_graph_options(
         "create_session",
         lambda *_args, **_kwargs: (fake_sess, [ep_name, "CPUExecutionProvider"], [{}, {}]),
     )
-    if provider == "cuda":
+    if provider in ("cuda", "webgpu"):
         monkeypatch.setattr(
             rvc_boost,
             "BoostFusedRunner",
-            lambda **kwargs: MagicMock(_has_p_len_input=not (kwargs["cuda_graph_enabled"] or kwargs["bake_p_len"])),
+            lambda **kwargs: MagicMock(
+                _has_p_len_input=not (
+                    kwargs["cuda_graph_enabled"] or kwargs["webgpu_graph_enabled"] or kwargs["bake_p_len"]
+                ),
+                _cuda_graph_enabled=kwargs["cuda_graph_enabled"],
+                _webgpu_graph_enabled=kwargs["webgpu_graph_enabled"],
+            ),
         )
 
     rvc_path = synthetic_rvc_modules.rvc_f0_768 if is_f0 else synthetic_rvc_modules.rvc_nof0_768
@@ -2054,10 +2060,15 @@ def test_boost_provider_graph_options(
     assert "fcpe_fp16" not in seen_keys[0]
     assert seen_keys[0]["cpu_emb_q8"] is None
     assert seen_keys[0]["cuda_cg"] is (provider == "cuda")
+    assert seen_keys[0]["webgpu_cg"] is (provider == "webgpu")
     assert seen_keys[0]["ov_patch"] == ("resize" if provider == "openvino" and device_type == "GPU" else False)
     assert runner._has_p_len_input is (provider == "tensorrt_rtx")
 
-    if provider in ("openvino", "directml", "webgpu"):
+    if provider == "webgpu":
+        assert runner._webgpu_graph_enabled is True
+    elif provider == "cuda":
+        assert runner._cuda_graph_enabled is True
+    elif provider in ("openvino", "directml"):
         runner.run(np.zeros(8480, dtype=np.float32), pitch_shift=0)
         assert "audio" in bound_inputs
         assert "p_len" not in bound_inputs
@@ -2791,3 +2802,325 @@ def test_boost_fused_runner_gpu_index_iobinding_cuda_graph_and_fixed_gpu(
     assert trt_runner._retr_valid_bits == 0b0011
     np.testing.assert_array_equal(trt_runner._gpu_retr[0].arr[0, :2], trt_runner._gpu_retr[1].arr[0, 2:])
     np.testing.assert_array_equal(trt_runner._gpu_retr[0].arr[0, 2:], 0.0)
+
+
+def test_rewrite_webgpu_cpu_fallback_nodes_replaces_random_ops_with_gpu_prng() -> None:
+    from onnx import numpy_helper
+
+    ru_out = helper.make_tensor_value_info("ru_out", TensorProto.FLOAT, [1, 8, 2])
+    rn_out = helper.make_tensor_value_info("rn_out", TensorProto.FLOAT, [1, 32, 64])
+    inits = [
+        numpy_helper.from_array(np.zeros((1, 8, 2), dtype=np.float32), "ru_tmpl"),
+        numpy_helper.from_array(np.zeros((1, 32, 64), dtype=np.float32), "rn_tmpl"),
+    ]
+    nodes = [
+        helper.make_node("RandomUniformLike", ["ru_tmpl"], ["ru_out"], low=0.25, high=0.75, dtype=TensorProto.FLOAT),
+        helper.make_node("RandomNormalLike", ["rn_tmpl"], ["rn_out"], mean=0.5, scale=2.0, dtype=TensorProto.FLOAT),
+    ]
+    model = helper.make_model(
+        helper.make_graph(nodes, "wgpu_fallback_test", [], [ru_out, rn_out], initializer=inits),
+        ir_version=9,
+        opset_imports=[helper.make_opsetid("", 18)],
+    )
+    onnx.checker.check_model(model)
+
+    n_rng = rvc_boost.rewrite_webgpu_cpu_fallback_nodes(model)
+    assert n_rng == 2
+    onnx.checker.check_model(model)
+    assert not any(
+        n.op_type in ("RandomNormalLike", "RandomUniformLike", "RandomNormal", "RandomUniform")
+        for n in model.graph.node
+    )
+    assert "prev_rng_phase" in [i.name for i in model.graph.input]
+    assert "next_rng_phase" in [o.name for o in model.graph.output]
+
+    sess = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"])
+    ru1, rn1, ph1 = sess.run(None, {"prev_rng_phase": np.array([0.13], dtype=np.float32)})
+    ru2, rn2, ph2 = sess.run(None, {"prev_rng_phase": ph1})
+
+    assert float(ru1.min()) >= 0.25 and float(ru1.max()) < 0.75
+    assert not np.allclose(ru1, ru2)
+    assert not np.allclose(rn1, rn2)
+    assert not np.allclose(ph1, ph2)
+    assert abs(float(rn1.mean()) - 0.5) < 0.25
+    assert 1.5 < float(rn1.std()) < 2.5
+
+    # Graph with no Random* ops is a clean no-op.
+    noop_model = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("Relu", ["x"], ["y"])],
+            "wgpu_noop",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4])],
+            [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4])],
+        ),
+        ir_version=9,
+        opset_imports=[helper.make_opsetid("", 18)],
+    )
+    assert rvc_boost.rewrite_webgpu_cpu_fallback_nodes(noop_model) == 0
+
+
+def test_boost_fused_runner_webgpu_graph_capture_ping_pong_and_lazy_silence_sync(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import MagicMock
+
+    class _FakeWgpuValue:
+        def __init__(self, shape: list[int], dtype: type) -> None:
+            self.arr = np.zeros(shape, dtype=dtype)
+            self.update_count = 0
+
+        def update_inplace(self, arr: np.ndarray) -> None:
+            np.copyto(self.arr, arr)
+            self.update_count += 1
+
+        def numpy(self) -> np.ndarray:
+            raise AssertionError("WebGPU OrtValue.numpy() must not be called directly")
+
+    class _FakeCpuValue:
+        def __init__(self, arr: np.ndarray) -> None:
+            self.arr = arr
+
+    copy_calls: list[tuple[int, list[object]]] = []
+
+    def _fake_copy(src: list[_FakeWgpuValue], dst: list[_FakeCpuValue]) -> None:
+        copy_calls.append((len(src), list(src)))
+        for s, d in zip(src, dst, strict=True):
+            np.copyto(d.arr, s.arr)
+
+    monkeypatch.setattr(rvc_boost, "_copy_webgpu_tensors", _fake_copy)
+    monkeypatch.setattr(ort.OrtValue, "ortvalue_from_numpy", staticmethod(lambda arr: _FakeCpuValue(arr)))
+
+    bindings: list[dict[str, _FakeWgpuValue]] = []
+
+    def _make_io() -> MagicMock:
+        rec: dict[str, _FakeWgpuValue] = {}
+        bindings.append(rec)
+        io = MagicMock()
+        io.bind_ortvalue_input.side_effect = lambda name, ov: rec.__setitem__(f"in:{name}", ov)
+        io.bind_ortvalue_output.side_effect = lambda name, ov: rec.__setitem__(f"out:{name}", ov)
+        return io
+
+    fake_sess = MagicMock()
+    fake_sess.io_binding.side_effect = _make_io
+    fake_sess.create_ortvalue_from_shape_and_type.side_effect = lambda shape, dtype, dev_type, dev_id: (
+        _FakeWgpuValue(shape, dtype) if dev_type == "webgpu" and dev_id == 0 else None
+    )
+    rng_in = MagicMock()
+    rng_in.name = "prev_rng_phase"
+    fake_sess.get_inputs.return_value = [rng_in]
+
+    runner = rvc_boost.BoostFusedRunner(
+        session=fake_sess,
+        providers_list=["WebGpuExecutionProvider"],
+        provider_options=[{}],
+        cache_path=Path("dummy_wgpu.onnx"),
+        convert_size=64,
+        enc_frames=8,
+        up_frames=8,
+        out_samples=16,
+        is_f0=True,
+        webgpu_graph_enabled=True,
+        bake_p_len=True,
+        emb_out_frames=4,
+        emb_channels=4,
+        has_index=True,
+        index_query_len=2,
+    )
+    assert runner._webgpu_graph_enabled is True
+    assert len(bindings) == 2
+    assert bindings[0]["in:prev_pitchf"] is bindings[1]["out:next_pitchf"]
+    assert bindings[1]["in:prev_pitchf"] is bindings[0]["out:next_pitchf"]
+    assert bindings[0]["in:prev_rng_phase"] is bindings[1]["out:next_rng_phase"]
+    assert bindings[0]["in:prev_retr_feats"] is bindings[1]["out:next_retr_feats"]
+
+    # Active run transfers ONLY audio_out (single D2H tensor) and marks pitchf dirty.
+    audio = np.zeros(64, dtype=np.float32)
+    assert runner._gpu_pitchf is not None and runner._gpu_retr is not None and runner._gpu_out is not None
+    runner._gpu_out.arr.fill(0.5)
+    runner._gpu_pitchf[1].arr[:] = np.arange(8, dtype=np.float32).reshape(1, 8) + 100.0
+    runner._gpu_retr[1].arr[:] = np.arange(16, dtype=np.float32).reshape(1, 4, 4)
+
+    out = runner.run(audio, pitch_shift=0, index_ratio=0.5)
+    assert len(copy_calls) == 1
+    assert copy_calls[0][1] == [runner._gpu_out]
+    np.testing.assert_allclose(out, 0.5)
+    assert runner._gpu_pitchf_dirty is True
+
+    # Silence transition lazily syncs pitchf and retr_feats from the active GPU slot.
+    copy_calls.clear()
+    runner.advance_silence(hop_frames=2, query_len=2)
+    assert len(copy_calls) == 2
+    assert runner._gpu_pitchf_dirty is False
+    np.testing.assert_array_equal(runner._gpu_pitchf[1].arr[0, :6], np.arange(2, 8, dtype=np.float32) + 100.0)
+    np.testing.assert_array_equal(runner._gpu_pitchf[1].arr[0, 6:], 0.0)
+    np.testing.assert_array_equal(runner._gpu_retr[1].arr[0, :2], np.arange(8, 16, dtype=np.float32).reshape(2, 4))
+    np.testing.assert_array_equal(runner._gpu_retr[1].arr[0, 2:], 0.0)
+
+    runner.close()
+    assert fake_sess.release_captured_graph.call_args_list == [((0,),), ((1,),)]
+    runner.close()
+    assert fake_sess.release_captured_graph.call_count == 2
+
+
+def test_boost_fused_webgpu_graph_capture_end_to_end(
+    synthetic_rvc_modules: MinimalRvcOnnxModels,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import gc
+    import json
+    import tracemalloc
+
+    from vcclient.device import reload_device_catalog
+    from vcclient.device.providers.webgpu import is_webgpu_available
+    from vcclient.voice_changer.module_manager import module_manager as mm_mod
+
+    if not is_webgpu_available():
+        pytest.skip("WebGpuExecutionProvider not available in current ONNX Runtime environment")
+
+    catalog = reload_device_catalog()
+    webgpu_dev = next((d for d in catalog if d.provider == "webgpu"), None)
+    if webgpu_dev is None:
+        pytest.skip("No WebGPU device detected in device catalog")
+
+    monkeypatch.setattr(rvc_boost, "BoostOnnxCacheDir", tmp_path / "webgpu_boost_cache")
+    rmvpe_stft = _build_stft_pitch_onnx(tmp_path / "rmvpe_stft_wgpu.onnx", estimator_type="rmvpe")
+    patched_modules = [
+        m.model_copy(update={"save_to": rmvpe_stft}) if m.id == "rmvpe_20231006.onnx" else m
+        for m in mm_mod.REGISTERED_MODULES
+    ]
+    monkeypatch.setattr(mm_mod, "REGISTERED_MODULES", patched_modules)
+    monkeypatch.setattr(mm_mod, "_status_initialized", False)
+
+    # Inject a RandomNormalLike node into the RVC graph to verify GPU PRNG replacement end-to-end.
+    rvc_path = _build_structured_rvc_for_boost(tmp_path / "webgpu_rvc_f0.onnx", is_f0=True, emb_channels=768)
+    rvc_model = onnx.load(str(rvc_path))
+    last_node = rvc_model.graph.node[-1]
+    raw_out = last_node.output[0]
+    tmp_out = f"{raw_out}_pre_rng"
+    last_node.output[0] = tmp_out
+    noise_scale = onnx.numpy_helper.from_array(np.array([1e-3], dtype=np.float32), "rng_test_scale")
+    rvc_model.graph.initializer.append(noise_scale)
+    rvc_model.graph.node.extend(
+        [
+            helper.make_node("RandomNormalLike", [tmp_out], ["rng_test_noise"], dtype=TensorProto.FLOAT),
+            helper.make_node("Mul", ["rng_test_noise", "rng_test_scale"], ["rng_test_scaled"]),
+            helper.make_node("Add", [tmp_out, "rng_test_scaled"], [raw_out]),
+        ]
+    )
+    onnx.checker.check_model(rvc_model)
+    onnx.save(rvc_model, str(rvc_path))
+
+    index_path = _make_ivf_index(tmp_path / "webgpu_idx.index", dim=768, ntotal=64, nlist=4)
+    slot = RVCSlotInfo(
+        slot_index=0,
+        model_id="webgpu_boost_e2e",
+        voice_changer_type="RVC",
+        inferencer_type="onnxRVC",
+        model_file=rvc_path,
+        index_file=index_path,
+        is_f0=True,
+        sample_rate=40000,
+        emb_channels=768,
+        chunk_sec=0.08,
+        pitch_estimator="rmvpe",
+        index_ratio=0.6,
+        formant_shift=0.0,
+    )
+    snap = [
+        SessionSnapshot(
+            model_id="webgpu_boost_e2e",
+            chunk_sec=0.08,
+            extra_frame_sec=0.40,
+            boost_mode=True,
+            noise_gate=-40.0,
+            pitch_shift=0,
+            index_ratio=0.6,
+            formant_shift=0.0,
+            pitch_estimator="rmvpe",
+        )
+    ]
+    pipe = RVCPipeline(slot, device=webgpu_dev.id, extra_frame_sec=0.40, snapshot_getter=lambda: snap[0])
+    runner = pipe._boost_fused_runner
+    assert runner is not None
+    assert runner._webgpu_graph_enabled is True
+    assert runner.has_index is True
+    assert pipe.boost_index_active is True
+
+    cached_model = onnx.load(str(runner.cache_path), load_external_data=False)
+    assert "p_len" not in [i.name for i in cached_model.graph.input]
+    assert "prev_rng_phase" in [i.name for i in cached_model.graph.input]
+    assert not any(
+        n.op_type in ("RandomNormalLike", "RandomUniformLike", "STFT", "GRU") for n in cached_model.graph.node
+    )
+
+    # Active, pitch-shifted, silence-gated, and reset execution.
+    rng = np.random.default_rng(77)
+    for step in range(4):
+        if step == 2:
+            snap[0] = snap[0].model_copy(update={"pitch_shift": 3})
+        out = pipe.run(rng.uniform(0.05, 0.25, 1280).astype(np.float32), real_crossfade_sec=0.03)
+        assert np.all(np.isfinite(out))
+
+    snap[0] = snap[0].model_copy(update={"noise_gate": -1.0})
+    for _ in range(10):
+        sil_out = pipe.run(np.zeros(1280, dtype=np.float32), real_crossfade_sec=0.03)
+        assert np.all(np.isfinite(sil_out))
+        if not pipe.is_gate_open:
+            break
+    assert pipe.is_gate_open is False
+
+    pipe.reset_buffers()
+    snap[0] = snap[0].model_copy(update={"noise_gate": -40.0, "pitch_shift": 0})
+    steady_chunk = rng.uniform(0.05, 0.25, 1280).astype(np.float32)
+    for _ in range(4):
+        out = pipe.run(steady_chunk, real_crossfade_sec=0.03)
+        assert np.all(np.isfinite(out))
+
+    gc.disable()
+    tracemalloc.start()
+    try:
+        for _ in range(6):
+            pipe.run(steady_chunk, real_crossfade_sec=0.03)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+        gc.enable()
+    assert peak < 4096, f"Expected WebGPU Boost steady-state peak < 4096 B, got {peak} B"
+
+    # Profile a separate non-captured session on the cached graph to verify 0 CPUExecutionProvider nodes.
+    from vcclient.device.providers.webgpu import find_webgpu_ep_device
+
+    ep_dev = find_webgpu_ep_device()
+    assert ep_dev is not None
+    so_prof = ort.SessionOptions()
+    so_prof.log_severity_level = 3
+    so_prof.enable_profiling = True
+    so_prof.profile_file_prefix = str(tmp_path / "wgpu_e2e_prof")
+    so_prof.add_provider_for_devices(
+        [ep_dev],
+        {
+            "adapterIndex": str(webgpu_dev.device_index),
+            "powerPreference": "high-performance",
+            "validationMode": "disabled",
+            "enableFeatures": "subgroupMatrix",
+            "enableInt64": "1",
+        },
+    )
+    prof_sess = ort.InferenceSession(str(runner.cache_path), sess_options=so_prof)
+    prof_feed: dict[str, np.ndarray] = {}
+    for inp in prof_sess.get_inputs():
+        shp = [int(d) for d in inp.shape]
+        prof_feed[inp.name] = np.zeros(shp, dtype=np.float32)
+    prof_sess.run(None, prof_feed)
+    prof_path = prof_sess.end_profiling()
+    events = json.loads(Path(prof_path).read_text(encoding="utf-8"))
+    cpu_nodes = [
+        e["name"]
+        for e in events
+        if e.get("cat") == "Node" and e.get("args", {}).get("provider") == "CPUExecutionProvider"
+    ]
+    assert cpu_nodes == [], f"Unexpected CPU fallback nodes on WebGPU Boost graph: {cpu_nodes}"
+    runner.close()
+    del prof_sess, pipe, runner
+    gc.collect()

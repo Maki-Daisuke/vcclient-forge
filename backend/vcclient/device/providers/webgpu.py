@@ -286,14 +286,34 @@ def detect_webgpu_devices() -> list[DeviceConfig]:
 def configure_webgpu_session_options(
     so: onnxruntime.SessionOptions,
     device: DeviceConfig,
+    *,
+    patch_type: str | None = None,
 ) -> None:
     """Bind WebGpuExecutionProvider and target adapterIndex on SessionOptions."""
+    is_boost_fused = patch_type == "rvc_boost_fused"
+    if is_boost_fused:
+        so.intra_op_num_threads = 1
+        so.inter_op_num_threads = 1
+        so.add_session_config_entry("session.intra_op.allow_spinning", "0")
+
     if hasattr(onnxruntime, "get_ep_devices") and hasattr(so, "add_provider_for_devices"):
         target_dev = find_webgpu_ep_device()
         if target_dev is not None:
-            opts = {
+            opts: dict[str, str] = {
                 "adapterIndex": str(device.device_index),
                 "powerPreference": "high-performance",
+                "validationMode": "disabled",
+                "enableFeatures": "subgroupMatrix",
             }
+            if is_boost_fused:
+                opts["enableInt64"] = "1"
+                opts["enableGraphCapture"] = "1"
+                opts["maxNumPendingDispatches"] = "64"
             so.add_provider_for_devices([target_dev], opts)
-            logger.info("Bound WebGPU EP device: %s (adapterIndex=%s)", device.name, device.device_index)
+            logger.info(
+                "Bound WebGPU EP device: %s (adapterIndex=%s, graph_capture=%s, max_pending=%s)",
+                device.name,
+                device.device_index,
+                opts.get("enableGraphCapture", "0"),
+                opts.get("maxNumPendingDispatches", "default"),
+            )

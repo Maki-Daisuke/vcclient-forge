@@ -61,7 +61,7 @@ Measured through `RVCPipeline(..., boost_mode=False|True)` (`10` warmups + `60` 
 
 ### `CUDA` Selective FP16 & CUDA Graph Measurements (RTX 4090 `P0` / `P2`)
 
-With `backend/vcclient/device/fp16_patch.py` (`FP16_PATCH_VERSION = "v2"`, introduced in `BOOST_RECIPE_VERSION = "v10"`, currently `"v13"`), canonical `.onnx` assets remain FP32 while derived Boost caches convert:
+With `backend/vcclient/device/fp16_patch.py` (`FP16_PATCH_VERSION = "v2"`, introduced in `BOOST_RECIPE_VERSION = "v10"`, currently `"v14"`), canonical `.onnx` assets remain FP32 while derived Boost caches convert:
 
 - **Embedders (`ContentVec`, `rinna_hubert_base`)**: Transformer layers to `FLOAT16`, keeping `feature_extractor` and `InstanceNormalization` in `FLOAT32`.
 - **`RMVPE`**: ResU-Net subgraph to `FLOAT16` (reusing `_convert_rmvpe_resunet_to_fp16`), keeping `STFT` / Mel extraction, integer `Shape`/`Pad` math, and `BiGRU`/decode in `FLOAT32`/`INT64`.
@@ -212,16 +212,32 @@ Measured through production `RVCPipeline` on `minagi` (`40 kHz`, `768-ch`, `rinn
 - Standalone subgraph benchmarks at Tsukuyomi scale (`ntotal = 306,258`, `d = 768`, `nlist = 7,852`, `L_max = 160`, `258.5 MB` shared `.bin`, `4` queries): `CUDA + CG 0.061 ms`, `DirectML 1.24.4 0.172–0.179 ms`, `CPU 8T 0.293 ms`, `TensorRT-RTX 0.786 ms` (`0` CPU fallback, `0` Memcpy).
 - Functional verification (latency benchmarks not yet recorded): confirmed working on Intel GPU and Apple M2 MacBook (`MLX`).
 
+### Linux WebGPU (`AMD Radeon RX 9060 XT (RADV GFX1200)`) Production `RVCPipeline` Measurements
+
+Measured on **Ubuntu 26.04.1 LTS (x86_64), AMD Radeon RX 9060 XT (`RADV GFX1200`, Mesa `26.2.4`)** with `onnxruntime 1.32.0` and `onnxruntime-ep-webgpu 0.6.0`, using `黄琴海月` (`VbVWuFL4BHwJ`, `40 kHz`, `v3.0`, `is_f0=True`, `contentvec`, `emb_channels=768`), `chunk_sec = 0.08`, `extra_frame_sec = 0.31` (`convert_size = 7,040` samples / `440.0 ms`, `enc_frames = 42`), `index_ratio = 0.0`, `formant_shift = 0.0`, `noise_gate = -60.0`, RNNoise OFF, synthetic harmonic audio (`220 Hz` with vibrato), `3` pipeline warmup + `10` extra warmup + `50` measured unpaced chunks (`nonfinite = 0`):
+
+| Pitch Estimator | Standard `mean / p50 / p95` (`ms`) | Boost `v13` (Host IOBinding) `mean / p50 / p95` (`ms`) | Boost `v14` (Graph Capture + Zero-CPU) `mean / p50 / p95` (`ms`) | Boost `v14` `std` / Warm Init | CPU Fallback Nodes (`v14`) |
+| --- | --- | --- | --- | --- | ---: |
+| **`RMVPE`** | `51.38 / 50.25 / 59.40` | `38.05 / 36.43 / 46.74` (`std 3.61`) | **`32.99 / 32.62 / 37.27`** | `1.87 ms` / `0.85 s` | **`0`** (`1,885` nodes, `438.1 MB`) |
+| **`FCPE`** | `38.62 / 36.53 / 46.08` | — | **`22.08 / 22.01 / 22.80`** | `0.38 ms` / `0.56 s` | **`0`** (`1,345` nodes, `276.6 MB`) |
+
+Key findings from Linux WebGPU optimization (`v14`):
+
+- **Why `enableInt64="1"` is scoped strictly to Boost Mode (`patch_type == "rvc_boost_fused"`)**: `onnxruntime-ep-webgpu` emulates `INT64` via standard WGSL `vec2<u32>` (requiring no hardware `shader-int64` extension, verified on both RADV and `llvmpipe`). Enabling it on un-folded dynamic-shape Standard Mode graphs pushes shape math onto the GPU and doubles `RMVPE` Standard latency (`51.67 -> 104.96 ms p50`). In Boost Mode, static `ORT_ENABLE_BASIC` pre-optimization folds `Shape`/`Range`/`ConstantOfShape` chains first, so `enableInt64="1"` eliminates remaining `INT64` fallbacks (RMVPE post-`ArgMax` windowing and SQ8 IVF index offsets) with zero CPU fallback.
+- **Why `maxNumPendingDispatches="64"` is scoped strictly to Graph Capture**: Raising pending dispatches above the default `16` degrades non-captured streaming (losing CPU-encode / GPU-execution overlap: `51.4 -> 54.5 ms` at `256` and `67.7 ms` at `4096`), whereas pairing `"64"` with `enableGraphCapture="1"` reduces replay batching overhead.
+- **Why WebGPU skips 1D->2D `Conv`/`ConvTranspose` promotion and `NCHW`**: ORT's `NhWcTransformer` natively optimizes 1D `Conv` in channels-last `vec4` form (`preferredLayout="NCHW"` regressed `36.9 -> 114.0 ms`; 1D->2D `Conv`/`ConvTranspose` and `1x1 Conv -> MatMul` regressed RVC from `19.25 -> 20.39–21.92 ms`).
+- **Real-world speech/SQ8-index latency & non-AMD WebGPU**: Subjective listening tests, real Japanese speech parity, SQ8 index end-to-end latency benchmarks, and Intel/NVIDIA/ARM64 Vulkan drivers remain unmeasured on WebGPU.
+
 ### Unmeasured Hardware Targets
 
 Performance and runtime behavior have **not** been measured on:
 
-- In-graph SQ8 index Boost Mode latency benchmarks on `OpenVINO` GPU and `MLX` (functional operation confirmed on Intel GPU and Apple M2), and both functionality and performance on `WebGPU` (Linux)
+- In-graph SQ8 index Boost Mode latency benchmarks on `OpenVINO` GPU, `MLX`, and `WebGPU` (functional operation confirmed on Intel GPU, Apple M2, and Linux WebGPU)
 - NVIDIA Turing GPUs (`RTX 20` / `GTX 16`) under `CUDAExecutionProvider` Boost CUDA Graph or `NvTensorRTRTXExecutionProvider` Boost
 - Intel OpenVINO NPU
 - Apple Silicon variants beyond M2 (M1 / M3 / M4) under `MLXExecutionProvider`
-- AMD Radeon GPUs under DirectML and Linux WebGPU (Vulkan)
-- Intel GPUs under Linux WebGPU (Vulkan)
+- AMD Radeon GPUs under DirectML
+- Intel GPUs under Linux WebGPU (Vulkan), and WebGPU `noF0`/real-speech listening tests
 - `noF0` models and subjective listening tests on Intel Arc 140V
 - Singing voices and additional speakers beyond `jvs001`–`jvs003.wav` (and synthetic 4 s audio on RTX 3050 Laptop)
 
@@ -271,7 +287,7 @@ EP-specific lowering and runtime binding:
 - **`cpu`**: Applies per-channel `QUInt8` dynamic quantization to embedder Transformer `MatMul` ops via the shared `CpuOnnxCacheDir` cache (`resolve_or_build_cpu_embedder_payload()`, keeping `feature_extractor`, pitch estimators, and `RVC` in `FLOAT32`). Uses FP32 Conv1D for FCPE's STFT in Standard and Boost modes. RMVPE keeps native STFT. Both modes enable intra-op spinning with `session.force_spinning_stop="1"`.
 - **`openvino`**: Promotes RVC `Resize` to 4D during fusion on GPU, keeps `EXECUTION_MODE_HINT="ACCURACY"` (avoiding SineGen `Gather`/`ScatterND` f16/f32 mismatch), bakes `rvc_p_len` (required for oneDNN FP16 Conv primitive selection), applies selective FP16 (`fp16_patch.py` `v2`, keeping `cond_layer` and `dec/cond` FP32 to prevent `+20% to +38%` RMS inflation, plus FCPE Conformer-backbone selective FP16 via `fold_fcpe_squeeze_if()` + `convert_fcpe_to_selective_fp16()`), enables `rewrite_stft_nodes_to_conv1d()` specifically for `FCPE` (cutting `FCPE` latency to `11.83 ms` on `あみたろ` and `21.56 ms` on `Iroha` unpaced in `v9`), and promotes RVC 1D `ConvTranspose` nodes to 2D (`rewrite_1d_conv_transpose_to_2d()`) specifically for `RMVPE` (preventing oneDNN `conv:any+ocl:ref:any` fallback triggered when RMVPE's `GRU` disables graph-wide `aBcd16b` blocked layouts). Skips monolithic fusion on NPU because the RVC vocoder falls back to CPU.
 - **`mlx`**: Applies selective FP16 (embedder, `FCPE` Conformer backbone via `fold_fcpe_squeeze_if()` + `convert_fcpe_to_selective_fp16()`, and trimmed `RVC`), bakes `rvc_p_len`, and rewrites `FCPE` onesided `STFT` nodes to constant DFT `Conv1D` graphs (`rewrite_stft_nodes_to_conv1d()` with explicit `pads=[0, 0]`). Skips monolithic fusion when `is_f0` and `pitch_estimator_type != "fcpe"`, and falls back to Standard Mode if `MLXExecutionProvider` is absent from the created session.
-- **`webgpu`**: Applies selective FP16 (embedder, `RMVPE` ResU-Net / `FCPE` Conformer backbone, and trimmed `RVC`), bakes `rvc_p_len`, rewrites onesided `STFT` nodes to constant DFT `Conv1D` graphs for F0 models, and unrolls `RMVPE`'s static-length bidirectional `GRU` (`rewrite_static_bigru_to_unrolled()`) into a batched bidirectional input projection `MatMul` plus `T`-step parallel-direction recurrence using `<= 8`-way tree `Split`/`Concat` (staying within WebGPU's `maxStorageBuffersPerShaderStage = 16` limit). Keeps execution GPU-only with double-buffered host `IOBinding` (no CPU offloading).
+- **`webgpu`**: Configures `validationMode="disabled"` and `enableFeatures="subgroupMatrix"` across WebGPU sessions, and scopes `enableInt64="1"` (portable WGSL `vec2<u32>` emulation), `enableGraphCapture="1"`, `maxNumPendingDispatches="64"`, and 1-thread non-spinning `SessionOptions` strictly to `patch_type == "rvc_boost_fused"`. Runs static-shape `ORT_ENABLE_BASIC` pre-optimization (`_optimize_static_onnx_basic`) on trimmed `RVC`, `Embedder`, and `PitchEstimator` subgraphs before selective FP16 (folding `Shape`/`Range`/`ConstantOfShape` and fusing `LayerNormalization`), bakes `rvc_p_len`, rewrites onesided `STFT` nodes to constant DFT `Conv1D` graphs for F0 models, compacts static `RMVPE` `BiGRU` unrolling (`rewrite_static_bigru_to_unrolled()` with pre-folded update/reset biases and `<= 8`-way tree `Split`/`Concat`), and replaces `Random*` ops with an in-graph GPU PRNG (`rewrite_webgpu_cpu_fallback_nodes()` driven by ping-pong `prev_rng_phase -> next_rng_phase`). Runs `BoostFusedRunner` with dual `gpu_graph_id` (`"0" | "1"`) ping-pong capture on session-scoped `"webgpu"` `OrtValue`s, issuing single-H2D (`audio`) and single-D2H (`audio_out` via `ort.copy_tensors`) steady-state transfers with lazy `pitchf` readback in `advance_silence()` and `release_captured_graph` teardown. Falls back cleanly to Standard Mode if `WebGpuExecutionProvider` is absent from the created session.
 - **Non-standard RVC fallback**: `is_standard_boostable_rvc_graph()` skips specialization for graphs with unexpected inputs (such as Applio's `"rate"` input) and falls back to Standard Mode.
 
 ### Standard Mode `TensorRT-RTX` Optimizations (Unchanged)
@@ -288,7 +304,7 @@ When `boost_mode=False`, `TensorRT-RTX` continues to benefit from:
 
 Cached derived Boost graphs live under `<tempdir>/vcclient/boost_onnx_cache/` (`BoostOnnxCacheDir`):
 
-- Content-addressed SHA-256 keys (24 hex chars) include `kind` (`"fused"`), `BOOST_RECIPE_VERSION` (`"v13"`), `ort.__version__`, provider/device type, source model fingerprints (size + mtime + path), `embedder_out`, `emb_channels`, `convert_size`, `hop_frames`, `extra_frame_sec`, `trim_plan` (`enc_frames`, `flow_frames`, `dec_frames`), rounded `formant_shift`, `ov_patch`, `cuda_cg`, `bake_p_len`, `rewrite_stft`, `promote_ct2d`, `fp16`, `cpu_emb_q8`, `index_key`, `index_q`, and `index_ext_in`.
+- Content-addressed SHA-256 keys (24 hex chars) include `kind` (`"fused"`), `BOOST_RECIPE_VERSION` (`"v14"`), `ort.__version__`, provider/device type, source model fingerprints (size + mtime + path), `embedder_out`, `emb_channels`, `convert_size`, `hop_frames`, `extra_frame_sec`, `trim_plan` (`enc_frames`, `flow_frames`, `dec_frames`), rounded `formant_shift`, `ov_patch`, `cuda_cg`, `webgpu_cg`, `bake_p_len`, `rewrite_stft`, `promote_ct2d`, `unroll_bigru`, `fp16`, `cpu_emb_q8`, `index_key`, `index_q`, and `index_ext_in`.
 - Writes go to a temporary `.tmp` file, pass `onnx.checker.check_model(str(tmp_path))`, and commit via `os.replace()`.
 - Strict LRU eviction keeps at most `BOOST_CACHE_MAX_ENTRIES = 2` derived `.onnx` files and `BOOST_INDEX_CACHE_MAX_ENTRIES = 2` shared `index_sq8_<hash>.bin` (+ `.meta.json`) files; tiny `.idxref` sidecars track `.onnx -> .bin` references so LRU eviction never deletes a `.bin` referenced by any surviving `.onnx`.
 - Static `[out_samples]` dimensions on `audio_out` allow cache hits to read `out_samples` directly from session metadata without re-probing.

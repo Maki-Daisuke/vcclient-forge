@@ -16,9 +16,11 @@ formant warping, Mel quantization, and progressively trimmed RVC into one static
   double-buffered host `IOBinding`; ORT stops spinning workers after each inference.
 - `mlx`: selective FP16, baked `rvc_p_len`, and `STFT -> Conv1D` rewrite for `FCPE` / `noF0`
   models with double-buffered host `IOBinding` (`RMVPE` skips monolithic MLX fusion).
-- `webgpu`: selective FP16, baked `rvc_p_len`, `STFT -> Conv1D` rewrite for F0 models, and static
-  `RMVPE` `BiGRU` parallel unrolling (`rewrite_static_bigru_to_unrolled`) with double-buffered host
-  `IOBinding`.
+- `webgpu`: static `ORT_ENABLE_BASIC` pre-optimization before selective FP16, baked `rvc_p_len`,
+  `STFT -> Conv1D` rewrite for F0 models, compact static `RMVPE` `BiGRU` parallel unrolling
+  (`rewrite_static_bigru_to_unrolled`), in-graph GPU PRNG (`rewrite_webgpu_cpu_fallback_nodes`),
+  `enableInt64=1`, and `enableGraphCapture=1` with dual `gpu_graph_id` ping-pong on `"webgpu"`
+  `OrtValue`s (single-H2D / single-D2H steady state).
 - CPU fallback: double-buffered host `IOBinding`.
 """
 
@@ -30,7 +32,7 @@ import math
 import os
 import tempfile
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -63,7 +65,7 @@ from .tensorrt_rtx_patch import _convert_rmvpe_resunet_to_fp16
 
 BoostOnnxCacheDir = Path(tempfile.gettempdir()) / "vcclient" / "boost_onnx_cache"
 BOOST_CACHE_MAX_ENTRIES = 2
-BOOST_RECIPE_VERSION = "v13"
+BOOST_RECIPE_VERSION = "v14"
 
 _RMVPE_HOP_SAMPLES = 160
 _RMVPE_BLOCK_FRAMES = 32
@@ -1363,20 +1365,24 @@ def rewrite_static_bigru_to_unrolled(
 
         pfx = f"__bigru_unroll_{rewritten}"
         w_t = np.ascontiguousarray(np.transpose(W, (0, 2, 1)))
-        wb = np.ascontiguousarray(bias[:, : 3 * hidden_size].reshape(2, 1, 3 * hidden_size))
+        # Pre-fold Rb for update/reset gates into Wb so each step runs one batched Add+Sigmoid.
+        wb_raw = bias[:, : 3 * hidden_size].copy()
+        wb_raw[:, : 2 * hidden_size] += bias[:, 3 * hidden_size : 5 * hidden_size]
+        wb = np.ascontiguousarray(wb_raw.reshape(2, 1, 3 * hidden_size))
         r_t = np.ascontiguousarray(np.transpose(R, (0, 2, 1)))
-        rb = np.ascontiguousarray(bias[:, 3 * hidden_size :].reshape(2, 1, 3 * hidden_size))
+        rb_h = np.ascontiguousarray(bias[:, 5 * hidden_size : 6 * hidden_size].reshape(2, 1, hidden_size))
 
         new_inits.extend(
             [
                 numpy_helper.from_array(w_t, f"{pfx}_WT"),
                 numpy_helper.from_array(wb, f"{pfx}_Wb"),
                 numpy_helper.from_array(r_t, f"{pfx}_RT"),
-                numpy_helper.from_array(rb, f"{pfx}_Rb"),
+                numpy_helper.from_array(rb_h, f"{pfx}_Rb_h"),
                 numpy_helper.from_array(np.ascontiguousarray(h0_arr), f"{pfx}_h0"),
                 numpy_helper.from_array(np.arange(seq_len - 1, -1, -1, dtype=np.int64), f"{pfx}_rev"),
                 numpy_helper.from_array(np.array([1, seq_len, input_size], dtype=np.int64), f"{pfx}_s1TI"),
-                numpy_helper.from_array(np.array([hidden_size] * 3, dtype=np.int64), f"{pfx}_sp3"),
+                numpy_helper.from_array(np.array([2 * hidden_size, hidden_size], dtype=np.int64), f"{pfx}_sp2h_h"),
+                numpy_helper.from_array(np.array([hidden_size, hidden_size], dtype=np.int64), f"{pfx}_sp_h_h"),
                 numpy_helper.from_array(np.array([1, 1], dtype=np.int64), f"{pfx}_sp2"),
                 numpy_helper.from_array(np.array([seq_len, 2, 1, hidden_size], dtype=np.int64), f"{pfx}_sout"),
             ]
@@ -1394,18 +1400,15 @@ def rewrite_static_bigru_to_unrolled(
                 helper.make_node("Add", [f"{pfx}_xw0", f"{pfx}_Wb"], [f"{pfx}_xw"], name=f"{pfx}_add_wb"),
                 helper.make_node(
                     "Split",
-                    [f"{pfx}_xw", f"{pfx}_sp3"],
-                    [f"{pfx}_xwz", f"{pfx}_xwr", f"{pfx}_xwh"],
+                    [f"{pfx}_xw", f"{pfx}_sp2h_h"],
+                    [f"{pfx}_xwzr", f"{pfx}_xwh"],
                     axis=2,
                     name=f"{pfx}_split_xw",
                 ),
             ]
         )
-        xwz_t = _append_tree_split_to_unit_slices(
-            new_nodes, new_inits, f"{pfx}_xwz", seq_len, axis=1, prefix=f"{pfx}_tsz", max_fan=max_fan
-        )
-        xwr_t = _append_tree_split_to_unit_slices(
-            new_nodes, new_inits, f"{pfx}_xwr", seq_len, axis=1, prefix=f"{pfx}_tsr", max_fan=max_fan
+        xwzr_t = _append_tree_split_to_unit_slices(
+            new_nodes, new_inits, f"{pfx}_xwzr", seq_len, axis=1, prefix=f"{pfx}_tszr", max_fan=max_fan
         )
         xwh_t = _append_tree_split_to_unit_slices(
             new_nodes, new_inits, f"{pfx}_xwh", seq_len, axis=1, prefix=f"{pfx}_tsh", max_fan=max_fan
@@ -1417,18 +1420,25 @@ def rewrite_static_bigru_to_unrolled(
             new_nodes.extend(
                 [
                     helper.make_node("MatMul", [hp, f"{pfx}_RT"], [f"{pfx}_hr0_{t}"], name=f"{pfx}_mm_r_{t}"),
-                    helper.make_node("Add", [f"{pfx}_hr0_{t}", f"{pfx}_Rb"], [f"{pfx}_hr_{t}"], name=f"{pfx}_rb_{t}"),
                     helper.make_node(
                         "Split",
-                        [f"{pfx}_hr_{t}", f"{pfx}_sp3"],
-                        [f"{pfx}_hrz_{t}", f"{pfx}_hrr_{t}", f"{pfx}_hrh_{t}"],
+                        [f"{pfx}_hr0_{t}", f"{pfx}_sp2h_h"],
+                        [f"{pfx}_hrzr_{t}", f"{pfx}_hrh0_{t}"],
                         axis=2,
                         name=f"{pfx}_sp_hr_{t}",
                     ),
-                    helper.make_node("Add", [xwz_t[t], f"{pfx}_hrz_{t}"], [f"{pfx}_zp_{t}"], name=f"{pfx}_zp_{t}"),
-                    helper.make_node("Sigmoid", [f"{pfx}_zp_{t}"], [f"{pfx}_z_{t}"], name=f"{pfx}_z_{t}"),
-                    helper.make_node("Add", [xwr_t[t], f"{pfx}_hrr_{t}"], [f"{pfx}_rp_{t}"], name=f"{pfx}_rp_{t}"),
-                    helper.make_node("Sigmoid", [f"{pfx}_rp_{t}"], [f"{pfx}_r_{t}"], name=f"{pfx}_r_{t}"),
+                    helper.make_node("Add", [xwzr_t[t], f"{pfx}_hrzr_{t}"], [f"{pfx}_zrp_{t}"], name=f"{pfx}_zrp_{t}"),
+                    helper.make_node("Sigmoid", [f"{pfx}_zrp_{t}"], [f"{pfx}_zr_{t}"], name=f"{pfx}_zr_{t}"),
+                    helper.make_node(
+                        "Split",
+                        [f"{pfx}_zr_{t}", f"{pfx}_sp_h_h"],
+                        [f"{pfx}_z_{t}", f"{pfx}_r_{t}"],
+                        axis=2,
+                        name=f"{pfx}_sp_zr_{t}",
+                    ),
+                    helper.make_node(
+                        "Add", [f"{pfx}_hrh0_{t}", f"{pfx}_Rb_h"], [f"{pfx}_hrh_{t}"], name=f"{pfx}_rbh_{t}"
+                    ),
                     helper.make_node(
                         "Mul", [f"{pfx}_r_{t}", f"{pfx}_hrh_{t}"], [f"{pfx}_rh_{t}"], name=f"{pfx}_rh_{t}"
                     ),
@@ -1477,6 +1487,282 @@ def rewrite_static_bigru_to_unrolled(
     return rewritten
 
 
+def _optimize_static_onnx_basic(
+    model: onnx.ModelProto,
+    static_inputs: list[onnx.ValueInfoProto],
+    extra_inits: list[onnx.TensorProto] | None = None,
+) -> onnx.ModelProto:
+    """Fold static shape chains and fuse LayerNorm via ORT_ENABLE_BASIC before selective FP16."""
+    opset = max(17, _model_default_opset(model))
+    has_default_opset = False
+    for entry in model.opset_import:
+        if entry.domain in ("", "ai.onnx"):
+            entry.version = opset
+            has_default_opset = True
+    if not has_default_opset:
+        model.opset_import.append(helper.make_opsetid("", opset))
+    model.ir_version = max(8, int(model.ir_version))
+
+    del model.graph.input[:]
+    model.graph.input.extend(static_inputs)
+    if extra_inits:
+        existing = {init.name for init in model.graph.initializer}
+        for init in extra_inits:
+            if init.name not in existing:
+                model.graph.initializer.append(init)
+                existing.add(init.name)
+    if opset >= 18:
+        new_inits: list[onnx.TensorProto] = []
+        _normalize_reduce_axes_for_opset18(list(model.graph.node), new_inits, opset)
+        if new_inits:
+            model.graph.initializer.extend(new_inits)
+
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            opt_path = Path(td) / "static_basic.onnx"
+            so = ort.SessionOptions()
+            so.log_severity_level = 3
+            so.intra_op_num_threads = 1
+            so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+            so.optimized_model_filepath = str(opt_path)
+            _ = ort.InferenceSession(model.SerializeToString(), sess_options=so, providers=["CPUExecutionProvider"])
+            return onnx.load(str(opt_path))
+    except Exception as exc:
+        logger.debug("Static ORT_ENABLE_BASIC pre-optimization skipped (%s).", exc)
+        return model
+
+
+_RNG_OPS = frozenset({"RandomNormalLike", "RandomUniformLike", "RandomNormal", "RandomUniform"})
+
+
+def _collect_graph_dtypes_and_shapes(model: onnx.ModelProto) -> tuple[dict[str, int], dict[str, list[int]]]:
+    try:
+        inferred = onnx.shape_inference.infer_shapes(model)
+    except Exception:
+        inferred = model
+    g = inferred.graph
+    dtypes: dict[str, int] = {}
+    shapes: dict[str, list[int]] = {}
+    for vi in list(g.input) + list(g.output) + list(g.value_info):
+        if vi.type.HasField("tensor_type"):
+            tt = vi.type.tensor_type
+            if tt.elem_type:
+                dtypes[vi.name] = int(tt.elem_type)
+            if tt.HasField("shape"):
+                dims = [int(d.dim_value) if d.HasField("dim_value") else -1 for d in tt.shape.dim]
+                if dims and all(d > 0 for d in dims):
+                    shapes[vi.name] = dims
+    for init in g.initializer:
+        dtypes[init.name] = int(init.data_type)
+        shapes[init.name] = [int(d) for d in init.dims]
+    for node in g.node:
+        if not node.output or not node.output[0]:
+            continue
+        out_name = node.output[0]
+        if node.op_type == "Constant":
+            for attr in node.attribute:
+                if attr.name == "value" and attr.HasField("t"):
+                    dtypes[out_name] = int(attr.t.data_type)
+                    shapes[out_name] = [int(d) for d in attr.t.dims]
+                    break
+        elif node.op_type == "ConstantOfShape":
+            dt = int(TensorProto.FLOAT)
+            for attr in node.attribute:
+                if attr.name == "value" and attr.HasField("t"):
+                    dt = int(attr.t.data_type)
+                    break
+            dtypes[out_name] = dt
+        elif node.op_type == "Cast":
+            for attr in node.attribute:
+                if attr.name == "to":
+                    dtypes[out_name] = int(attr.i)
+                    break
+    return dtypes, shapes
+
+
+def rewrite_webgpu_cpu_fallback_nodes(model: onnx.ModelProto) -> int:
+    """Replace `Random*` ops with an in-graph GPU PRNG for WebGPU Graph Capture compatibility.
+
+    Uses a deterministic seed table plus a golden-ratio phase state
+    (`prev_rng_phase: float32[1]` -> `next_rng_phase: float32[1]`) and Box-Muller transform.
+    Returns the number of rewritten RNG nodes.
+    """
+    g = model.graph
+    rng_nodes = [n for n in g.node if n.op_type in _RNG_OPS]
+    if not rng_nodes:
+        return 0
+
+    dtypes, shapes = _collect_graph_dtypes_and_shapes(model)
+    rng_shapes: dict[str, list[int]] = {}
+    missing_like_inputs: list[str] = []
+    for rn in rng_nodes:
+        out_name = rn.output[0]
+        if rn.op_type in ("RandomNormal", "RandomUniform"):
+            shape_attr = next((a for a in rn.attribute if a.name == "shape"), None)
+            if shape_attr is not None:
+                rng_shapes[out_name] = [int(d) for d in shape_attr.ints]
+        elif rn.input and rn.input[0]:
+            shp = shapes.get(rn.input[0])
+            if shp:
+                rng_shapes[out_name] = list(shp)
+            elif rn.input[0] not in missing_like_inputs:
+                missing_like_inputs.append(rn.input[0])
+
+    if missing_like_inputs:
+        probe_model = onnx.ModelProto()
+        probe_model.CopyFrom(model)
+        existing_outs = {o.name for o in probe_model.graph.output}
+        for tname in missing_like_inputs:
+            if tname not in existing_outs:
+                probe_model.graph.output.append(helper.make_tensor_value_info(tname, TensorProto.FLOAT, None))
+                existing_outs.add(tname)
+        so_cpu = ort.SessionOptions()
+        so_cpu.log_severity_level = 3
+        so_cpu.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+        so_cpu.intra_op_num_threads = 1
+        cpu_sess = ort.InferenceSession(
+            probe_model.SerializeToString(), sess_options=so_cpu, providers=["CPUExecutionProvider"]
+        )
+        feed: dict[str, np.ndarray] = {}
+        for inp in cpu_sess.get_inputs():
+            shp = [int(d) if isinstance(d, int) and d > 0 else 1 for d in inp.shape]
+            np_dt: Any = np.float32
+            if inp.type == "tensor(int64)":
+                np_dt = np.int64
+            elif inp.type == "tensor(float16)":
+                np_dt = np.float16
+            elif inp.type == "tensor(bool)":
+                np_dt = np.bool_
+            feed[inp.name] = np.zeros(shp, dtype=np_dt)
+        probed = cpu_sess.run(missing_like_inputs, feed)
+        probed_shapes = {
+            name: [int(d) for d in np.asarray(arr).shape] for name, arr in zip(missing_like_inputs, probed, strict=True)
+        }
+        for rn in rng_nodes:
+            out_name = rn.output[0]
+            if out_name not in rng_shapes and rn.input and rn.input[0] in probed_shapes:
+                rng_shapes[out_name] = probed_shapes[rn.input[0]]
+
+    # Skip RNG replacement if any node's static shape cannot be determined.
+    if not all(rn.output[0] in rng_shapes for rn in rng_nodes):
+        return 0
+
+    g.input.append(helper.make_tensor_value_info("prev_rng_phase", TensorProto.FLOAT, [1]))
+    g.output.append(helper.make_tensor_value_info("next_rng_phase", TensorProto.FLOAT, [1]))
+    g.initializer.extend(
+        [
+            numpy_helper.from_array(np.array([0.38196601125], dtype=np.float32), "__wgpu_rng_step"),
+            numpy_helper.from_array(np.array([0.61803398875], dtype=np.float32), "__wgpu_rng_phi"),
+            numpy_helper.from_array(np.array([1e-6], dtype=np.float32), "__wgpu_rng_eps"),
+            numpy_helper.from_array(np.array([-2.0], dtype=np.float32), "__wgpu_rng_neg2"),
+            numpy_helper.from_array(np.array([2.0 * math.pi], dtype=np.float32), "__wgpu_rng_2pi"),
+        ]
+    )
+    new_nodes: list[onnx.NodeProto] = [
+        helper.make_node("Add", ["prev_rng_phase", "__wgpu_rng_step"], ["__wgpu_rng_adv"], name="__wgpu_rng_adv"),
+        helper.make_node("Floor", ["__wgpu_rng_adv"], ["__wgpu_rng_adv_fl"], name="__wgpu_rng_adv_fl"),
+        helper.make_node("Sub", ["__wgpu_rng_adv", "__wgpu_rng_adv_fl"], ["next_rng_phase"], name="__wgpu_rng_adv_mod"),
+    ]
+
+    rng_gen = np.random.default_rng(0x57475055)
+    n_rng = 0
+    for node in g.node:
+        if node.op_type in _RNG_OPS:
+            out_name = node.output[0]
+            shp = rng_shapes[out_name]
+            attrs = {a.name: helper.get_attribute_value(a) for a in node.attribute}
+            default_dt = dtypes.get(node.input[0], int(TensorProto.FLOAT)) if node.input else int(TensorProto.FLOAT)
+            target_dt = int(attrs.get("dtype", default_dt))
+            if node.op_type in ("RandomUniformLike", "RandomUniform"):
+                low = float(attrs.get("low", 0.0))
+                high = float(attrs.get("high", 1.0))
+                p = f"__wgpu_ru_{n_rng}"
+                u0_name = f"{p}_u0"
+                g.initializer.append(
+                    numpy_helper.from_array(rng_gen.uniform(0.0, 1.0, size=shp).astype(np.float32), u0_name)
+                )
+                new_nodes.extend(
+                    [
+                        helper.make_node("Add", [u0_name, "next_rng_phase"], [f"{p}_s"], name=f"{p}_s"),
+                        helper.make_node("Floor", [f"{p}_s"], [f"{p}_f"], name=f"{p}_f"),
+                    ]
+                )
+                need_post = abs(low) > 0.0 or abs(high - 1.0) > 0.0 or target_dt != TensorProto.FLOAT
+                base_out = f"{p}_u" if need_post else out_name
+                new_nodes.append(helper.make_node("Sub", [f"{p}_s", f"{p}_f"], [base_out], name=f"{p}_sub"))
+                cur = base_out
+                if abs(high - low - 1.0) > 0.0:
+                    sc_name = f"{p}_span"
+                    g.initializer.append(numpy_helper.from_array(np.array([high - low], dtype=np.float32), sc_name))
+                    nxt = f"{p}_sc" if (abs(low) > 0.0 or target_dt != TensorProto.FLOAT) else out_name
+                    new_nodes.append(helper.make_node("Mul", [cur, sc_name], [nxt], name=nxt))
+                    cur = nxt
+                if abs(low) > 0.0:
+                    lo_name = f"{p}_low"
+                    g.initializer.append(numpy_helper.from_array(np.array([low], dtype=np.float32), lo_name))
+                    nxt = f"{p}_lo" if target_dt != TensorProto.FLOAT else out_name
+                    new_nodes.append(helper.make_node("Add", [cur, lo_name], [nxt], name=nxt))
+                    cur = nxt
+                if target_dt != TensorProto.FLOAT and cur != out_name:
+                    new_nodes.append(helper.make_node("Cast", [cur], [out_name], to=target_dt, name=f"{p}_cast"))
+            else:
+                mean = float(attrs.get("mean", 0.0))
+                scale = float(attrs.get("scale", 1.0))
+                p = f"__wgpu_rn_{n_rng}"
+                u1_init = f"{p}_u1_0"
+                u2_init = f"{p}_u2_0"
+                g.initializer.extend(
+                    [
+                        numpy_helper.from_array(rng_gen.uniform(0.0, 1.0, size=shp).astype(np.float32), u1_init),
+                        numpy_helper.from_array(rng_gen.uniform(0.0, 1.0, size=shp).astype(np.float32), u2_init),
+                    ]
+                )
+                need_post = abs(mean) > 0.0 or abs(scale - 1.0) > 0.0 or target_dt != TensorProto.FLOAT
+                z_out = f"{p}_z" if need_post else out_name
+                new_nodes.extend(
+                    [
+                        helper.make_node("Add", [u1_init, "next_rng_phase"], [f"{p}_s1"], name=f"{p}_s1"),
+                        helper.make_node("Floor", [f"{p}_s1"], [f"{p}_f1"], name=f"{p}_f1"),
+                        helper.make_node("Sub", [f"{p}_s1", f"{p}_f1"], [f"{p}_u1r"], name=f"{p}_u1r"),
+                        helper.make_node("Max", [f"{p}_u1r", "__wgpu_rng_eps"], [f"{p}_u1"], name=f"{p}_u1"),
+                        helper.make_node("Mul", ["next_rng_phase", "__wgpu_rng_phi"], [f"{p}_ph2"], name=f"{p}_ph2"),
+                        helper.make_node("Add", [u2_init, f"{p}_ph2"], [f"{p}_s2"], name=f"{p}_s2"),
+                        helper.make_node("Floor", [f"{p}_s2"], [f"{p}_f2"], name=f"{p}_f2"),
+                        helper.make_node("Sub", [f"{p}_s2", f"{p}_f2"], [f"{p}_u2"], name=f"{p}_u2"),
+                        helper.make_node("Log", [f"{p}_u1"], [f"{p}_log"], name=f"{p}_log"),
+                        helper.make_node("Mul", [f"{p}_log", "__wgpu_rng_neg2"], [f"{p}_m2l"], name=f"{p}_m2l"),
+                        helper.make_node("Sqrt", [f"{p}_m2l"], [f"{p}_rad"], name=f"{p}_rad"),
+                        helper.make_node("Mul", [f"{p}_u2", "__wgpu_rng_2pi"], [f"{p}_ang"], name=f"{p}_ang"),
+                        helper.make_node("Cos", [f"{p}_ang"], [f"{p}_cos"], name=f"{p}_cos"),
+                        helper.make_node("Mul", [f"{p}_rad", f"{p}_cos"], [z_out], name=f"{p}_out"),
+                    ]
+                )
+                cur = z_out
+                if abs(scale - 1.0) > 0.0:
+                    sc_name = f"{p}_scale"
+                    g.initializer.append(numpy_helper.from_array(np.array([scale], dtype=np.float32), sc_name))
+                    nxt = f"{p}_sc" if (abs(mean) > 0.0 or target_dt != TensorProto.FLOAT) else out_name
+                    new_nodes.append(helper.make_node("Mul", [cur, sc_name], [nxt], name=nxt))
+                    cur = nxt
+                if abs(mean) > 0.0:
+                    mn_name = f"{p}_mean"
+                    g.initializer.append(numpy_helper.from_array(np.array([mean], dtype=np.float32), mn_name))
+                    nxt = f"{p}_mn" if target_dt != TensorProto.FLOAT else out_name
+                    new_nodes.append(helper.make_node("Add", [cur, mn_name], [nxt], name=nxt))
+                    cur = nxt
+                if target_dt != TensorProto.FLOAT and cur != out_name:
+                    new_nodes.append(helper.make_node("Cast", [cur], [out_name], to=target_dt, name=f"{p}_cast"))
+            n_rng += 1
+        else:
+            new_nodes.append(node)
+
+    del g.node[:]
+    g.node.extend(new_nodes)
+    del g.value_info[:]
+    prune_dead_nodes(g)
+    return n_rng
+
+
 def _load_trimmed_rvc_model(
     rvc_path: Path,
     trim_plan: RvcTrimPlan,
@@ -1514,6 +1800,7 @@ def _build_boost_fused_file(
     formant_shift: float,
     apply_openvino_patch: bool,
     apply_cuda_graph_patch: bool = False,
+    apply_webgpu_graph_patch: bool = False,
     apply_fp16_patch: bool = False,
     apply_cpu_embedder_quant: bool = False,
     bake_p_len: bool = False,
@@ -1528,8 +1815,8 @@ def _build_boost_fused_file(
 
     Returns `(up_frames, out_samples)`.
     """
-    effective_bake_p_len = bake_p_len or apply_cuda_graph_patch
-    effective_rewrite_stft = rewrite_stft or apply_cuda_graph_patch
+    effective_bake_p_len = bake_p_len or apply_cuda_graph_patch or apply_webgpu_graph_patch
+    effective_rewrite_stft = rewrite_stft or apply_cuda_graph_patch or (apply_webgpu_graph_patch and is_f0)
     loaded_rvc = _load_trimmed_rvc_model(rvc_path, trim_plan, apply_openvino_patch=apply_openvino_patch)
     if loaded_rvc is None:
         raise ValueError(f"Model {rvc_path.name} is not compatible with Boost Mode graph fusion.")
@@ -1540,6 +1827,25 @@ def _build_boost_fused_file(
         if n_ct2d > 0:
             logger.info("Promoted %d RVC 1D ConvTranspose node(s) to 2D for OpenVINO.", n_ct2d)
 
+    enc_frames = trim_plan.enc_frames
+    rvc_prebaked_ids = False
+    if apply_webgpu_graph_patch:
+        rvc_static_inputs = [helper.make_tensor_value_info("feats", TensorProto.FLOAT, [1, enc_frames, emb_channels])]
+        if is_f0:
+            rvc_static_inputs.extend(
+                [
+                    helper.make_tensor_value_info("pitch", TensorProto.INT64, [1, enc_frames]),
+                    helper.make_tensor_value_info("pitchf", TensorProto.FLOAT, [1, enc_frames]),
+                ]
+            )
+        rvc_baked_inits = [
+            helper.make_tensor("p_len", TensorProto.INT64, [1], [enc_frames]),
+            helper.make_tensor("sid", TensorProto.INT64, [1], [0]),
+        ]
+        rvc_model = _optimize_static_onnx_basic(rvc_model, rvc_static_inputs, rvc_baked_inits)
+        rvc_init_names = {init.name for init in rvc_model.graph.initializer}
+        rvc_prebaked_ids = "p_len" in rvc_init_names and "sid" in rvc_init_names
+
     if apply_fp16_patch:
         rvc_model, n_rvc_fp16 = convert_rvc_to_selective_fp16(rvc_model)
         if n_rvc_fp16 > 0:
@@ -1547,7 +1853,6 @@ def _build_boost_fused_file(
 
     emb_out_frames = _probe_embedder_out_frames(embedder_path, embedder_output_name, convert_size)
     up_frames = emb_out_frames * 2
-    enc_frames = trim_plan.enc_frames
     apply_formant = is_f0 and abs(formant_shift) >= 1e-6
 
     emb_source: Path | str | bytes = embedder_path
@@ -1560,6 +1865,12 @@ def _build_boost_fused_file(
     del emb_model.graph.output[:]
     emb_model.graph.output.extend(kept_emb_outs)
     prune_dead_nodes(emb_model.graph)
+    if apply_webgpu_graph_patch:
+        emb_in_name = emb_model.graph.input[0].name
+        emb_model = _optimize_static_onnx_basic(
+            emb_model,
+            [helper.make_tensor_value_info(emb_in_name, TensorProto.FLOAT, [1, convert_size])],
+        )
     if apply_fp16_patch:
         emb_model, n_emb_fp16 = convert_embedder_to_selective_fp16(emb_model)
         if n_emb_fp16 > 0:
@@ -1579,11 +1890,14 @@ def _build_boost_fused_file(
     inputs: list[onnx.ValueInfoProto] = [
         helper.make_tensor_value_info("audio", TensorProto.FLOAT, [1, convert_size]),
     ]
+    existing_inits = {init.name for init in inits}
     if effective_bake_p_len:
-        inits.append(helper.make_tensor("rvc_p_len", TensorProto.INT64, [1], [enc_frames]))
+        if not (rvc_prebaked_ids or "rvc_p_len" in existing_inits):
+            inits.append(helper.make_tensor("rvc_p_len", TensorProto.INT64, [1], [enc_frames]))
     else:
         inputs.append(helper.make_tensor_value_info("p_len", TensorProto.INT64, [1]))
-    inits.append(helper.make_tensor("rvc_sid", TensorProto.INT64, [1], [0]))
+    if not (rvc_prebaked_ids or "rvc_sid" in existing_inits):
+        inits.append(helper.make_tensor("rvc_sid", TensorProto.INT64, [1], [0]))
 
     for node in emb_model.graph.node:
         for i, val in enumerate(node.input):
@@ -1663,6 +1977,9 @@ def _build_boost_fused_file(
         del pitch_model.graph.output[:]
         pitch_model.graph.output.extend(kept_f0_outs)
         prune_dead_nodes(pitch_model.graph)
+        orig_pitch_in_names = [inp.name for inp in pitch_model.graph.input]
+        stft_rewritten_early = False
+        rmvpe_prebaked_threshold = False
         if pitch_estimator_type == "fcpe":
             rewritten_splits = rewrite_fcpe_splits_to_slices(pitch_model.graph)
             if rewritten_splits > 0:
@@ -1674,9 +1991,40 @@ def _build_boost_fused_file(
                 folded_ifs = fold_fcpe_squeeze_if(pitch_model.graph)
                 if folded_ifs > 0:
                     logger.info("Folded %d FCPE Squeeze If guard(s) for selective FP16.", folded_ifs)
+            if apply_webgpu_graph_patch:
+                if effective_rewrite_stft:
+                    rewritten_stft = rewrite_stft_nodes_to_conv1d(pitch_model.graph)
+                    stft_rewritten_early = True
+                    if rewritten_stft > 0:
+                        logger.info("Rewrote %d FCPE STFT node(s) to Conv1D DFT.", rewritten_stft)
+                fcpe_in_orig = orig_pitch_in_names[0]
+                pitch_model = _optimize_static_onnx_basic(
+                    pitch_model,
+                    [helper.make_tensor_value_info(fcpe_in_orig, TensorProto.FLOAT, [1, f0_in_samples, 1])],
+                )
+            if apply_fp16_patch:
                 pitch_model, n_fcpe_fp16 = convert_fcpe_to_selective_fp16(pitch_model)
                 if n_fcpe_fp16 > 0:
                     logger.info("Converted %d FCPE Conformer fused node(s) to selective FP16.", n_fcpe_fp16)
+        elif apply_webgpu_graph_patch and pitch_estimator_type == "rmvpe":
+            if effective_rewrite_stft:
+                rewritten_stft = rewrite_stft_nodes_to_conv1d(pitch_model.graph)
+                stft_rewritten_early = True
+                if rewritten_stft > 0:
+                    logger.info("Rewrote %d RMVPE STFT node(s) to Conv1D DFT.", rewritten_stft)
+            rmv_wave_orig = "waveform" if "waveform" in orig_pitch_in_names else orig_pitch_in_names[0]
+            th_shape = [1] if th_rank == 1 else []
+            rmv_extra = (
+                [helper.make_tensor("threshold", TensorProto.FLOAT, th_shape, [_RMVPE_THRESHOLD_VALUE])]
+                if "threshold" in orig_pitch_in_names
+                else None
+            )
+            pitch_model = _optimize_static_onnx_basic(
+                pitch_model,
+                [helper.make_tensor_value_info(rmv_wave_orig, TensorProto.FLOAT, [1, f0_in_samples])],
+                rmv_extra,
+            )
+            rmvpe_prebaked_threshold = "threshold" in {init.name for init in pitch_model.graph.initializer}
         if apply_fp16_patch and pitch_estimator_type == "rmvpe":
             pitch_model, n_rmv_fp16 = _convert_rmvpe_resunet_to_fp16(pitch_model)
             if n_rmv_fp16 > 0:
@@ -1689,7 +2037,7 @@ def _build_boost_fused_file(
                     unrolled_gru,
                     f0_out_frames,
                 )
-        if effective_rewrite_stft:
+        if effective_rewrite_stft and not stft_rewritten_early:
             rewritten_stft = rewrite_stft_nodes_to_conv1d(pitch_model.graph)
             if rewritten_stft > 0:
                 logger.info(
@@ -1701,7 +2049,7 @@ def _build_boost_fused_file(
         max_opset = max(max_opset, _model_default_opset(pitch_model))
         max_ir = max(max_ir, int(pitch_model.ir_version))
 
-        pitch_in_names = [inp.name for inp in pitch_model.graph.input]
+        pitch_in_names = orig_pitch_in_names
         prefix_graph(pitch_model.graph, "f0_")
         inits.extend(pitch_model.graph.initializer)
 
@@ -1709,7 +2057,8 @@ def _build_boost_fused_file(
             rmv_wave_name = "f0_waveform" if "waveform" in pitch_in_names else "f0_" + pitch_in_names[0]
             th_name = "f0_threshold"
             th_shape = [1] if th_rank == 1 else []
-            inits.append(helper.make_tensor(th_name, TensorProto.FLOAT, th_shape, [_RMVPE_THRESHOLD_VALUE]))
+            if not (rmvpe_prebaked_threshold or th_name in {init.name for init in pitch_model.graph.initializer}):
+                inits.append(helper.make_tensor(th_name, TensorProto.FLOAT, th_shape, [_RMVPE_THRESHOLD_VALUE]))
             if mode == "slice":
                 inits.extend(
                     [
@@ -1960,13 +2309,21 @@ def _build_boost_fused_file(
     graph = helper.make_graph(nodes, "vcforge_boost_fused", inputs, outputs, initializer=inits)
     model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", max_opset)])
     model.ir_version = max_ir
+    if apply_webgpu_graph_patch:
+        n_rng = rewrite_webgpu_cpu_fallback_nodes(model)
+        if n_rng > 0:
+            logger.info("Rewrote %d Random* node(s) to in-graph GPU PRNG for WebGPU.", n_rng)
     onnx.save(model, str(out_path))
 
     return (up_frames, out_samples)
 
 
+def _copy_webgpu_tensors(src: Sequence[ort.OrtValue], dst: Sequence[ort.OrtValue]) -> None:
+    ort.copy_tensors(src, dst)
+
+
 class BoostFusedRunner:
-    """Single-session static-shape Boost runner with host, fixed GPU, or CUDA Graph `IOBinding`."""
+    """Single-session static-shape Boost runner with host, fixed GPU, CUDA Graph, or WebGPU Graph `IOBinding`."""
 
     def __init__(
         self,
@@ -1981,6 +2338,7 @@ class BoostFusedRunner:
         out_samples: int,
         is_f0: bool,
         cuda_graph_enabled: bool = False,
+        webgpu_graph_enabled: bool = False,
         fixed_gpu_iobinding: bool = False,
         bake_p_len: bool = False,
         device_index: int = 0,
@@ -2001,7 +2359,8 @@ class BoostFusedRunner:
         self.out_samples = out_samples
         self.is_f0 = is_f0
         self.cuda_graph_enabled = cuda_graph_enabled
-        self._has_p_len_input = not (cuda_graph_enabled or bake_p_len)
+        self._webgpu_graph_enabled = False
+        self._has_p_len_input = not (cuda_graph_enabled or webgpu_graph_enabled or bake_p_len)
         self._fixed_gpu_iobinding = False
         self._device_index = device_index
         self.emb_out_frames = emb_out_frames if emb_out_frames > 0 else up_frames // 2
@@ -2013,6 +2372,7 @@ class BoostFusedRunner:
         self._audio_buf = np.empty((1, convert_size), dtype=np.float32)
         self._p_len_buf = np.array([enc_frames], dtype=np.int64)
         self._pitch_scale_buf = np.array([1.0], dtype=np.float32)
+        self._rng_init_buf = np.array([0.13], dtype=np.float32)
         self._out_bufs = (
             np.empty((out_samples,), dtype=np.float32),
             np.empty((out_samples,), dtype=np.float32),
@@ -2045,12 +2405,17 @@ class BoostFusedRunner:
         self._gpu_out: ort.OrtValue | None = None
         self._gpu_pitch_scale: ort.OrtValue | None = None
         self._gpu_pitchf: tuple[ort.OrtValue, ort.OrtValue] | None = None
+        self._gpu_pitchf_dirty: bool = False
+        self._gpu_rng: tuple[ort.OrtValue, ort.OrtValue] | None = None
         self._gpu_retr: tuple[ort.OrtValue, ort.OrtValue] | None = None
         self._gpu_valid_mask: ort.OrtValue | None = None
         self._gpu_index_ratio: ort.OrtValue | None = None
         self._gpu_index_tables: dict[str, ort.OrtValue] = {}
         self._cpu_index_tables: dict[str, ort.OrtValue] = {}
         self._run_options: tuple[ort.RunOptions, ort.RunOptions] | None = None
+        self._captured_webgpu_graph_ids: tuple[int, ...] = ()
+        self._wgpu_out_src: tuple[ort.OrtValue, ...] = ()
+        self._wgpu_out_dsts: tuple[tuple[ort.OrtValue, ...], tuple[ort.OrtValue, ...]] | None = None
         self._last_pitch_shift: int = 0
         self._ov_out: tuple[ort.OrtValue, ort.OrtValue] | None = None
         self._ov_pitchf: tuple[ort.OrtValue, ort.OrtValue] | None = None
@@ -2223,7 +2588,128 @@ class BoostFusedRunner:
                 self._gpu_index_tables.clear()
                 self._fixed_gpu_iobinding = False
 
-        if not self.cuda_graph_enabled and not self._fixed_gpu_iobinding:
+        if webgpu_graph_enabled and not self.cuda_graph_enabled and not self._fixed_gpu_iobinding:
+            try:
+                self._gpu_audio = session.create_ortvalue_from_shape_and_type(
+                    [1, convert_size], np.float32, "webgpu", 0
+                )
+                self._gpu_out = session.create_ortvalue_from_shape_and_type([out_samples], np.float32, "webgpu", 0)
+                self._ov_out = (
+                    ort.OrtValue.ortvalue_from_numpy(self._out_bufs[0]),
+                    ort.OrtValue.ortvalue_from_numpy(self._out_bufs[1]),
+                )
+                self._wgpu_out_src = (self._gpu_out,)
+                self._wgpu_out_dsts = ((self._ov_out[0],), (self._ov_out[1],))
+
+                has_gpu_rng = any(getattr(inp, "name", "") == "prev_rng_phase" for inp in session.get_inputs())
+                needs_ping_pong = is_f0 or has_index or has_gpu_rng
+
+                ro0 = ort.RunOptions()
+                ro0.add_run_config_entry("gpu_graph_id", "0")
+                io0 = session.io_binding()
+                io0.bind_ortvalue_input("audio", self._gpu_audio)
+                io0.bind_ortvalue_output("audio_out", self._gpu_out)
+
+                if needs_ping_pong:
+                    ro1 = ort.RunOptions()
+                    ro1.add_run_config_entry("gpu_graph_id", "1")
+                    io1 = session.io_binding()
+                    io1.bind_ortvalue_input("audio", self._gpu_audio)
+                    io1.bind_ortvalue_output("audio_out", self._gpu_out)
+                    self._run_options = (ro0, ro1)
+                    self._io_bindings = (io0, io1)
+                    self._captured_webgpu_graph_ids = (0, 1)
+                else:
+                    io1 = io0
+                    self._run_options = (ro0, ro0)
+                    self._io_bindings = (io0, io0)
+                    self._captured_webgpu_graph_ids = (0,)
+
+                if is_f0:
+                    assert self._pitchf_bufs is not None
+                    self._gpu_pitch_scale = session.create_ortvalue_from_shape_and_type([1], np.float32, "webgpu", 0)
+                    self._gpu_pitch_scale.update_inplace(self._pitch_scale_buf)
+                    pf_gpu0 = session.create_ortvalue_from_shape_and_type([1, up_frames], np.float32, "webgpu", 0)
+                    pf_gpu1 = session.create_ortvalue_from_shape_and_type([1, up_frames], np.float32, "webgpu", 0)
+                    pf_gpu0.update_inplace(self._pitchf_bufs[0])
+                    pf_gpu1.update_inplace(self._pitchf_bufs[1])
+                    self._gpu_pitchf = (pf_gpu0, pf_gpu1)
+                    self._ov_pitchf = (
+                        ort.OrtValue.ortvalue_from_numpy(self._pitchf_bufs[0]),
+                        ort.OrtValue.ortvalue_from_numpy(self._pitchf_bufs[1]),
+                    )
+                    io0.bind_ortvalue_input("prev_pitchf", pf_gpu0)
+                    io0.bind_ortvalue_input("pitch_scale", self._gpu_pitch_scale)
+                    io0.bind_ortvalue_output("next_pitchf", pf_gpu1)
+                    io1.bind_ortvalue_input("prev_pitchf", pf_gpu1)
+                    io1.bind_ortvalue_input("pitch_scale", self._gpu_pitch_scale)
+                    io1.bind_ortvalue_output("next_pitchf", pf_gpu0)
+
+                if has_gpu_rng:
+                    rng_gpu0 = session.create_ortvalue_from_shape_and_type([1], np.float32, "webgpu", 0)
+                    rng_gpu1 = session.create_ortvalue_from_shape_and_type([1], np.float32, "webgpu", 0)
+                    rng_gpu0.update_inplace(self._rng_init_buf)
+                    rng_gpu1.update_inplace(self._rng_init_buf)
+                    self._gpu_rng = (rng_gpu0, rng_gpu1)
+                    io0.bind_ortvalue_input("prev_rng_phase", rng_gpu0)
+                    io0.bind_ortvalue_output("next_rng_phase", rng_gpu1)
+                    io1.bind_ortvalue_input("prev_rng_phase", rng_gpu1)
+                    io1.bind_ortvalue_output("next_rng_phase", rng_gpu0)
+
+                if has_index:
+                    assert self._retr_bufs is not None
+                    retr_gpu0 = session.create_ortvalue_from_shape_and_type(
+                        [1, self.emb_out_frames, emb_channels], np.float32, "webgpu", 0
+                    )
+                    retr_gpu1 = session.create_ortvalue_from_shape_and_type(
+                        [1, self.emb_out_frames, emb_channels], np.float32, "webgpu", 0
+                    )
+                    retr_gpu0.update_inplace(self._retr_bufs[0])
+                    retr_gpu1.update_inplace(self._retr_bufs[1])
+                    self._gpu_retr = (retr_gpu0, retr_gpu1)
+                    self._ov_retr = (
+                        ort.OrtValue.ortvalue_from_numpy(self._retr_bufs[0]),
+                        ort.OrtValue.ortvalue_from_numpy(self._retr_bufs[1]),
+                    )
+                    self._gpu_valid_mask = session.create_ortvalue_from_shape_and_type(
+                        [1, self.emb_out_frames, 1], np.float32, "webgpu", 0
+                    )
+                    self._gpu_valid_mask.update_inplace(self._valid_mask_buf)
+                    self._gpu_index_ratio = session.create_ortvalue_from_shape_and_type([1], np.float32, "webgpu", 0)
+                    self._gpu_index_ratio.update_inplace(self._index_ratio_buf)
+                    io0.bind_ortvalue_input("prev_retr_feats", retr_gpu0)
+                    io0.bind_ortvalue_input("retr_valid_mask", self._gpu_valid_mask)
+                    io0.bind_ortvalue_input("index_ratio", self._gpu_index_ratio)
+                    io0.bind_ortvalue_output("next_retr_feats", retr_gpu1)
+                    io1.bind_ortvalue_input("prev_retr_feats", retr_gpu1)
+                    io1.bind_ortvalue_input("retr_valid_mask", self._gpu_valid_mask)
+                    io1.bind_ortvalue_input("index_ratio", self._gpu_index_ratio)
+                    io1.bind_ortvalue_output("next_retr_feats", retr_gpu0)
+
+                self._webgpu_graph_enabled = True
+            except (AttributeError, RuntimeError, TypeError, ValueError) as exc:
+                logger.debug(
+                    "WebGPU OrtValue allocation unavailable for graph capture (%s); falling back to host IOBinding.",
+                    exc,
+                )
+                self._gpu_audio = None
+                self._gpu_out = None
+                self._gpu_pitch_scale = None
+                self._gpu_pitchf = None
+                self._gpu_rng = None
+                self._gpu_retr = None
+                self._gpu_valid_mask = None
+                self._gpu_index_ratio = None
+                self._ov_out = None
+                self._ov_pitchf = None
+                self._ov_retr = None
+                self._run_options = None
+                self._captured_webgpu_graph_ids = ()
+                self._wgpu_out_src = ()
+                self._wgpu_out_dsts = None
+                self._webgpu_graph_enabled = False
+
+        if not self.cuda_graph_enabled and not self._fixed_gpu_iobinding and not self._webgpu_graph_enabled:
             self._ov_out = (
                 ort.OrtValue.ortvalue_from_numpy(self._out_bufs[0]),
                 ort.OrtValue.ortvalue_from_numpy(self._out_bufs[1]),
@@ -2255,11 +2741,36 @@ class BoostFusedRunner:
 
         self._slot = 0
 
-    def _copy_d2h(self, gpu_ov: ort.OrtValue, dst_buf: np.ndarray) -> None:
+    def _copy_d2h(
+        self,
+        gpu_ov: ort.OrtValue,
+        dst_buf: np.ndarray,
+        dst_ov: ort.OrtValue | None = None,
+    ) -> None:
         if self._cuda_memcpy_d2h is not None:
             self._cuda_memcpy_d2h(int(dst_buf.ctypes.data), int(gpu_ov.data_ptr()), int(dst_buf.nbytes))
+        elif self._webgpu_graph_enabled:
+            target_ov = dst_ov if dst_ov is not None else ort.OrtValue.ortvalue_from_numpy(dst_buf)
+            _copy_webgpu_tensors((gpu_ov,), (target_ov,))
         else:
             np.copyto(dst_buf, gpu_ov.numpy())
+
+    def close(self) -> None:
+        if not self._captured_webgpu_graph_ids:
+            return
+        ids = self._captured_webgpu_graph_ids
+        self._captured_webgpu_graph_ids = ()
+        release_fn = getattr(self.onnx_session, "release_captured_graph", None)
+        if release_fn is None:
+            return
+        for gid in ids:
+            try:
+                release_fn(gid)
+            except Exception:
+                pass
+
+    def __del__(self) -> None:
+        self.close()
 
     @property
     def pitchf_buffer(self) -> np.ndarray | None:
@@ -2269,12 +2780,16 @@ class BoostFusedRunner:
 
     def reset_buffers(self) -> None:
         self._slot = 0
+        self._gpu_pitchf_dirty = False
         if self._pitchf_bufs is not None:
             self._pitchf_bufs[0].fill(0.0)
             self._pitchf_bufs[1].fill(0.0)
             if self._gpu_pitchf is not None:
                 self._gpu_pitchf[0].update_inplace(self._pitchf_bufs[0])
                 self._gpu_pitchf[1].update_inplace(self._pitchf_bufs[1])
+        if self._gpu_rng is not None:
+            self._gpu_rng[0].update_inplace(self._rng_init_buf)
+            self._gpu_rng[1].update_inplace(self._rng_init_buf)
         if self._retr_bufs is not None:
             self._retr_bufs[0].fill(0.0)
             self._retr_bufs[1].fill(0.0)
@@ -2296,6 +2811,10 @@ class BoostFusedRunner:
             if hop_frames >= buf_len:
                 buf.fill(0.0)
             else:
+                if self._gpu_pitchf is not None and self._gpu_pitchf_dirty:
+                    target_slot = 0 if self._fixed_gpu_iobinding else slot
+                    dst_ov = self._ov_pitchf[slot] if self._ov_pitchf is not None else None
+                    self._copy_d2h(self._gpu_pitchf[target_slot], buf, dst_ov)
                 keep = buf_len - hop_frames
                 np.copyto(scratch[0, :keep], buf[0, hop_frames:])
                 scratch[0, keep:].fill(0.0)
@@ -2303,6 +2822,7 @@ class BoostFusedRunner:
             if self._gpu_pitchf is not None:
                 target_slot = 0 if self._fixed_gpu_iobinding else slot
                 self._gpu_pitchf[target_slot].update_inplace(buf)
+            self._gpu_pitchf_dirty = False
 
         if self._retr_bufs is not None and query_len > 0:
             buf = self._retr_bufs[slot]
@@ -2313,7 +2833,8 @@ class BoostFusedRunner:
             else:
                 if self._gpu_retr is not None:
                     target_slot = 0 if self._fixed_gpu_iobinding else slot
-                    self._copy_d2h(self._gpu_retr[target_slot], buf)
+                    dst_ov = self._ov_retr[slot] if self._ov_retr is not None else None
+                    self._copy_d2h(self._gpu_retr[target_slot], buf, dst_ov)
                 keep = self.emb_out_frames - query_len
                 np.copyto(scratch[0, :keep], buf[0, query_len:])
                 scratch[0, keep:].fill(0.0)
@@ -2373,6 +2894,21 @@ class BoostFusedRunner:
             if self._gpu_pitchf is not None and self._pitchf_bufs is not None:
                 self._copy_d2h(self._gpu_pitchf[next_slot], self._pitchf_bufs[next_slot])
             self._slot = next_slot
+            return out_buf
+
+        if self._webgpu_graph_enabled:
+            assert self._gpu_audio is not None and self._run_options is not None and self._wgpu_out_dsts is not None
+            self._gpu_audio.update_inplace(audio_2d)
+            if self._gpu_pitch_scale is not None and pitch_shift != self._last_pitch_shift:
+                self._pitch_scale_buf[0] = 1.0 if pitch_shift == 0 else float(2.0 ** (pitch_shift / 12.0))
+                self._gpu_pitch_scale.update_inplace(self._pitch_scale_buf)
+                self._last_pitch_shift = pitch_shift
+
+            self.onnx_session.run_with_iobinding(io, self._run_options[slot])
+            _copy_webgpu_tensors(self._wgpu_out_src, self._wgpu_out_dsts[slot])
+            if self._gpu_pitchf is not None:
+                self._gpu_pitchf_dirty = True
+            self._slot = slot ^ 1
             return out_buf
 
         if self._fixed_gpu_iobinding:
@@ -2493,6 +3029,7 @@ def try_build_boost_fused_runner(
     apply_cuda_cg = device.provider == "cuda"
     is_mlx = device.provider == "mlx"
     is_webgpu = device.provider == "webgpu"
+    apply_webgpu_cg = is_webgpu
     bake_p_len = device.provider in ("cuda", "openvino", "directml", "mlx", "webgpu")
     rewrite_stft = apply_cuda_cg or (
         is_f0 and (is_mlx or is_webgpu or ((apply_ov or device.provider == "cpu") and pitch_estimator_type == "fcpe"))
@@ -2525,6 +3062,7 @@ def try_build_boost_fused_runner(
         "formant_shift": formant_key,
         "ov_patch": "resize" if apply_ov else False,
         "cuda_cg": apply_cuda_cg,
+        "webgpu_cg": apply_webgpu_cg,
         "bake_p_len": bake_p_len,
         "rewrite_stft": rewrite_stft,
         "promote_ct2d": promote_conv_transpose_2d,
@@ -2555,6 +3093,7 @@ def try_build_boost_fused_runner(
             formant_shift=formant_key,
             apply_openvino_patch=apply_ov,
             apply_cuda_graph_patch=apply_cuda_cg,
+            apply_webgpu_graph_patch=apply_webgpu_cg,
             apply_fp16_patch=apply_fp16,
             apply_cpu_embedder_quant=apply_cpu_embedder_quant,
             bake_p_len=bake_p_len,
@@ -2596,6 +3135,12 @@ def try_build_boost_fused_runner(
     if is_mlx and "MLXExecutionProvider" not in session.get_providers():
         logger.warning(
             "Boost fused session fell back off MLXExecutionProvider (%s); disabling MLX fused runner.",
+            session.get_providers(),
+        )
+        return None
+    if is_webgpu and "WebGpuExecutionProvider" not in session.get_providers():
+        logger.warning(
+            "Boost fused session fell back off WebGpuExecutionProvider (%s); disabling WebGPU fused runner.",
             session.get_providers(),
         )
         return None
@@ -2655,6 +3200,7 @@ def try_build_boost_fused_runner(
         out_samples=out_samples,
         is_f0=is_f0,
         cuda_graph_enabled=apply_cuda_cg,
+        webgpu_graph_enabled=apply_webgpu_cg,
         fixed_gpu_iobinding=is_trt_rtx,
         bake_p_len=bake_p_len,
         device_index=device.device_index,
@@ -2683,5 +3229,6 @@ __all__ = [
     "rewrite_fcpe_splits_to_slices",
     "rewrite_static_bigru_to_unrolled",
     "rewrite_stft_nodes_to_conv1d",
+    "rewrite_webgpu_cpu_fallback_nodes",
     "try_build_boost_fused_runner",
 ]

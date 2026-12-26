@@ -109,7 +109,30 @@ def test_webgpu_provider_resolution_and_session_options(monkeypatch: pytest.Monk
     configure_webgpu_session_options(so, device=dev)
     so.add_provider_for_devices.assert_called_once_with(
         [ep_dev],
-        {"adapterIndex": "1", "powerPreference": "high-performance"},
+        {
+            "adapterIndex": "1",
+            "powerPreference": "high-performance",
+            "validationMode": "disabled",
+            "enableFeatures": "subgroupMatrix",
+        },
+    )
+
+    boost_so = MagicMock()
+    configure_webgpu_session_options(boost_so, device=dev, patch_type="rvc_boost_fused")
+    assert boost_so.intra_op_num_threads == 1
+    assert boost_so.inter_op_num_threads == 1
+    boost_so.add_session_config_entry.assert_called_once_with("session.intra_op.allow_spinning", "0")
+    boost_so.add_provider_for_devices.assert_called_once_with(
+        [ep_dev],
+        {
+            "adapterIndex": "1",
+            "powerPreference": "high-performance",
+            "validationMode": "disabled",
+            "enableFeatures": "subgroupMatrix",
+            "enableInt64": "1",
+            "enableGraphCapture": "1",
+            "maxNumPendingDispatches": "64",
+        },
     )
 
 
@@ -165,7 +188,12 @@ def test_device_config_create_session_uses_configured_webgpu_options(monkeypatch
         assert providers == ["WebGpuExecutionProvider", "CPUExecutionProvider"]
         mock_so.add_provider_for_devices.assert_called_once_with(
             [ep_dev],
-            {"adapterIndex": "0", "powerPreference": "high-performance"},
+            {
+                "adapterIndex": "0",
+                "powerPreference": "high-performance",
+                "validationMode": "disabled",
+                "enableFeatures": "subgroupMatrix",
+            },
         )
         # Must pass sess_options without overriding providers/provider_options kwargs.
         mock_cls.assert_called_once_with("dummy.onnx", sess_options=mock_so)
