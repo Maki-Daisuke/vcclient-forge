@@ -2,7 +2,7 @@
 
 This tutorial walks through launching VCClient Forge, adding your first voice model, selecting your microphone and headphones, and hearing converted audio for the first time.
 
-<img width="760" alt="VCClient Forge main window" src="https://github.com/user-attachments/assets/8037bfaf-9884-4517-898f-b70766d65674" />
+<img width="760" alt="VCClient Forge main window" src="https://github.com/user-attachments/assets/4d0127b1-9913-4822-9b54-4f9a56c9fdfa" />
 
 ## 1. Launch VCClient Forge
 

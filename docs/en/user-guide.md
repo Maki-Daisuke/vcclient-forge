@@ -2,7 +2,7 @@
 
 This reference describes every control in the VCClient Forge interface in layout order. For step-by-step setup, see [Getting Started](getting-started.md).
 
-<img width="760" alt="VCClient Forge main window" src="https://github.com/user-attachments/assets/8037bfaf-9884-4517-898f-b70766d65674" />
+<img width="760" alt="VCClient Forge main window" src="https://github.com/user-attachments/assets/4d0127b1-9913-4822-9b54-4f9a56c9fdfa" />
 
 ## Header
 
