@@ -60,6 +60,16 @@ Key observations across the five hosts:
   - Apple M2: `188.68 -> 156.64 ms` (`i8`)
 - **Production-path verification (Ryzen 9 7950X)**: Creating all three sessions via unmodified `DeviceConfig(id=0, canonical_id="cpu", provider="cpu", device_type="CPU", name="CPU").create_session(...)` (`os_cpu_count=32` -> `intra_op_num_threads=16`, 80 ms paced, `n=25` after warmup, `model_39cbad9c6e1e.onnx`) measured `p50 65.85 ms` / `p99 74.92 ms` (`6.25` cores, active `provider_options={"CPUExecutionProvider": {}}`). Post-change production-path re-measurements on the other four hosts have not yet been run.
 
+### Why `logical // 2` Approximates Fast Cores Across Topologies
+
+Without OS-specific topology probing (§6), `os.cpu_count()` exposes only the total logical processor count, not physical core counts or P/E-core splits. Halving `logical` maps onto the intended fast-core budget across the three CPU classes measured above:
+
+- **SMT-enabled symmetric CPUs** (e.g., Ryzen 9 7950X `16C/32T`): `logical // 2` equals the physical core count, avoiding SMT sibling contention on SIMD/matrix-heavy MLAS kernels where two hardware threads share the same execution units.
+- **1:1 non-SMT hybrid CPUs** (e.g., Core Ultra 7 268V `4P + 4 LPE = 8T`, Apple M2 `4P + 4E = 8T`, NVIDIA GB10 `10 Cortex-X925 + 10 Cortex-A725 = 20T`): `logical // 2` matches the P/Big-core count, keeping intra-op work off slower E/LPE/A725 cores whose straggler barrier waits inflate `p99` tail latency.
+- **Mixed SMT + hybrid CPUs** (e.g., Core i7-12700H `6P/12T + 8E/8T = 20T`): `logical // 2` (`10`, further capped to `8` in §4) avoids full-logical oversubscription across E-cores in one portable rule.
+
+Section 7 records the trade-off for non-SMT low-core symmetric CPUs (whose thread count is halved) as well as unmeasured E-core-heavy desktop topologies.
+
 ---
 
 ## 4. Why `MAX_CPU_INTRA_OP_THREADS = 8` Caps `logical // 2`
@@ -126,7 +136,7 @@ On `CPUExecutionProvider`, `resolve_or_build_cpu_embedder_payload()` in `backend
 
 ## 7. Known Trade-Offs and Re-Evaluation Triggers
 
-- **Non-SMT low-core symmetric CPUs** (e.g., 4C/4T N100 or older 6C/6T desktops): `logical // 2` halves available threads (`2` or `3`), which would reduce throughput. These processors are already below practical real-time CPU RVC budgets and are outside target CPU hardware.
+- **Non-SMT low-core symmetric CPUs** (e.g., 4C/4T N100 or 6C/6T desktops such as AMD Ryzen 5 3500): `logical // 2` halves available threads (`2` or `3`), reducing throughput. On an observed AMD Ryzen 5 3500 (`6C/6T`), `intra_op_num_threads = 5` outperformed the default `3`, but because these processors are already below practical real-time CPU RVC targets, the `min(8, logical // 2)` rule is kept unchanged rather than adding OS-specific topology probing.
 - **Unmeasured CPU topologies**: E-core-heavy Intel desktops (e.g., Core i9-14900K, Core Ultra 9 285K) and high-core-count workstations (32+ physical cores) have not been measured. If oversubscription or E-core straggling appears on such hardware, `get_default_cpu_intra_op_num_threads()` isolates any future adjustment to one function.
 - **Non-VNNI x86-64 CPUs**: `QUInt8` embedder speedups (§5.3) were measured on an `AVX-512 VNNI` Ryzen 9 7950X. Older non-VNNI `AVX2`-only CPUs have not been measured and may see smaller gains where `DynamicQuantizeLinear` overhead competes with weight-bandwidth savings.
 - **CPU load and tail latency**: In a paced Windows test on Ryzen 9 7950X (ORT 1.32.0, amitaro, 80 ms chunks, 500 ms Extra, no Index), pairing both options lowered Standard RMVPE median conversion time from 62.82 to 54.69 ms while raising average process CPU use from 4.11 to 5.06 core equivalents. Boost RMVPE stayed around 50 ms and fell from 7.22 to 5.03 core equivalents. The measurements cover pipeline execution and exclude audio I/O. The five-architecture thread-count sweep above used the previous spinning policy.
