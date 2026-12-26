@@ -57,10 +57,10 @@ Because `Noise Gate`, `RNNoise`, and `Index` retrieval are disabled and shapes a
 
 | Machine / OS | EP | Boost OFF (RMVPE) | Boost OFF (FCPE) | Boost ON (RMVPE) | Boost ON (FCPE) |
 | --- | --- | ---: | ---: | ---: | ---: |
-| AMD Ryzen 9 7950X + NVIDIA RTX 4090 (Win11) | TensorRT-RTX | TBD | TBD | TBD | TBD |
-| | CUDA | TBD | TBD | TBD | TBD |
-| | DirectML | TBD | TBD | TBD | TBD |
-| | CPU | TBD | TBD | TBD | TBD |
+| AMD Ryzen 9 7950X + NVIDIA RTX 4090 (Win11) | TensorRT-RTX | 10.6 / 13.6 | 6.5 / 7.1 | 6.2 / 6.6 | 4.1 / 4.5 |
+| | CUDA | 28.3 / 35.4 | 20.3 / 27.2 | 8.9 / 9.6 | 6.9 / 7.4 |
+| | DirectML | 23.1 / 24.1 | 20.1 / 21.1 | 6.6 / 7.0 | 5.2 / 5.6 |
+| | CPU | 41.3 / 47.2 | 37.8 / 41.9 | 40.2 / 44.5 | 34.9 / 39.7 |
 | Intel Core Ultra 7 268V + Intel Arc 140V iGPU (Win11) | OpenVINO (GPU) | TBD | TBD | TBD | TBD |
 | | DirectML | TBD | TBD | TBD | TBD |
 | | OpenVINO (CPU) | TBD | TBD | TBD | TBD |
@@ -91,7 +91,7 @@ Notes:
 
 | Host | OS | Package / ORT & EP Versions | Audio Source | Notes |
 | --- | --- | --- | --- | --- |
-| AMD Ryzen 9 7950X + NVIDIA RTX 4090 | Win11 | TBD | TBD | TBD |
+| AMD Ryzen 9 7950X + NVIDIA RTX 4090 | Win11 | `nvidia`: `onnxruntime-gpu 1.32.0`, `onnxruntime-ep-nv-tensorrt-rtx-cu13 0.5.0`, `onnxruntime-ep-openvino 1.9.0`; `standard`: `onnxruntime-directml 1.24.4`, `onnxruntime-ep-openvino 1.9.0` | `jvs002+jvs003` | Driver `621.47`; `nvidia-smi` reported `P0`, `2520 MHz` core (`max 3105 MHz`) / `10501 MHz` VRAM (`max 10501 MHz`); all 20 arms had `over=0, missed=0`. `CPU` row uses `nvidia` (`1.32.0`); `standard` (`1.24.4`) `CPU` measured `42.1 / 45.9` (OFF RMVPE), `39.6 / 46.8` (OFF FCPE), `40.2 / 48.4` (ON RMVPE), `36.6 / 44.1` (ON FCPE) ms. |
 | Intel Core Ultra 7 268V + Intel Arc 140V iGPU | Win11 | TBD | TBD | TBD |
 | Intel Core i7-12700H + NVIDIA RTX 3050 Laptop / Iris Xe | Win11 | TBD | TBD | TBD |
 | AMD Ryzen 5 3500 + AMD Radeon RX 9060 XT | Ubuntu 26.04 | TBD | TBD | TBD |
