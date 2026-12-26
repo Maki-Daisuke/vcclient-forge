@@ -1789,6 +1789,160 @@ def test_rewrite_1d_conv_transpose_to_2d_matches_ort_and_prunes_3d_weights(
 
 
 @pytest.mark.parametrize(
+    ("seq_len", "with_bias", "h0_mode", "with_unused_yh"),
+    [
+        (1, False, "none", False),
+        (8, True, "init", False),
+        (32, True, "constant_of_shape_zero", True),
+    ],
+)
+def test_rewrite_static_bigru_to_unrolled_matches_ort_and_respects_fan_limit(
+    seq_len: int,
+    with_bias: bool,
+    h0_mode: str,
+    with_unused_yh: bool,
+) -> None:
+    from onnx import numpy_helper
+
+    rng = np.random.default_rng(42)
+    input_size = 16
+    hidden_size = 8
+    w = (rng.standard_normal((2, 3 * hidden_size, input_size)) * 0.1).astype(np.float32)
+    r = (rng.standard_normal((2, 3 * hidden_size, hidden_size)) * 0.1).astype(np.float32)
+    inits = [numpy_helper.from_array(w, name="w"), numpy_helper.from_array(r, name="r")]
+    gru_inputs = ["x", "w", "r"]
+    nodes: list[onnx.NodeProto] = []
+
+    if with_bias:
+        b = (rng.standard_normal((2, 6 * hidden_size)) * 0.05).astype(np.float32)
+        inits.append(numpy_helper.from_array(b, name="b"))
+        gru_inputs.append("b")
+    else:
+        gru_inputs.append("")
+
+    gru_inputs.append("")  # sequence_lens omitted
+
+    if h0_mode == "init":
+        h0 = (rng.standard_normal((2, 1, hidden_size)) * 0.05).astype(np.float32)
+        inits.append(numpy_helper.from_array(h0, name="h0"))
+        gru_inputs.append("h0")
+    elif h0_mode == "constant_of_shape_zero":
+        inits.append(numpy_helper.from_array(np.array([2, 1, hidden_size], dtype=np.int64), name="h0_shape"))
+        nodes.append(
+            helper.make_node(
+                "ConstantOfShape",
+                ["h0_shape"],
+                ["h0"],
+                value=helper.make_tensor("zero", TensorProto.FLOAT, [1], [0.0]),
+            )
+        )
+        gru_inputs.append("h0")
+
+    gru_outputs = ["y", "yh"] if with_unused_yh else ["y"]
+    nodes.append(
+        helper.make_node(
+            "GRU",
+            gru_inputs,
+            gru_outputs,
+            name="/rmvpe/gru/GRU",
+            hidden_size=hidden_size,
+            direction="bidirectional",
+            linear_before_reset=1,
+        )
+    )
+
+    graph = helper.make_graph(
+        nodes,
+        "bigru_test",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [seq_len, 1, input_size])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [seq_len, 2, 1, hidden_size])],
+        initializer=inits,
+    )
+    model = helper.make_model(graph, ir_version=8, opset_imports=[helper.make_opsetid("", 17)])
+    onnx.checker.check_model(model)
+    ref_bytes = model.SerializeToString()
+
+    rewritten = rvc_boost.rewrite_static_bigru_to_unrolled(model.graph, seq_len=seq_len)
+    assert rewritten == 1
+    onnx.checker.check_model(model)
+    assert not any(n.op_type == "GRU" for n in model.graph.node)
+    assert all(len(n.output) <= 8 for n in model.graph.node if n.op_type == "Split")
+    assert all(len(n.input) <= 8 for n in model.graph.node if n.op_type == "Concat")
+    init_names = {init.name for init in model.graph.initializer}
+    assert "w" not in init_names
+    assert "r" not in init_names
+    assert "b" not in init_names
+
+    x = (rng.standard_normal((seq_len, 1, input_size)) * 0.2).astype(np.float32)
+    ref_out = ort.InferenceSession(ref_bytes, providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
+    new_out = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
+    np.testing.assert_allclose(new_out, ref_out, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["forward", "lbr0", "consumed_yh", "nonzero_h0", "seq_too_long"],
+)
+def test_rewrite_static_bigru_to_unrolled_skips_unsupported_graphs(case: str) -> None:
+    from onnx import numpy_helper
+
+    rng = np.random.default_rng(7)
+    seq_len = 4
+    input_size = 6
+    hidden_size = 4
+    dirs = 1 if case == "forward" else 2
+    w = (rng.standard_normal((dirs, 3 * hidden_size, input_size)) * 0.1).astype(np.float32)
+    r = (rng.standard_normal((dirs, 3 * hidden_size, hidden_size)) * 0.1).astype(np.float32)
+    inits = [numpy_helper.from_array(w, name="w"), numpy_helper.from_array(r, name="r")]
+    gru_inputs = ["x", "w", "r"]
+    nodes: list[onnx.NodeProto] = []
+    outputs = [helper.make_tensor_value_info("y", TensorProto.FLOAT, [seq_len, dirs, 1, hidden_size])]
+    gru_outputs = ["y"]
+
+    if case == "consumed_yh":
+        gru_outputs.append("yh")
+        outputs.append(helper.make_tensor_value_info("yh", TensorProto.FLOAT, [dirs, 1, hidden_size]))
+    elif case == "nonzero_h0":
+        inits.append(numpy_helper.from_array(np.array([dirs, 1, hidden_size], dtype=np.int64), name="h0_shape"))
+        nodes.append(
+            helper.make_node(
+                "ConstantOfShape",
+                ["h0_shape"],
+                ["h0"],
+                value=helper.make_tensor("one", TensorProto.FLOAT, [1], [1.0]),
+            )
+        )
+        gru_inputs.extend(["", "", "h0"])
+
+    nodes.append(
+        helper.make_node(
+            "GRU",
+            gru_inputs,
+            gru_outputs,
+            name="/rmvpe/gru/GRU",
+            hidden_size=hidden_size,
+            direction="forward" if case == "forward" else "bidirectional",
+            linear_before_reset=0 if case == "lbr0" else 1,
+        )
+    )
+    graph = helper.make_graph(
+        nodes,
+        "bigru_skip",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [seq_len, 1, input_size])],
+        outputs,
+        initializer=inits,
+    )
+    model = helper.make_model(graph, ir_version=8, opset_imports=[helper.make_opsetid("", 17)])
+    rewritten = rvc_boost.rewrite_static_bigru_to_unrolled(
+        model.graph,
+        seq_len=seq_len,
+        max_seq_len=2 if case == "seq_too_long" else 256,
+    )
+    assert rewritten == 0
+    assert any(n.op_type == "GRU" for n in model.graph.node)
+
+
+@pytest.mark.parametrize(
     ("provider", "device_type", "ep_name", "is_f0", "pitch_estimator_type", "expected_rewrite_stft"),
     [
         ("openvino", "GPU", "OpenVINOExecutionProvider", False, None, False),
@@ -1896,6 +2050,7 @@ def test_boost_provider_graph_options(
     assert seen_keys[0]["promote_ct2d"] is (
         device_type == "CPU" or (provider == "openvino" and is_f0 and pitch_estimator_type == "rmvpe")
     )
+    assert seen_keys[0]["unroll_bigru"] is (provider == "webgpu" and is_f0 and pitch_estimator_type == "rmvpe")
     assert "fcpe_fp16" not in seen_keys[0]
     assert seen_keys[0]["cpu_emb_q8"] is None
     assert seen_keys[0]["cuda_cg"] is (provider == "cuda")

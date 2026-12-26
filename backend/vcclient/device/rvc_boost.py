@@ -16,8 +16,9 @@ formant warping, Mel quantization, and progressively trimmed RVC into one static
   double-buffered host `IOBinding`; ORT stops spinning workers after each inference.
 - `mlx`: selective FP16, baked `rvc_p_len`, and `STFT -> Conv1D` rewrite for `FCPE` / `noF0`
   models with double-buffered host `IOBinding` (`RMVPE` skips monolithic MLX fusion).
-- `webgpu`: selective FP16, baked `rvc_p_len`, and `STFT -> Conv1D` rewrite for F0 models with
-  double-buffered host `IOBinding`.
+- `webgpu`: selective FP16, baked `rvc_p_len`, `STFT -> Conv1D` rewrite for F0 models, and static
+  `RMVPE` `BiGRU` parallel unrolling (`rewrite_static_bigru_to_unrolled`) with double-buffered host
+  `IOBinding`.
 - CPU fallback: double-buffered host `IOBinding`.
 """
 
@@ -1152,6 +1153,330 @@ def rewrite_1d_conv_transpose_to_2d(graph: onnx.GraphProto) -> int:
     return rewritten
 
 
+def _append_tree_split_to_unit_slices(
+    nodes: list[onnx.NodeProto],
+    inits: list[onnx.TensorProto],
+    src_name: str,
+    total_len: int,
+    axis: int,
+    prefix: str,
+    *,
+    max_fan: int = 8,
+) -> list[str]:
+    """Split `src_name` along `axis` into `total_len` length-1 slices with at most `max_fan` outputs per `Split`."""
+    if total_len == 1:
+        return [src_name]
+    cur_items: list[tuple[str, int]] = [(src_name, total_len)]
+    lvl = 0
+    while any(length > 1 for _, length in cur_items):
+        nxt: list[tuple[str, int]] = []
+        for idx, (name, length) in enumerate(cur_items):
+            if length == 1:
+                nxt.append((name, 1))
+                continue
+            n_way = min(max_fan, length)
+            base_sz, rem = divmod(length, n_way)
+            sizes = [base_sz + (1 if k < rem else 0) for k in range(n_way)]
+            sp_name = f"{prefix}_sp_{lvl}_{idx}"
+            inits.append(numpy_helper.from_array(np.array(sizes, dtype=np.int64), sp_name))
+            outs = [f"{prefix}_s_{lvl}_{idx}_{k}" for k in range(n_way)]
+            nodes.append(
+                helper.make_node("Split", [name, sp_name], outs, axis=axis, name=f"{prefix}_split_{lvl}_{idx}")
+            )
+            for out_name, sz in zip(outs, sizes, strict=True):
+                nxt.append((out_name, sz))
+        cur_items = nxt
+        lvl += 1
+    return [name for name, _ in cur_items]
+
+
+def _append_tree_concat(
+    nodes: list[onnx.NodeProto],
+    items: list[str],
+    axis: int,
+    prefix: str,
+    *,
+    max_fan: int = 8,
+) -> str:
+    """Concatenate `items` along `axis` using at most `max_fan` inputs per `Concat` node."""
+    cur = list(items)
+    lvl = 0
+    while len(cur) > 1:
+        nxt: list[str] = []
+        for idx in range(0, len(cur), max_fan):
+            chunk = cur[idx : idx + max_fan]
+            if len(chunk) == 1:
+                nxt.append(chunk[0])
+                continue
+            out_name = f"{prefix}_cat_{lvl}_{idx}"
+            nodes.append(helper.make_node("Concat", chunk, [out_name], axis=axis, name=out_name))
+            nxt.append(out_name)
+        cur = nxt
+        lvl += 1
+    return cur[0]
+
+
+def rewrite_static_bigru_to_unrolled(
+    graph: onnx.GraphProto,
+    *,
+    seq_len: int,
+    max_seq_len: int = 256,
+    max_fan: int = 8,
+) -> int:
+    """Unroll static-length FP32 bidirectional `GRU` (`linear_before_reset=1`) into parallel batched ONNX ops.
+
+    Computes the input projection `X @ W^T + Wb` across all frames and both directions in one
+    batched `MatMul`, then advances forward and reverse hidden states together across `seq_len` steps.
+    Uses tree `Split`/`Concat` with fan-out/fan-in capped at `max_fan` to stay within WebGPU's
+    `maxStorageBuffersPerShaderStage = 16` limit.
+    """
+    if seq_len <= 0 or seq_len > max_seq_len or max_fan < 2:
+        return 0
+
+    init_map = {init.name: init for init in graph.initializer}
+    prod_map = {out: node for node in graph.node for out in node.output if out}
+    consumer_count: dict[str, int] = {}
+    for out in graph.output:
+        if out.name:
+            consumer_count[out.name] = consumer_count.get(out.name, 0) + 1
+    for node in graph.node:
+        for inp in node.input:
+            if inp:
+                consumer_count[inp] = consumer_count.get(inp, 0) + 1
+
+    vi_shapes: dict[str, list[int]] = {}
+    for vi in list(graph.input) + list(graph.value_info):
+        if vi.type.HasField("tensor_type") and vi.type.tensor_type.HasField("shape"):
+            dims = [int(d.dim_value) for d in vi.type.tensor_type.shape.dim]
+            if dims and all(d > 0 for d in dims):
+                vi_shapes[vi.name] = dims
+
+    new_nodes: list[onnx.NodeProto] = []
+    new_inits: list[onnx.TensorProto] = []
+    rewritten = 0
+    for node in graph.node:
+        if node.op_type != "GRU":
+            new_nodes.append(node)
+            continue
+
+        attrs = {a.name: helper.get_attribute_value(a) for a in node.attribute}
+        direction_raw = attrs.get("direction", b"forward")
+        direction = direction_raw.decode("utf-8") if isinstance(direction_raw, bytes) else str(direction_raw)
+        if direction != "bidirectional":
+            new_nodes.append(node)
+            continue
+        if int(attrs.get("linear_before_reset", 0)) != 1:
+            new_nodes.append(node)
+            continue
+        if "clip" in attrs or int(attrs.get("layout", 0)) != 0:
+            new_nodes.append(node)
+            continue
+        if "activations" in attrs:
+            raw_acts = attrs["activations"]
+            acts = [a.decode("utf-8").lower() if isinstance(a, bytes) else str(a).lower() for a in raw_acts]
+            if acts != ["sigmoid", "tanh", "sigmoid", "tanh"]:
+                new_nodes.append(node)
+                continue
+        if "hidden_size" not in attrs:
+            new_nodes.append(node)
+            continue
+        hidden_size = int(attrs["hidden_size"])
+        if hidden_size <= 0:
+            new_nodes.append(node)
+            continue
+
+        if len(node.input) < 3 or not node.input[0] or not node.input[1] or not node.input[2]:
+            new_nodes.append(node)
+            continue
+        x_name, w_name, r_name = node.input[0], node.input[1], node.input[2]
+        b_name = node.input[3] if len(node.input) > 3 and node.input[3] else ""
+        seq_name = node.input[4] if len(node.input) > 4 and node.input[4] else ""
+        h0_name = node.input[5] if len(node.input) > 5 and node.input[5] else ""
+        if seq_name:
+            new_nodes.append(node)
+            continue
+        if len(node.output) < 1 or not node.output[0]:
+            new_nodes.append(node)
+            continue
+        y_name = node.output[0]
+        yh_name = node.output[1] if len(node.output) > 1 and node.output[1] else ""
+        if yh_name and consumer_count.get(yh_name, 0) > 0:
+            new_nodes.append(node)
+            continue
+        if w_name not in init_map or r_name not in init_map:
+            new_nodes.append(node)
+            continue
+
+        W = numpy_helper.to_array(init_map[w_name])
+        R = numpy_helper.to_array(init_map[r_name])
+        if W.dtype != np.float32 or R.dtype != np.float32:
+            new_nodes.append(node)
+            continue
+        if W.ndim != 3 or W.shape[0] != 2 or W.shape[1] != 3 * hidden_size:
+            new_nodes.append(node)
+            continue
+        input_size = int(W.shape[2])
+        if R.shape != (2, 3 * hidden_size, hidden_size):
+            new_nodes.append(node)
+            continue
+
+        if x_name in vi_shapes and vi_shapes[x_name] != [seq_len, 1, input_size]:
+            new_nodes.append(node)
+            continue
+
+        if b_name:
+            if b_name not in init_map:
+                new_nodes.append(node)
+                continue
+            bias = numpy_helper.to_array(init_map[b_name])
+            if bias.dtype != np.float32 or bias.shape != (2, 6 * hidden_size):
+                new_nodes.append(node)
+                continue
+        else:
+            bias = np.zeros((2, 6 * hidden_size), dtype=np.float32)
+
+        if not h0_name:
+            h0_arr = np.zeros((2, 1, hidden_size), dtype=np.float32)
+        elif h0_name in init_map:
+            h0_raw = numpy_helper.to_array(init_map[h0_name])
+            if h0_raw.dtype != np.float32 or h0_raw.shape != (2, 1, hidden_size):
+                new_nodes.append(node)
+                continue
+            h0_arr = h0_raw
+        else:
+            h0_prod = prod_map.get(h0_name)
+            if h0_prod is None or h0_prod.op_type != "ConstantOfShape":
+                new_nodes.append(node)
+                continue
+            is_zero = True
+            for attr in h0_prod.attribute:
+                if attr.name == "value":
+                    if not attr.HasField("t") or attr.t.data_type != TensorProto.FLOAT:
+                        is_zero = False
+                    else:
+                        is_zero = bool(np.all(numpy_helper.to_array(attr.t) == 0))
+                    break
+            if not is_zero:
+                new_nodes.append(node)
+                continue
+            h0_arr = np.zeros((2, 1, hidden_size), dtype=np.float32)
+
+        pfx = f"__bigru_unroll_{rewritten}"
+        w_t = np.ascontiguousarray(np.transpose(W, (0, 2, 1)))
+        wb = np.ascontiguousarray(bias[:, : 3 * hidden_size].reshape(2, 1, 3 * hidden_size))
+        r_t = np.ascontiguousarray(np.transpose(R, (0, 2, 1)))
+        rb = np.ascontiguousarray(bias[:, 3 * hidden_size :].reshape(2, 1, 3 * hidden_size))
+
+        new_inits.extend(
+            [
+                numpy_helper.from_array(w_t, f"{pfx}_WT"),
+                numpy_helper.from_array(wb, f"{pfx}_Wb"),
+                numpy_helper.from_array(r_t, f"{pfx}_RT"),
+                numpy_helper.from_array(rb, f"{pfx}_Rb"),
+                numpy_helper.from_array(np.ascontiguousarray(h0_arr), f"{pfx}_h0"),
+                numpy_helper.from_array(np.arange(seq_len - 1, -1, -1, dtype=np.int64), f"{pfx}_rev"),
+                numpy_helper.from_array(np.array([1, seq_len, input_size], dtype=np.int64), f"{pfx}_s1TI"),
+                numpy_helper.from_array(np.array([hidden_size] * 3, dtype=np.int64), f"{pfx}_sp3"),
+                numpy_helper.from_array(np.array([1, 1], dtype=np.int64), f"{pfx}_sp2"),
+                numpy_helper.from_array(np.array([seq_len, 2, 1, hidden_size], dtype=np.int64), f"{pfx}_sout"),
+            ]
+        )
+
+        new_nodes.extend(
+            [
+                helper.make_node("Gather", [x_name, f"{pfx}_rev"], [f"{pfx}_xr"], axis=0, name=f"{pfx}_gather_xr"),
+                helper.make_node("Reshape", [x_name, f"{pfx}_s1TI"], [f"{pfx}_xfb"], name=f"{pfx}_reshape_xf"),
+                helper.make_node("Reshape", [f"{pfx}_xr", f"{pfx}_s1TI"], [f"{pfx}_xrb"], name=f"{pfx}_reshape_xr"),
+                helper.make_node(
+                    "Concat", [f"{pfx}_xfb", f"{pfx}_xrb"], [f"{pfx}_x2"], axis=0, name=f"{pfx}_concat_x2"
+                ),
+                helper.make_node("MatMul", [f"{pfx}_x2", f"{pfx}_WT"], [f"{pfx}_xw0"], name=f"{pfx}_matmul_xw"),
+                helper.make_node("Add", [f"{pfx}_xw0", f"{pfx}_Wb"], [f"{pfx}_xw"], name=f"{pfx}_add_wb"),
+                helper.make_node(
+                    "Split",
+                    [f"{pfx}_xw", f"{pfx}_sp3"],
+                    [f"{pfx}_xwz", f"{pfx}_xwr", f"{pfx}_xwh"],
+                    axis=2,
+                    name=f"{pfx}_split_xw",
+                ),
+            ]
+        )
+        xwz_t = _append_tree_split_to_unit_slices(
+            new_nodes, new_inits, f"{pfx}_xwz", seq_len, axis=1, prefix=f"{pfx}_tsz", max_fan=max_fan
+        )
+        xwr_t = _append_tree_split_to_unit_slices(
+            new_nodes, new_inits, f"{pfx}_xwr", seq_len, axis=1, prefix=f"{pfx}_tsr", max_fan=max_fan
+        )
+        xwh_t = _append_tree_split_to_unit_slices(
+            new_nodes, new_inits, f"{pfx}_xwh", seq_len, axis=1, prefix=f"{pfx}_tsh", max_fan=max_fan
+        )
+
+        hp = f"{pfx}_h0"
+        hs: list[str] = []
+        for t in range(seq_len):
+            new_nodes.extend(
+                [
+                    helper.make_node("MatMul", [hp, f"{pfx}_RT"], [f"{pfx}_hr0_{t}"], name=f"{pfx}_mm_r_{t}"),
+                    helper.make_node("Add", [f"{pfx}_hr0_{t}", f"{pfx}_Rb"], [f"{pfx}_hr_{t}"], name=f"{pfx}_rb_{t}"),
+                    helper.make_node(
+                        "Split",
+                        [f"{pfx}_hr_{t}", f"{pfx}_sp3"],
+                        [f"{pfx}_hrz_{t}", f"{pfx}_hrr_{t}", f"{pfx}_hrh_{t}"],
+                        axis=2,
+                        name=f"{pfx}_sp_hr_{t}",
+                    ),
+                    helper.make_node("Add", [xwz_t[t], f"{pfx}_hrz_{t}"], [f"{pfx}_zp_{t}"], name=f"{pfx}_zp_{t}"),
+                    helper.make_node("Sigmoid", [f"{pfx}_zp_{t}"], [f"{pfx}_z_{t}"], name=f"{pfx}_z_{t}"),
+                    helper.make_node("Add", [xwr_t[t], f"{pfx}_hrr_{t}"], [f"{pfx}_rp_{t}"], name=f"{pfx}_rp_{t}"),
+                    helper.make_node("Sigmoid", [f"{pfx}_rp_{t}"], [f"{pfx}_r_{t}"], name=f"{pfx}_r_{t}"),
+                    helper.make_node(
+                        "Mul", [f"{pfx}_r_{t}", f"{pfx}_hrh_{t}"], [f"{pfx}_rh_{t}"], name=f"{pfx}_rh_{t}"
+                    ),
+                    helper.make_node("Add", [xwh_t[t], f"{pfx}_rh_{t}"], [f"{pfx}_np_{t}"], name=f"{pfx}_np_{t}"),
+                    helper.make_node("Tanh", [f"{pfx}_np_{t}"], [f"{pfx}_n_{t}"], name=f"{pfx}_n_{t}"),
+                    helper.make_node("Sub", [hp, f"{pfx}_n_{t}"], [f"{pfx}_hd_{t}"], name=f"{pfx}_hd_{t}"),
+                    helper.make_node(
+                        "Mul", [f"{pfx}_z_{t}", f"{pfx}_hd_{t}"], [f"{pfx}_zhd_{t}"], name=f"{pfx}_zhd_{t}"
+                    ),
+                    helper.make_node("Add", [f"{pfx}_n_{t}", f"{pfx}_zhd_{t}"], [f"{pfx}_h_{t}"], name=f"{pfx}_h_{t}"),
+                ]
+            )
+            hp = f"{pfx}_h_{t}"
+            hs.append(hp)
+
+        h2_name = _append_tree_concat(new_nodes, hs, axis=1, prefix=f"{pfx}_tch", max_fan=max_fan)
+        new_nodes.extend(
+            [
+                helper.make_node(
+                    "Split",
+                    [h2_name, f"{pfx}_sp2"],
+                    [f"{pfx}_Hf", f"{pfx}_Hrr"],
+                    axis=0,
+                    name=f"{pfx}_split_dir",
+                ),
+                helper.make_node(
+                    "Gather", [f"{pfx}_Hrr", f"{pfx}_rev"], [f"{pfx}_Hr"], axis=1, name=f"{pfx}_gather_hr"
+                ),
+                helper.make_node(
+                    "Concat", [f"{pfx}_Hf", f"{pfx}_Hr"], [f"{pfx}_Hcat"], axis=0, name=f"{pfx}_concat_out"
+                ),
+                helper.make_node(
+                    "Transpose", [f"{pfx}_Hcat"], [f"{pfx}_Htp"], perm=[1, 0, 2], name=f"{pfx}_transpose_out"
+                ),
+                helper.make_node("Reshape", [f"{pfx}_Htp", f"{pfx}_sout"], [y_name], name=f"{pfx}_reshape_out"),
+            ]
+        )
+        rewritten += 1
+
+    if rewritten > 0:
+        graph.initializer.extend(new_inits)
+        del graph.node[:]
+        graph.node.extend(new_nodes)
+        del graph.value_info[:]
+        prune_dead_nodes(graph)
+    return rewritten
+
+
 def _load_trimmed_rvc_model(
     rvc_path: Path,
     trim_plan: RvcTrimPlan,
@@ -1194,6 +1519,7 @@ def _build_boost_fused_file(
     bake_p_len: bool = False,
     rewrite_stft: bool = False,
     promote_conv_transpose_2d: bool = False,
+    unroll_rmvpe_bigru: bool = False,
     boost_index: BoostIndexArtifact | None = None,
     index_query_len: int = 0,
     external_index_inputs: bool = False,
@@ -1355,6 +1681,14 @@ def _build_boost_fused_file(
             pitch_model, n_rmv_fp16 = _convert_rmvpe_resunet_to_fp16(pitch_model)
             if n_rmv_fp16 > 0:
                 logger.info("Converted %d RMVPE ResU-Net fused node(s) to FP16.", n_rmv_fp16)
+        if unroll_rmvpe_bigru and pitch_estimator_type == "rmvpe":
+            unrolled_gru = rewrite_static_bigru_to_unrolled(pitch_model.graph, seq_len=f0_out_frames)
+            if unrolled_gru > 0:
+                logger.info(
+                    "Unrolled %d RMVPE BiGRU node(s) into parallel batched ONNX ops (seq_len=%d).",
+                    unrolled_gru,
+                    f0_out_frames,
+                )
         if effective_rewrite_stft:
             rewritten_stft = rewrite_stft_nodes_to_conv1d(pitch_model.graph)
             if rewritten_stft > 0:
@@ -2164,6 +2498,7 @@ def try_build_boost_fused_runner(
         is_f0 and (is_mlx or is_webgpu or ((apply_ov or device.provider == "cpu") and pitch_estimator_type == "fcpe"))
     )
     promote_conv_transpose_2d = ov_cpu or (apply_ov and is_f0 and pitch_estimator_type == "rmvpe")
+    unroll_bigru = is_webgpu and is_f0 and pitch_estimator_type == "rmvpe"
     apply_fp16 = apply_ov or device.provider in ("cuda", "tensorrt_rtx", "directml", "mlx", "webgpu")
     apply_cpu_embedder_quant = device.provider == "cpu"
     external_index_inputs = (boost_index is not None) and device.provider in ("cuda", "tensorrt_rtx")
@@ -2193,6 +2528,7 @@ def try_build_boost_fused_runner(
         "bake_p_len": bake_p_len,
         "rewrite_stft": rewrite_stft,
         "promote_ct2d": promote_conv_transpose_2d,
+        "unroll_bigru": unroll_bigru,
         "fp16": apply_fp16,
         "cpu_emb_q8": CPU_EMBEDDER_QUANT_VERSION if apply_cpu_embedder_quant else None,
         "index_key": boost_index.cache_key if boost_index is not None else None,
@@ -2224,6 +2560,7 @@ def try_build_boost_fused_runner(
             bake_p_len=bake_p_len,
             rewrite_stft=rewrite_stft,
             promote_conv_transpose_2d=promote_conv_transpose_2d,
+            unroll_rmvpe_bigru=unroll_bigru,
             boost_index=boost_index,
             index_query_len=index_query_len,
             external_index_inputs=external_index_inputs,
@@ -2344,6 +2681,7 @@ __all__ = [
     "resolve_or_build_cached_onnx",
     "rewrite_1d_conv_transpose_to_2d",
     "rewrite_fcpe_splits_to_slices",
+    "rewrite_static_bigru_to_unrolled",
     "rewrite_stft_nodes_to_conv1d",
     "try_build_boost_fused_runner",
 ]
