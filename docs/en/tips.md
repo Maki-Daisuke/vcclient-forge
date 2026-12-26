@@ -7,18 +7,25 @@ This guide covers practical adjustments for natural-sounding voice conversion, r
 ### Match Pitch and Input Pitch Shift
 
 - Start with **Pitch Adjustment** (`-24` to `24`, step `1`) to bring your speaking pitch into the model's comfortable range. A common starting point is `+12` when converting a lower voice to a higher voice, `-12` for the reverse, and `0` for similar ranges.
+
+<img width="760" alt="Pitch Adjustment slider and Advanced Settings button" src="https://github.com/user-attachments/assets/19a4a649-1509-49b9-97eb-5a059202ae11" />
+
 - Open **Model Advanced Settings** (click **Advanced Settings** next to the selected model heading) to adjust **Input Pitch Shift** (`-12` to `12`, step `1`). This shifts your input voice before it enters conversion (and passthrough) and combines with the main **Pitch Adjustment**.
 - While conversion is running, changes to **Input Pitch Shift** preview live and revert if you click **Cancel** instead of **Save**.
 
-<img width="560" alt="Model Advanced Settings dialog" src="https://github.com/user-attachments/assets/9b0884f5-2ec9-4b9d-b08d-5d3a4b62a5fc" />
+<img width="560" alt="Input Pitch Shift in Model Advanced Settings dialog" src="https://github.com/user-attachments/assets/faa53169-d05e-4dc2-8528-2dfe1031245b" />
 
 ### Fine-Tune Formant Shift
 
 **Formant Shift** (`-3` to `3`, step `0.1`, default `0.0`) adjusts vocal resonance without changing note pitch. If a converted voice sounds too bright/thin or too hollow/dark even when **Pitch Adjustment** matches well, try small steps (`±0.2` to `±1.0`) until it sounds natural.
 
+<img width="760" alt="Formant Shift slider" src="https://github.com/user-attachments/assets/eab152cf-e131-4670-b750-45ca4bdfe70f" />
+
 ### Keep Embedder Matched to the Model
 
 In **Model Advanced Settings**, **Embedder** defaults to **Auto** and can be overridden to **ContentVec** or **Japanese HuBERT (rinna)** while conversion is stopped. Usually no change is needed; mismatching the embedder against the one used to train the model can cause garbled speech, unstable pitch, or degraded timbre.
+
+<img width="560" alt="Embedder selector in Model Advanced Settings dialog" src="https://github.com/user-attachments/assets/cc7a4b56-3af2-48f0-b605-b7047fe30a9a" />
 
 ### Choose Index Rate by Use Case
 
@@ -27,11 +34,11 @@ In **Model Advanced Settings**, **Embedder** defaults to **Auto** and can be ove
 - **Voice chat / low latency**: Keep it at `0%` for lower processing overhead and faster chunk conversion.
 - **Singing or closer vocal likeness**: Gradually raise it (for example, `20%`–`60%`) while listening for artifacts or extra delay.
 
+<img width="760" alt="Index Rate slider" src="https://github.com/user-attachments/assets/b2dea837-9c04-4af5-b1b2-7a53cca9f7f9" />
+
 ## Low Latency & Stability
 
 Expand **Inference Settings** to tune the compute device and buffer sizes while conversion is stopped.
-
-<img width="680" alt="Inference Settings panel" src="https://github.com/user-attachments/assets/2e51f439-b5da-4ad2-99af-0eaabb351063" />
 
 ### Watch Conversion Time vs. Chunk Frames
 
@@ -40,15 +47,21 @@ In the left-hand monitor panel, compare **Conversion time** against **Chunk fram
 - For steady audio without dropouts, **Conversion time** should stay comfortably below **Chunk frames (seconds)** during continuous speech.
 - If **Conversion time** stays close to or exceeds **Chunk frames (seconds)**, the output buffer runs dry and audio crackles or cuts out. Increase **Chunk frames (seconds)**, switch to a faster **Preferred Device**, or try **FCPE** as the pitch estimator.
 
+<img width="360" alt="Buffer chart and Conversion time readout" src="https://github.com/user-attachments/assets/40c410b9-8d5a-4ba4-8ed2-49c1d46a37c9" />
+
 ### Pause Briefly to Clear Built-Up Delay
 
 If a brief GPU load spike or hiccup causes noticeable voice delay (visible as a rising **Output Buffer** in the left-hand monitor panel), stop speaking for a moment until **Output Buffer** flushes back down to `0.000 s`. Once input falls silent, Forge stops queuing new silent chunks so the backlog drains and latency recovers without restarting conversion. Keeping **Noise Gate** enabled helps silence register cleanly between phrases.
+
+<img width="360" alt="Output Buffer draining back to zero after a brief pause" src="https://github.com/user-attachments/assets/e1f97287-f1a2-4904-9e5c-a484fdc4ab8f" />
 
 ### Balance Chunk Frames and Extra Frames
 
 - **Chunk frames (seconds)** (slider `0.05`–`1` s; auto-adjusted during initial device selection): Controls how much audio is processed per step. Smaller values reduce latency but require faster inference.
 - **Extra frames (seconds)** (slider `0.01`–`2` s; default `0.5` s): Gives the model extra past context for pitch and timbre continuity. Higher values can improve stability and quality at the cost of extra compute per chunk; lower values reduce compute load.
 - **Boost Mode** (per-model toggle next to the selected model heading, default OFF): Uses fused inference graphs to lower **Conversion time** while keeping **Pitch Adjustment** and **Input Pitch Shift** live-adjustable. **Recommended workflow**: leave **Boost Mode** **OFF** first while adjusting **Pitch Adjustment**, **Formant Shift**, **Index Rate**, and **Pitch Estimator** freely in real time (avoiding fused-graph rebuild waits while experimenting); once you find settings you like for a model, stop conversion and turn **Boost Mode** **ON**. In Boost Mode, **Formant Shift** is fixed at start (locked during conversion), and **Index Rate** is included when started above `0%` on a supported index within the device memory limit—starting at `0%` skips index loading and locks the slider until stopped, while oversized or unsupported indexes start without the index and show a notice to turn Boost Mode off when needed. On macOS (`[MLX]`), Boost Mode on pitch-enabled models requires selecting **FCPE** as the pitch estimator.
+
+<img width="760" alt="Boost Mode toggle alongside Chunk frames and Extra frames sliders" src="https://github.com/user-attachments/assets/fd5855b0-3563-4bdc-822d-5e9fbe726d2c" />
 
 ### RMVPE vs. FCPE Pitch Estimator
 
@@ -57,11 +70,15 @@ In the selected model's controls (changeable while stopped):
 - **RMVPE** (default): General-purpose pitch estimator often preferred for robustness against background sound and expressive pitch contours.
 - **FCPE**: Lighter alternative that can lower **Conversion time** on slower GPUs or CPUs while remaining responsive for speech.
 
+<img width="760" alt="Pitch Estimator selector (RMVPE and FCPE)" src="https://github.com/user-attachments/assets/b8e09495-0a1b-4fe8-b2fb-527d259149f8" />
+
 ### Let Accelerator Caches Warm Up
 
 The first time you run a model on `[TensorRT-RTX]`, `[OpenVINO]` (including `[OpenVINO] CPU (QDQ)`), or `[MLX]`, startup takes longer while the runtime prepares optimized graphs for the selected device and chunk size. Those results are cached locally, so later launches with the same settings warm up faster.
 
 Use **Auto-select** in **Inference Settings** after changing hardware or drivers to test available devices and pick a recommended chunk size. On Windows x64 or Linux x64 PCs with an Intel CPU and no faster discrete GPU, try selecting **`[OpenVINO] CPU (QDQ)`** manually in **Preferred Device** (while stopped) to lower CPU **Conversion time** using pre-calibrated quantized models for ContentVec, RMVPE, and FCPE.
+
+<img width="680" alt="Preferred Device selector and Auto-select button in Inference Settings" src="https://github.com/user-attachments/assets/565e2d73-4556-4401-ace9-57986677b892" />
 
 ### Prevent NVIDIA GPU and VRAM Downclocking
 
@@ -118,3 +135,5 @@ Similarly, in **Client Mode**, check the **Client Mode Only** toggles (**Enable 
 ### Keep Input Levels Out of Clipping
 
 Check the **Input Volume** meter on the left panel while speaking normally and loudly. Adjust **Input Volume** under **Volume Control** (default `2`) or your OS microphone level so loud speech stays below `0 dBFS` instead of flattening against the top of the meter.
+
+<img width="760" alt="Input Volume meter and Volume Control Input Volume slider" src="https://github.com/user-attachments/assets/507eaf90-6711-4f09-9aaf-6789dd96b78d" />
