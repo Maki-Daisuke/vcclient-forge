@@ -48,7 +48,7 @@ If a brief GPU load spike or hiccup causes noticeable voice delay (visible as a 
 
 - **Chunk frames (seconds)** (slider `0.05`–`1` s; auto-adjusted during initial device selection): Controls how much audio is processed per step. Smaller values reduce latency but require faster inference.
 - **Extra frames (seconds)** (slider `0.01`–`2` s; default `0.5` s): Gives the model extra past context for pitch and timbre continuity. Higher values can improve stability and quality at the cost of extra compute per chunk; lower values reduce compute load.
-- **Boost Mode** (per-model toggle next to the selected model heading, default OFF): Uses fused inference graphs to lower **Conversion time** without disabling live **Pitch Adjustment** or **Input Pitch Shift**. Set **Formant Shift** before clicking **Start** because it is locked during conversion in Boost Mode, and turn Boost Mode off when you want to use **Index Rate** retrieval. On macOS (`[MLX]`), Boost Mode on pitch-enabled models requires selecting **FCPE** as the pitch estimator.
+- **Boost Mode** (per-model toggle next to the selected model heading, default OFF): Uses fused inference graphs to lower **Conversion time** while keeping **Pitch Adjustment** and **Input Pitch Shift** live-adjustable. **Recommended workflow**: leave **Boost Mode** **OFF** first while adjusting **Pitch Adjustment**, **Formant Shift**, **Index Rate**, and **Pitch Estimator** freely in real time (avoiding fused-graph rebuild waits while experimenting); once you find settings you like for a model, stop conversion and turn **Boost Mode** **ON**. In Boost Mode, **Formant Shift** is fixed at start (locked during conversion), and **Index Rate** is included when started above `0%` on a supported index within the device memory limit—starting at `0%` skips index loading and locks the slider until stopped, while oversized or unsupported indexes start without the index and show a notice to turn Boost Mode off when needed. On macOS (`[MLX]`), Boost Mode on pitch-enabled models requires selecting **FCPE** as the pitch estimator.
 
 ### RMVPE vs. FCPE Pitch Estimator
 
@@ -59,9 +59,9 @@ In the selected model's controls (changeable while stopped):
 
 ### Let Accelerator Caches Warm Up
 
-The first time you run a model on `[TensorRT-RTX]`, `[OpenVINO]`, or `[MLX]`, startup takes longer while the runtime prepares optimized graphs for the selected device and chunk size. Those results are cached locally, so later launches with the same settings warm up faster.
+The first time you run a model on `[TensorRT-RTX]`, `[OpenVINO]` (including `[OpenVINO] CPU (QDQ)`), or `[MLX]`, startup takes longer while the runtime prepares optimized graphs for the selected device and chunk size. Those results are cached locally, so later launches with the same settings warm up faster.
 
-Use **Auto-select** in **Inference Settings** after changing hardware or drivers to test available devices and pick a recommended chunk size.
+Use **Auto-select** in **Inference Settings** after changing hardware or drivers to test available devices and pick a recommended chunk size. On Windows x64 or Linux x64 PCs with an Intel CPU and no faster discrete GPU, try selecting **`[OpenVINO] CPU (QDQ)`** manually in **Preferred Device** (while stopped) to lower CPU **Conversion time** using pre-calibrated quantized models for ContentVec, RMVPE, and FCPE.
 
 ### Prevent NVIDIA GPU and VRAM Downclocking
 

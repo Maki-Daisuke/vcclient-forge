@@ -38,10 +38,10 @@ Legacy `.pth` files are converted to ONNX during import.
 
 Next to the selected model portrait and heading:
 
-- **Boost Mode** checkbox (default OFF, saved per model): Reduces conversion time by fusing inference stages. Changeable while stopped (on macOS, pitch-enabled models require the **FCPE** pitch estimator); hovering shows a summary tooltip. While enabled, **Index Rate** is disabled (saved value preserved) and **Formant Shift** is locked during conversion; **Pitch Adjustment** and **Input Pitch Shift** remain live-adjustable.
+- **Boost Mode** checkbox (default OFF, saved per model): Reduces conversion time by fusing inference stages. Changeable while stopped (on macOS, pitch-enabled models require the **FCPE** pitch estimator); hovering shows a summary tooltip. While enabled, **Formant Shift** is locked during conversion, while **Pitch Adjustment** and **Input Pitch Shift** remain live-adjustable. Tune your voice settings with **Boost Mode** off first, then enable **Boost Mode** once you settle on settings you like (see [Tips](tips.md#balance-chunk-frames-and-extra-frames)).
 - **Advanced Settings** button: Opens **Model Advanced Settings** (see below).
 - **Pitch Estimator**: Selects `RMVPE` (default) or `FCPE`. Can be changed only while stopped; disabled if the model does not support pitch.
-- **Index Rate**: `0%`–`100%` (step `1%`, default `0%`). Enabled only when the model includes an index file and **Boost Mode** is off (disabled while **Boost Mode** is on; the saved value is kept).
+- **Index Rate**: `0%`–`100%` (step `1%`, default `0%`). Enabled when the model includes an index file. In **Boost Mode**, starting conversion above `0%` embeds a compact index into the fused graph (when the index format and size fit the device's Boost Mode memory limit) and keeps **Index Rate** adjustable while running; starting at `0%` skips index loading and locks **Index Rate** until stopped. If an index exceeds the Boost Mode memory limit or uses an unsupported format, Forge starts without the index and displays a notice recommending **Boost Mode** off when you need that index.
 - **Pitch Adjustment**: `-24`–`24` (step `1`). Disabled if the model does not support pitch.
 - **Formant Shift**: `-3`–`3` (step `0.1`, default `0.0`). Disabled if the model does not support pitch. In **Boost Mode**, it can be adjusted while stopped and is locked during conversion.
 
@@ -73,7 +73,7 @@ Each section can be expanded or collapsed, and its open/closed state is remember
 
 | Control | Range / Options | Notes |
 | :-- | :-- | :-- |
-| **Preferred Device** | Detected compute devices (for example, `[TensorRT-RTX]`, `[CUDA]`, `[OpenVINO]`, `[DirectML]`, `[WebGPU]`, `[MLX]`, `CPU`) | Changeable while stopped. |
+| **Preferred Device** | Detected compute devices (for example, `[TensorRT-RTX]`, `[CUDA]`, `[OpenVINO]`, `[OpenVINO] CPU (QDQ)`, `[DirectML]`, `[WebGPU]`, `[MLX]`, `CPU`) | Changeable while stopped. **Auto-select** tests GPU and default `CPU` devices; on Intel CPUs (Windows/Linux x64), select `[OpenVINO] CPU (QDQ)` manually. |
 | **Auto-select** | Action button | Tests available devices against a ready model and chooses a device and recommended chunk size. |
 | **Chunk frames (seconds)** | `0.05`–`1` s (log slider; default `0.5` s) | Audio duration processed per step. Changeable while stopped. |
 | **Extra frames (seconds)** | `0.01`–`2` s (log slider; default `0.5` s) | Additional context passed to conversion. Changeable while stopped. |
