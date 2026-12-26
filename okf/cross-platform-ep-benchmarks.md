@@ -1,0 +1,99 @@
+---
+type: research
+title: "Cross-Platform Execution Provider Benchmarks"
+description: "Unified 80 ms paced VoiceChanger.convert_chunk() benchmark matrix across Windows, Linux, and macOS execution providers with Boost Mode OFF/ON and RMVPE/FCPE."
+tags: [benchmark, performance, onnxruntime, boost-mode, tensorrt-rtx, cuda, directml, openvino, webgpu, mlx, cpu]
+timestamp: 2026-12-26T00:00:00Z
+---
+
+# Cross-Platform Execution Provider Benchmarks
+
+## 1. Measurement Conditions
+
+All rows in Section 3 target the same end-to-end `VoiceChanger.convert_chunk()` pipeline conditions (including `48 kHz` input/output resampling):
+
+- **Model**: Amitaro (`amitaro_v2_40k_e100_float.onnx`, RVC v2, `40 kHz`, F0, `768`-ch `ContentVec`; [model repository](https://huggingface.co/wok000/vcclient_model/tree/c46962577db8cf3fba2b3fc3526af98eb6611840/rvc_v2_alpha/amitaro), [direct ONNX download](https://huggingface.co/wok000/vcclient_model/resolve/c46962577db8cf3fba2b3fc3526af98eb6611840/rvc_v2_alpha/amitaro/amitaro_v2_40k_e100_float.onnx); voice material terms: [Amitaro's Voice Material Workshop](https://amitaro.net/voice/faq/#index_id6))
+- **Chunk / Extra**: `chunk_sec = 0.08` (`80 ms`, `3,840` samples at `48 kHz`), `extra_frame_sec = 0.31` (`310 ms`)
+- **I/O Sample Rate**: `48 kHz` input and `48 kHz` output (monitor disabled)
+- **Voice Controls**: `index_ratio = 0%` (no `.index`), `formant_shift = 0.0`, `pitch_shift = 0`, `input_pitch_shift = 0`
+- **Preprocessing**: `RNNoise = OFF`, `Noise Gate = OFF` (`-100 dB`), `HPF / LPF = OFF`
+- **Pacing & Isolation**: Real-time `80 ms` paced interval; `10` warmup chunks followed by `60` measured chunks per `(device, Boost, pitch)` arm, each executed in a fresh subprocess
+- **Clock Policy**: Because `80 ms` paced bursts leave fast NVIDIA GPUs idle between chunks and cause the driver to drop into `P5`/`P8` low-power states (downclocking both core and VRAM), NVIDIA GPU hosts lock GPU core clocks (`nvidia-smi -lgc`) and—where supported by discrete VRAM—memory clocks (`nvidia-smi -lmc`) prior to measurement (see [`docs/en/tips.md`](../docs/en/tips.md#prevent-nvidia-gpu-and-vram-downclocking)), with exact locked clock settings recorded in Section 4. Non-NVIDIA hosts use default OS/driver power management unless noted in Section 4.
+- **Metric**: Reported values are **`p50 / p95 ms`** per chunk (`p95 < 80 ms` is the hard chunk-deadline threshold before buffer underruns accumulate, excluding audio device I/O buffering).
+
+## 2. Reproduction
+
+Run [`misc/benchmark_devices_80ms.py`](../misc/benchmark_devices_80ms.py) from the repository root with `--no-sync` so installed extras (`nvidia` or `standard`) are preserved:
+
+```bash
+# Check detected devices and installed ORT / EP package versions
+uv run --project backend --no-sync python misc/benchmark_devices_80ms.py --list-devices
+
+# Run all detected devices (Boost OFF/ON x RMVPE/FCPE) and print a Markdown table
+uv run --project backend --no-sync python misc/benchmark_devices_80ms.py \
+  --machine-label "Host CPU + GPU (OS)"
+```
+
+Asset handling:
+
+- Missing RVC runtime modules (`contentvec-f.onnx`, `rinna_hubert_base-f.onnx`, `rmvpe_20231006.onnx`, `fcpe.onnx`) are downloaded into `modules/` via `download_rvc_modules()`.
+- If Amitaro is not already in `model_dir/`, `amitaro_v2_40k_e100_float.onnx` is downloaded and SHA-256 verified into `tmp_dir/benchmarks/models/` from the URL recorded in [`frontend/src/lib/sample-models.json`](../frontend/src/lib/sample-models.json) (`Amitaro_o`).
+- Input audio uses local `misc/context-study/audio/jvs002.wav` + `jvs003.wav` when both files are present, and otherwise uses a deterministic voiced multi-harmonic synthetic waveform. Pass `--audio <wav...>` for explicit speech clips or `--synthetic-audio` to select the synthetic waveform directly.
+
+### JVS vs. Synthetic Audio Sanity Check
+
+Back-to-back comparison on Windows 11 (`AMD Ryzen 9 7950X`, `RTX 4090`, `onnxruntime-gpu 1.32.0`, `chunk = 80 ms`, `extra = 310 ms`, `48 kHz`, `10` warmup + `30` paced chunks, `RMVPE`; run with unlocked NVIDIA clocks as a relative A/B check, not representative of locked-clock RTX 4090 throughput):
+
+| Device | Boost Mode | `jvs002+jvs003` (`p50 / p95 ms`) | Synthetic (`p50 / p95 ms`) |
+| --- | --- | ---: | ---: |
+| `cuda:0` | OFF | `30.65 / 37.32` | `32.46 / 44.48` |
+| `cuda:0` | ON | `8.67 / 9.16` | `8.61 / 9.17` |
+| `cpu` | OFF | `65.89 / 68.38` | `65.83 / 67.17` |
+| `cpu` | ON | `71.22 / 73.49` | `67.93 / 72.25` |
+
+Because `Noise Gate`, `RNNoise`, and `Index` retrieval are disabled and shapes are static, JVS speech and the synthetic waveform produced comparable latencies within normal run-to-run variation.
+
+## 3. Benchmark Matrix (`p50 / p95 ms`)
+
+| Machine / OS | EP | Boost OFF (RMVPE) | Boost OFF (FCPE) | Boost ON (RMVPE) | Boost ON (FCPE) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| AMD Ryzen 9 7950X + NVIDIA RTX 4090 (Win11) | TensorRT-RTX | TBD | TBD | TBD | TBD |
+| | CUDA | TBD | TBD | TBD | TBD |
+| | DirectML | TBD | TBD | TBD | TBD |
+| | CPU | TBD | TBD | TBD | TBD |
+| Intel Core Ultra 7 268V + Intel Arc 140V iGPU (Win11) | OpenVINO (GPU) | TBD | TBD | TBD | TBD |
+| | DirectML | TBD | TBD | TBD | TBD |
+| | OpenVINO (CPU) | TBD | TBD | TBD | TBD |
+| | CPU | TBD | TBD | TBD | TBD |
+| Intel Core i7-12700H + NVIDIA RTX 3050 Laptop (Win11, dGPU) | TensorRT-RTX | TBD | TBD | TBD | TBD |
+| | CUDA | TBD | TBD | TBD | TBD |
+| | DirectML | TBD | TBD | TBD | TBD |
+| Intel Core i7-12700H + Intel Iris Xe Graphics (Win11, iGPU) | OpenVINO (GPU) | TBD | TBD | TBD | TBD |
+| | DirectML | TBD | TBD | TBD | TBD |
+| | OpenVINO (CPU) | TBD | TBD | TBD | TBD |
+| | CPU | TBD | TBD | TBD | TBD |
+| AMD Ryzen 5 3500 + AMD Radeon RX 9060 XT (Ubuntu 26.04) | WebGPU | TBD | TBD | TBD | TBD |
+| | CPU | TBD | TBD | TBD | TBD |
+| DGX Spark (GB10) (Ubuntu 26.04) | TensorRT-RTX | TBD | TBD | TBD | TBD |
+| | CUDA | TBD | TBD | TBD | TBD |
+| | CPU | TBD | TBD | TBD | TBD |
+| Apple MacBook Air 2022 (Apple M2) | MLX | TBD | TBD | N/A | TBD |
+| | CPU | TBD | TBD | TBD | TBD |
+
+Notes:
+
+- **`nvidia` vs. `standard` packages on Windows**: `TensorRT-RTX` and `CUDA` require the `nvidia` package (`onnxruntime-gpu`), while `DirectML` uses the `standard` package (`onnxruntime-directml`). Record which package produced each `CPU` row in Section 4, because ORT version differences affect `CPUExecutionProvider` latency.
+- **Intel Core i7-12700H blocks**: The `RTX 3050 Laptop` (dGPU) and `Iris Xe Graphics` (iGPU) rows are from the same laptop, split into two blocks for readability.
+- **`MLX` + Boost Mode (`RMVPE`)**: On macOS Apple Silicon, F0 Boost Mode fusion supports `FCPE` only (`RMVPE` is excluded from monolithic MLX fusion), so that cell is marked `N/A`.
+- **Related documents**: [Boost Mode Architecture & Per-EP Dispatch Rationale](./boost-mode-architecture-and-ep-dispatch-rationale.md), [CPU Execution Provider SessionOptions & Threading Rationale](./cpu-session-options-and-threading-rationale.md), and [OpenVINO CPU Graph Experiments](./openvino-cpu-graph-experiments.md).
+
+## 4. Per-Host Runtime & Environment Metadata
+
+| Host | OS | Package / ORT & EP Versions | Audio Source | Notes |
+| --- | --- | --- | --- | --- |
+| AMD Ryzen 9 7950X + NVIDIA RTX 4090 | Win11 | TBD | TBD | TBD |
+| Intel Core Ultra 7 268V + Intel Arc 140V iGPU | Win11 | TBD | TBD | TBD |
+| Intel Core i7-12700H + NVIDIA RTX 3050 Laptop / Iris Xe | Win11 | TBD | TBD | TBD |
+| AMD Ryzen 5 3500 + AMD Radeon RX 9060 XT | Ubuntu 26.04 | TBD | TBD | TBD |
+| DGX Spark (GB10) | Ubuntu 26.04 | TBD | TBD | TBD |
+| Apple MacBook Air 2022 (Apple M2) | macOS | TBD | TBD | TBD |

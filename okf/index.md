@@ -33,6 +33,7 @@ entries:
   - rmvpe-input-length-and-extra-frame-rationale.md
   - boost-mode-architecture-and-ep-dispatch-rationale.md
   - openvino-cpu-graph-experiments.md
+  - cross-platform-ep-benchmarks.md
 ---
 
 # VCClient Forge Knowledge Base
@@ -126,3 +127,6 @@ For recommended implementation order, dependencies, and conditional experiments,
 
 27. **[OpenVINO CPU Graph Experiments](./openvino-cpu-graph-experiments.md)**
     Covers the optional OpenVINO CPU QDQ device, offline calibration, Standard and Boost timings, and listening comparisons.
+
+28. **[Cross-Platform Execution Provider Benchmarks](./cross-platform-ep-benchmarks.md)**
+    Unified `80 ms` paced `VoiceChanger.convert_chunk()` benchmark matrix (`Boost OFF / ON` × `RMVPE / FCPE`, Amitaro, `extra = 310 ms`, `48 kHz`) and reproduction guide across Windows, Linux, and macOS hosts.
