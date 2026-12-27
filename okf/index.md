@@ -33,6 +33,7 @@ entries:
   - rmvpe-input-length-and-extra-frame-rationale.md
   - boost-mode-architecture-and-ep-dispatch-rationale.md
   - openvino-cpu-graph-experiments.md
+  - cross-platform-ep-benchmarks.md
 ---
 
 # VCClient Forge Knowledge Base
@@ -122,7 +123,10 @@ For recommended implementation order, dependencies, and conditional experiments,
     Documents the causal JVS pitch-error and latency measurements behind aligning RMVPE inputs to 32-mel-frame boundaries (`160 * (32 * n - 1)` samples), tracking `extra_frame_sec` with rolling raw-Hz F0 history for trimmed remainder frames, and capping `extra_frame_sec` at `2.0 s`. Covers the distinction between causal same-right-edge and offline future-seeing references, plus the `ContentVec` comparison beyond `2.0 s`.
 
 26. **[Boost Mode Architecture & Per-EP Dispatch Rationale](./boost-mode-architecture-and-ep-dispatch-rationale.md)**
-    Documents the implemented per-model Boost Mode toggle (`boost_mode: bool = False`), the measured comparison across `DirectML`, `CPU`, `TensorRT-RTX`, `CUDA`, `OpenVINO` GPU, and `MLX` execution, why Forge unifies all supported EPs (`tensorrt_rtx`, `cuda`, `directml`, `cpu`, `openvino` GPU, `mlx`, and `webgpu`) onto monolithic static-shape graph fusion (`BoostFusedRunner`), in-graph `INT8` (SQ8) index retrieval and memory budgeting (`boost_index.py`), `TensorRT-RTX` vs `CUDA` role positioning, Tier-2 LRU caching, and the UI/API lifecycle for `index_ratio` and `formant_shift`.
+    Documents the implemented per-model Boost Mode toggle (`boost_mode: bool = False`), the measured comparison across `DirectML`, `CPU`, `TensorRT-RTX`, `CUDA`, `OpenVINO` GPU, and `MLX` execution, why Forge unifies all supported EPs (`tensorrt_rtx`, `cuda`, `directml`, `cpu`, `openvino` GPU/CPU, `mlx`, and `webgpu`) onto monolithic static-shape graph fusion (`BoostFusedRunner`), in-graph `INT8` (SQ8) index retrieval and memory budgeting (`boost_index.py`), `TensorRT-RTX` vs `CUDA` role positioning, Tier-2 LRU caching, and the UI/API lifecycle for `index_ratio` and `formant_shift`.
 
 27. **[OpenVINO CPU Graph Experiments](./openvino-cpu-graph-experiments.md)**
     Covers the optional OpenVINO CPU QDQ device, offline calibration, Standard and Boost timings, and listening comparisons.
+
+28. **[Cross-Platform Execution Provider Benchmarks](./cross-platform-ep-benchmarks.md)**
+    Unified `80 ms` paced `VoiceChanger.convert_chunk()` benchmark matrix (`Boost OFF / ON` × `RMVPE / FCPE`, Amitaro, `extra = 310 ms`, `48 kHz`) and reproduction guide across Windows, Linux, and macOS hosts.

@@ -10,7 +10,7 @@ timestamp: 2026-12-24T00:00:00Z
 
 **Implemented** — Select `[OpenVINO] CPU (QDQ)` manually when the plugin exposes an exact CPU target. Existing CPU EP settings and automatic selection are unchanged. Results below describe the experiments that informed this implementation.
 
-Standard runs ContentVec and pitch in parallel, retaining live formant adjustment and optional retrieval. Boost fuses the same prepared modules with fixed formant and no retrieval. Both use native STFT and FP32 synthesis with eligible 1D transposed convolutions promoted to 2D.
+Standard runs ContentVec and pitch in parallel, retaining live formant adjustment and optional retrieval. Boost fuses the same prepared modules with fixed formant and optional in-graph SQ8 retrieval. Both use native STFT and FP32 synthesis with eligible 1D transposed convolutions promoted to 2D.
 
 [Module preparation](../backend/vcclient/device/providers/openvino_cpu.py) matches SHA-256 against [offline calibration](../backend/vcclient/device/providers/openvino_bounds.py). ContentVec transformer projections, RMVPE decoder convolutions and FCPE Conformer convolutions use static U8/S8 QDQ. Rinna and unrecognized module versions keep FP32. Derived graphs are cached under the OpenVINO cache. Originals stay unchanged.
 

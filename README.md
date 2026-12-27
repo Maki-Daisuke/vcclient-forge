@@ -2,7 +2,7 @@
 
 > **An RVC-focused fork of [w-okada/voice-changer](https://github.com/w-okada/voice-changer) for real-time communication.**
 
-<img width="741" height="640" alt="image" src="https://github.com/user-attachments/assets/50d1d022-25ed-4b03-ac0f-b4439f33cdc6" />
+<img width="760" alt="VCClient Forge main window" src="https://github.com/user-attachments/assets/4d0127b1-9913-4822-9b54-4f9a56c9fdfa" />
 
 This project is a modernized **spiritual successor** to [`w-okada/voice-changer`](https://github.com/w-okada/voice-changer) (a.k.a. W-Okada VC), originally created by **[w-okada](https://x.com/DannadoriYellow)**. We deeply respect and honor w-okada's pioneering contributions to the real-time AI voice conversion community.
 
@@ -38,7 +38,7 @@ Windows ARM64 and Intel Mac do not have standalone packages.
 > - **Intel Arc / AMD Radeon / Apple Silicon Mac**: Download the `standard` package for your platform. Use OpenVINO for Intel Arc on Windows or x64 Linux, DirectML for AMD Radeon on Windows, or MLX on Apple Silicon.
 > - **MLX on Apple Silicon**: Requires macOS 14 (Sonoma) or newer on M-series Macs and runs GPU inference over Metal (`[MLX]`). On macOS, Boost Mode requires the `FCPE` pitch estimator on pitch-enabled (F0) models (`noF0` models also support Boost Mode).
 > - **WebGPU on Linux**: Experimental acceleration for AMD Radeon and other compatible GPUs requires a working Vulkan driver and loader (`libvulkan.so.1`). Select a `[WebGPU]` device in Settings while conversion is stopped.
-> - **CPU inference**: Available in every package. ONNX Runtime provides optimized CPU kernels for instruction sets such as AVX2 and AVX-512 on x64 and NEON and SVE on ARM64. Kernel selection depends on the CPU, runtime build, and operation. [ONNX Runtime CPU kernels](https://github.com/microsoft/onnxruntime/tree/main/onnxruntime/core/mlas)
+> - **CPU inference**: Available in every package. ONNX Runtime provides optimized CPU kernels for instruction sets such as AVX2 and AVX-512 on x64 and NEON and SVE on ARM64. Kernel selection depends on the CPU, runtime build, and operation. [ONNX Runtime CPU kernels](https://github.com/microsoft/onnxruntime/tree/main/onnxruntime/core/mlas) On Windows x64 and Linux x64 PCs with an Intel CPU, you can also select **`[OpenVINO] CPU (QDQ)`** manually in **Preferred Device** for lower CPU conversion time using pre-calibrated INT8 quantization.
 
 Forge tries available compute devices during initial setup once a model is available. You can rerun automatic device selection in Settings while conversion is stopped. Real-time performance depends on the device and model.
 
