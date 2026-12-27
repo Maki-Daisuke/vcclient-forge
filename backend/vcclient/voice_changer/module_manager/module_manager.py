@@ -213,67 +213,73 @@ def _download_from_url(target_module: ModuleInfo, url: str, callback: ModuleDown
 
 def _download(target_module: ModuleInfo, callback: ModuleDownloadCallback) -> None:
     target_module.save_to.parent.mkdir(parents=True, exist_ok=True)
-    module_id = target_module.id
-    urls: list[str] = []
-    if UseDownloadSource in DownloadSourceINFO:
-        selected_source = DownloadSourceINFO[UseDownloadSource]
-        if module_id in selected_source.url:
-            urls.append(selected_source.url[module_id])
-        updated_url = _get_DownloadSource_updated_url(module_id)
-        if updated_url is not None:
-            urls.append(updated_url)
-
-    for source_id, source in DownloadSourceINFO.items():
-        if source_id == UseDownloadSource:
-            continue
-        if module_id in source.url:
-            urls.append(source.url[module_id])
-
-    urls = list(dict.fromkeys(url for url in urls if url))
-    if not urls:
-        logger.error("No download URL configured for module: %s", target_module.id)
+    targetID = target_module.id
+    if (targetID in DownloadSourceINFO[UseDownloadSource].url) and (
+        requests.head(
+            DownloadSourceINFO[UseDownloadSource].url[targetID], timeout=(10.0, 60.0), allow_redirects=True
+        ).status_code
+        in [200, 201, 202, 204, 206]
+    ):
+        url = DownloadSourceINFO[UseDownloadSource].url[targetID]
+    elif (updated_url := _get_DownloadSource_updated_url(targetID)) is not None and requests.head(
+        updated_url, timeout=(10.0, 60.0), allow_redirects=True
+    ).status_code in [200, 201, 202, 204, 206]:
+        url = updated_url
+    else:
         callback(
             ModuleDownloadStatus(
                 id=target_module.id,
-                status="error",
-                progress=1,
-                error_message=f"No download URL configured for module: {target_module.id}",
+                status="notice",
+                progress=0.0,
+                error_message=f"URL is unuseable, changing...",
             )
         )
-        return
+        foundsource = False
+        for i in DownloadSourceINFO.keys():
+            if i != UseDownloadSource:
+                callback(
+                    ModuleDownloadStatus(
+                        id=target_module.id,
+                        status="notice",
+                        progress=0.0,
+                        error_message=f"Trying source {DownloadSourceINFO[i].Name}",
+                    )
+                )
+                if (targetID in DownloadSourceINFO[i].url) and (
+                    requests.head(
+                        DownloadSourceINFO[i].url[targetID], timeout=(10.0, 60.0), allow_redirects=True
+                    ).status_code
+                    in [200, 201, 202, 204, 206]
+                ):
+                    url = DownloadSourceINFO[i].url[targetID]
+                    callback(
+                        ModuleDownloadStatus(
+                            id=target_module.id,
+                            status="processing",
+                            progress=0.0,
+                        )
+                    )
+                    foundsource = True
+                    break
+        if not foundsource:
+            logger.error("No download URL configured for module: %s", target_module.id)
+            callback(
+                ModuleDownloadStatus(
+                    id=target_module.id,
+                    status="error",
+                    progress=1,
+                    error_message=f"No download URL configured for module: {target_module.id}",
+                )
+            )
+            return
 
     last_error: Exception | None = None
-    for attempt, url in enumerate(urls):
-        if attempt > 0:
-            callback(ModuleDownloadStatus(id=target_module.id, status="processing", progress=0))
-        try:
-            _download_from_url(target_module, url, callback)
-            last_error = None
-            break
-        except Exception as e:
-            last_error = e
-            if attempt + 1 < len(urls):
-                logger.warning(
-                    "Download attempt %d/%d failed for %s from %s (%s); trying next source.",
-                    attempt + 1,
-                    len(urls),
-                    target_module.id,
-                    url,
-                    e,
-                )
-            else:
-                logger.error("Downloading error: %s, %s", target_module.id, e)
 
-    if last_error is not None:
-        callback(ModuleDownloadStatus(id=target_module.id, status="error", progress=1, error_message=str(last_error)))
-        return
-
-    logger.info("Downloading completed: %s", target_module.id)
     try:
-        callback(ModuleDownloadStatus(id=target_module.id, status="done", progress=1))
+        _download_from_url(target_module, url, callback)
     except Exception as e:
-        logger.error("Failed to send completion callback for %s: %s", target_module.id, e)
-
+        last_error = e
+        target_module.save_to.unlink(missing_ok=True)
 
 def download_module(id: str, callback: ModuleDownloadCallback) -> None:
     logger.info("Downloading module: %s", id)
