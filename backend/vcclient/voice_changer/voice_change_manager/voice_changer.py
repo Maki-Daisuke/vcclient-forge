@@ -52,7 +52,16 @@ class VoiceChanger(EventEmitter):
     _rnnoise_active: bool
     input_pitch_shifter: InputPitchShifter
     _input_pitch_active: bool
+    prep_process: threading.Thread | None = None
     bulk_process: threading.Thread | None
+    _prep_lock: threading.Lock
+    _prep_queue_in: Queue[np.ndarray | None]
+    _prep_subchunk_pool: tuple[np.ndarray, ...] | None = None
+    _prep_subchunk_pool_idx: int = 0
+    _prep_enqueued_samples: int = 0
+    _prep_dequeued_samples: int = 0
+    _prep_f32_buf: np.ndarray
+    _prep_i16_buf: np.ndarray
     vc_pipeline: VCPipeline | None
     output_record: list[np.ndarray]
     resampler_in: sr.Resampler
@@ -102,7 +111,16 @@ class VoiceChanger(EventEmitter):
         self.input_pitch_shifter = InputPitchShifter()
         self._input_pitch_active = False
         self.input_filter_processor = InputFilterProcessor()
+        self.prep_process = None
         self.bulk_process = None
+        self._prep_lock = threading.Lock()
+        self._prep_queue_in = Queue()
+        self._prep_subchunk_pool = None
+        self._prep_subchunk_pool_idx = 0
+        self._prep_enqueued_samples = 0
+        self._prep_dequeued_samples = 0
+        self._prep_f32_buf = np.empty(0, dtype=np.float32)
+        self._prep_i16_buf = np.empty(0, dtype=np.int16)
         self.vc_pipeline = None
         self._active_snapshot = None
         self.output_record = []
@@ -311,11 +329,18 @@ class VoiceChanger(EventEmitter):
         )
 
     def reset_client_stream_buffers(self) -> None:
-        self._bulk_in_buf = None
-        self._bulk_in_len = 0
-        self.waveform_rest = np.empty(0, dtype=np.float32)
-        self.rnnoise_processor.reset()
-        self._rnnoise_active = False
+        while True:
+            try:
+                self._prep_queue_in.get_nowait()
+            except Empty:
+                break
+        with self._prep_lock:
+            self._bulk_in_buf = None
+            self._bulk_in_len = 0
+            self.waveform_rest = np.empty(0, dtype=np.float32)
+            self._prep_dequeued_samples = self._prep_enqueued_samples
+            self.rnnoise_processor.reset()
+            self._rnnoise_active = False
         self.input_pitch_shifter.reset()
         self._input_pitch_active = False
         self._get_input_filter_processor().reset()
@@ -521,6 +546,20 @@ class VoiceChanger(EventEmitter):
     convert_chunk_bulk_queue_out: Queue[np.ndarray] = Queue()
     convert_chunk_bulk_queue_monitor: Queue[np.ndarray] = Queue()
 
+    def _acquire_prep_subchunk(self, size: int, dtype: np.dtype[Any]) -> np.ndarray:
+        if self._prep_queue_in.qsize() >= 14:
+            return np.empty(size, dtype=dtype)
+        if (
+            self._prep_subchunk_pool is None
+            or self._prep_subchunk_pool[0].shape[0] != size
+            or self._prep_subchunk_pool[0].dtype != dtype
+        ):
+            self._prep_subchunk_pool = tuple(np.empty(size, dtype=dtype) for _ in range(16))
+            self._prep_subchunk_pool_idx = 0
+        idx = self._prep_subchunk_pool_idx
+        self._prep_subchunk_pool_idx = (idx + 1) & 15
+        return self._prep_subchunk_pool[idx]
+
     def _acquire_bulk_input_chunk(self, chunk_size: int, dtype: np.dtype[Any]) -> np.ndarray:
         if self.convert_chunk_bulk_queue_in.qsize() >= 6:
             return np.empty(chunk_size, dtype=dtype)
@@ -565,22 +604,170 @@ class VoiceChanger(EventEmitter):
             return None
         self.check_and_update_pipeline()
         self.vc_info.bulk_process_start_flag = True
+        self.prep_process = threading.Thread(target=self._convert_chunk_prep_internal)
         self.bulk_process = threading.Thread(target=self.convert_chunk_bulk_internal)
+        self.prep_process.start()
         self.bulk_process.start()
 
     def stop_convert_chunk_bulk(self) -> None:
-        if self.vc_info.bulk_process_start_flag is False:
+        prep_alive = self.prep_process is not None and self.prep_process.is_alive()
+        bulk_alive = self.bulk_process is not None and self.bulk_process.is_alive()
+        if self.vc_info.bulk_process_start_flag is False and not prep_alive and not bulk_alive:
             logger.debug("bulk conversion process is already stopped.")
             return None
         self.vc_info.bulk_process_start_flag = False
-        if self.bulk_process is not None and self.bulk_process.is_alive():
+        if prep_alive and self.prep_process is not None:
+            self._prep_queue_in.put_nowait(None)
+            self.prep_process.join()
+        self.prep_process = None
+        if bulk_alive and self.bulk_process is not None:
             self.convert_chunk_bulk_queue_in.put_nowait(None)
             self.bulk_process.join()
+        self.bulk_process = None
         if isinstance(self.vc_pipeline, RVCPipeline):
             self.vc_pipeline.stop_pitch_worker()
+        self._prep_queue_in = Queue()
+        self._prep_enqueued_samples = 0
+        self._prep_dequeued_samples = 0
         self.convert_chunk_bulk_queue_in = Queue()
         self.convert_chunk_bulk_queue_out = Queue()
         self.convert_chunk_bulk_queue_monitor = Queue()
+
+    def _convert_float32_to_int16(self, samples: np.ndarray) -> np.ndarray:
+        n = int(samples.shape[0])
+        if self._prep_i16_buf.shape[0] < n:
+            self._prep_i16_buf = np.empty(max(n, 24000), dtype=np.int16)
+        out = self._prep_i16_buf[:n]
+        if self._prep_f32_buf.shape[0] < n:
+            self._prep_f32_buf = np.empty(max(n, 24000), dtype=np.float32)
+        tmp = self._prep_f32_buf[:n]
+        np.multiply(samples, np.float32(32768.0), out=tmp)
+        np.clip(tmp, np.float32(-32768.0), np.float32(32767.0), out=tmp)
+        np.copyto(out, tmp, casting="unsafe")
+        return out
+
+    def _append_prepared_samples_locked(self, incoming: np.ndarray, chunk_size: int) -> None:
+        buf = self._bulk_in_buf
+        n = int(incoming.shape[0])
+        if (
+            n == 0
+            and buf is not None
+            and buf.dtype == incoming.dtype
+            and buf.shape[0] >= chunk_size
+            and self.waveform_rest.base is buf
+            and self.waveform_rest.shape[0] == self._bulk_in_len
+        ):
+            return
+
+        if (
+            buf is None
+            or buf.dtype != incoming.dtype
+            or buf.shape[0] < chunk_size
+            or self.waveform_rest.base is not buf
+            or self.waveform_rest.shape[0] != self._bulk_in_len
+        ):
+            old_rest = (
+                self.waveform_rest
+                if self.waveform_rest.dtype == incoming.dtype and self.waveform_rest.size > 0
+                else np.empty(0, dtype=incoming.dtype)
+            )
+            cap = max(chunk_size * 2, old_rest.shape[0] + n, 4096)
+            buf = np.empty(cap, dtype=incoming.dtype)
+            if old_rest.shape[0] > 0:
+                np.copyto(buf[: old_rest.shape[0]], old_rest)
+            self._bulk_in_buf = buf
+            self._bulk_in_len = old_rest.shape[0]
+
+        if self._bulk_in_len + n < chunk_size:
+            if n > 0:
+                np.copyto(buf[self._bulk_in_len : self._bulk_in_len + n], incoming)
+                self._bulk_in_len += n
+            self.waveform_rest = buf[: self._bulk_in_len]
+        else:
+            pos = 0
+            if self._bulk_in_len > 0:
+                need = chunk_size - self._bulk_in_len
+                chunk_buf = self._acquire_bulk_input_chunk(chunk_size, incoming.dtype)
+                np.copyto(chunk_buf[: self._bulk_in_len], buf[: self._bulk_in_len])
+                np.copyto(chunk_buf[self._bulk_in_len :], incoming[:need])
+                self.convert_chunk_bulk_queue_in.put(chunk_buf)
+                pos = need
+                self._bulk_in_len = 0
+
+            while n - pos >= chunk_size:
+                chunk_buf = self._acquire_bulk_input_chunk(chunk_size, incoming.dtype)
+                np.copyto(chunk_buf, incoming[pos : pos + chunk_size])
+                self.convert_chunk_bulk_queue_in.put(chunk_buf)
+                pos += chunk_size
+
+            rem = n - pos
+            if rem > 0:
+                np.copyto(buf[:rem], incoming[pos:])
+            self._bulk_in_len = rem
+            self.waveform_rest = buf[:rem]
+
+    def _accumulate_bulk_input(self, waveform: np.ndarray, chunk_size: int) -> None:
+        snap = getattr(self, "_active_snapshot", None)
+        conf = None if snap is not None else ConfigurationManager.get_instance().get_voice_changer_configuration()
+        source = snap if snap is not None else conf
+        assert source is not None
+        enable_noise_suppression = bool(source.enable_noise_suppression)
+        input_sr = self._get_effective_input_sample_rate(conf)
+
+        with self._prep_lock:
+            if enable_noise_suppression:
+                if not hasattr(self, "rnnoise_processor"):
+                    self.rnnoise_processor = RnnoiseProcessor()
+                self._rnnoise_active = True
+                if waveform.dtype == np.int16:
+                    n = int(waveform.shape[0])
+                    if self._prep_f32_buf.shape[0] < n:
+                        self._prep_f32_buf = np.empty(max(n, 24000), dtype=np.float32)
+                    in_f32 = self._prep_f32_buf[:n]
+                    np.multiply(waveform, np.float32(1.0 / 32768.0), out=in_f32)
+                    denoised_f32 = self.rnnoise_processor.process_streaming(in_f32, input_sr, copy_output=False)
+                    prepared = (
+                        self._convert_float32_to_int16(denoised_f32)
+                        if denoised_f32.size > 0
+                        else np.empty(0, dtype=np.int16)
+                    )
+                else:
+                    in_f32 = waveform.astype(np.float32, copy=False)
+                    prepared = self.rnnoise_processor.process_streaming(in_f32, input_sr, copy_output=False)
+                self._append_prepared_samples_locked(prepared, chunk_size)
+            else:
+                if getattr(self, "_rnnoise_active", False):
+                    self._rnnoise_active = False
+                    if hasattr(self, "rnnoise_processor"):
+                        flushed = self.rnnoise_processor.flush_and_reset()
+                        if flushed.size > 0:
+                            flushed_prepared = (
+                                self._convert_float32_to_int16(flushed) if waveform.dtype == np.int16 else flushed
+                            )
+                            self._append_prepared_samples_locked(flushed_prepared, chunk_size)
+                self._append_prepared_samples_locked(waveform, chunk_size)
+
+    def _convert_chunk_prep_internal(self) -> None:
+        with realtime_audio_thread():
+            while True:
+                try:
+                    if self.vc_info.bulk_process_start_flag is False:
+                        logger.debug("bulk preparation process awared the stop operation.")
+                        return None
+                    sub = self._prep_queue_in.get(timeout=0.5)
+                    if sub is None or self.vc_info.bulk_process_start_flag is False:
+                        return None
+                    self._prep_dequeued_samples += int(sub.shape[0])
+                    chunk_size = getattr(self, "chunk_size", 0)
+                    if chunk_size <= 0:
+                        chunk_sec = self._require_pipeline().get_chunk_sec()
+                        chunk_size = int(round(self._get_effective_input_sample_rate() * chunk_sec))
+                        self.chunk_size = chunk_size
+                    self._accumulate_bulk_input(sub, chunk_size)
+                except Empty:
+                    pass
+                except Exception as e:
+                    logger.warning("Failed to _convert_chunk_prep_internal: %s", e, exc_info=True)
 
     def convert_chunk_bulk(self, waveform: np.ndarray) -> tuple[np.ndarray | None, np.ndarray | None]:
         try:
@@ -591,54 +778,12 @@ class VoiceChanger(EventEmitter):
             chunk_size = int(round(self.input_sample_rate * self.vc_chunk_sec))
             self.chunk_size = chunk_size
 
-            buf = self._bulk_in_buf
-            if (
-                buf is None
-                or buf.dtype != waveform.dtype
-                or buf.shape[0] < chunk_size
-                or self.waveform_rest.base is not buf
-                or self.waveform_rest.shape[0] != self._bulk_in_len
-            ):
-                old_rest = (
-                    self.waveform_rest
-                    if self.waveform_rest.dtype == waveform.dtype and self.waveform_rest.size > 0
-                    else np.empty(0, dtype=waveform.dtype)
-                )
-                cap = max(chunk_size * 2, old_rest.shape[0] + waveform.shape[0], 4096)
-                buf = np.empty(cap, dtype=waveform.dtype)
-                if old_rest.shape[0] > 0:
-                    np.copyto(buf[: old_rest.shape[0]], old_rest)
-                self._bulk_in_buf = buf
-                self._bulk_in_len = old_rest.shape[0]
-
-            n = waveform.shape[0]
-            if self._bulk_in_len + n < chunk_size:
-                if n > 0:
-                    np.copyto(buf[self._bulk_in_len : self._bulk_in_len + n], waveform)
-                    self._bulk_in_len += n
-                self.waveform_rest = buf[: self._bulk_in_len]
-            else:
-                pos = 0
-                if self._bulk_in_len > 0:
-                    need = chunk_size - self._bulk_in_len
-                    chunk_buf = self._acquire_bulk_input_chunk(chunk_size, waveform.dtype)
-                    np.copyto(chunk_buf[: self._bulk_in_len], buf[: self._bulk_in_len])
-                    np.copyto(chunk_buf[self._bulk_in_len :], waveform[:need])
-                    self.convert_chunk_bulk_queue_in.put(chunk_buf)
-                    pos = need
-                    self._bulk_in_len = 0
-
-                while n - pos >= chunk_size:
-                    chunk_buf = self._acquire_bulk_input_chunk(chunk_size, waveform.dtype)
-                    np.copyto(chunk_buf, waveform[pos : pos + chunk_size])
-                    self.convert_chunk_bulk_queue_in.put(chunk_buf)
-                    pos += chunk_size
-
-                rem = n - pos
-                if rem > 0:
-                    np.copyto(buf[:rem], waveform[pos:])
-                self._bulk_in_len = rem
-                self.waveform_rest = buf[:rem]
+            n = int(waveform.shape[0])
+            if n > 0:
+                sub_buf = self._acquire_prep_subchunk(n, waveform.dtype)
+                np.copyto(sub_buf, waveform)
+                self._prep_enqueued_samples += n
+                self._prep_queue_in.put_nowait(sub_buf)
 
             output = self._drain_bulk_output_queue(self.convert_chunk_bulk_queue_out)
             monitor = (
@@ -723,7 +868,11 @@ class VoiceChanger(EventEmitter):
                 )
                 chunk_sz = self.chunk_size if hasattr(self, "chunk_size") and self.chunk_size > 0 else input_size
                 rest_len = len(self.waveform_rest) if hasattr(self, "waveform_rest") else 0
-                input_buffer_size = rest_len + in_qsize * chunk_sz
+                prep_pending = max(
+                    0,
+                    getattr(self, "_prep_enqueued_samples", 0) - getattr(self, "_prep_dequeued_samples", 0),
+                )
+                input_buffer_size = prep_pending + rest_len + in_qsize * chunk_sz
 
                 performance_data = PerformanceData(
                     inputBufferSize=input_buffer_size,
@@ -804,15 +953,16 @@ class VoiceChanger(EventEmitter):
             else waveform.astype(np.float32, copy=False)
         )
 
-        if enable_noise_suppression:
-            if not hasattr(self, "rnnoise_processor"):
-                self.rnnoise_processor = RnnoiseProcessor()
-            self._rnnoise_active = True
-            float_waveform = self.rnnoise_processor.process(float_waveform, input_sr, copy_output=pass_through)
-        elif getattr(self, "_rnnoise_active", False):
-            self._rnnoise_active = False
-            if hasattr(self, "rnnoise_processor"):
-                self.rnnoise_processor.reset()
+        if not self.vc_info.bulk_process_start_flag:
+            if enable_noise_suppression:
+                if not hasattr(self, "rnnoise_processor"):
+                    self.rnnoise_processor = RnnoiseProcessor()
+                self._rnnoise_active = True
+                float_waveform = self.rnnoise_processor.process(float_waveform, input_sr, copy_output=pass_through)
+            elif getattr(self, "_rnnoise_active", False):
+                self._rnnoise_active = False
+                if hasattr(self, "rnnoise_processor"):
+                    self.rnnoise_processor.reset()
 
         filtered_waveform = self._apply_input_filters(
             float_waveform,

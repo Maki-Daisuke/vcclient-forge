@@ -261,9 +261,36 @@ def test_rnnoise_copy_output_false_matches_copied_and_preserves_readonly_input(c
         proc_fast.close()
 
 
-def test_convert_chunk_bulk_accumulates_readonly_views_without_quadratic_concat() -> None:
-    vc = VoiceChanger()
+@pytest.mark.parametrize("packet_size", [480, 2048])
+def test_rnnoise_process_streaming_steady_state_zero_alloc(packet_size: int) -> None:
+    rng = np.random.default_rng(2027)
+    proc = RnnoiseProcessor()
     try:
+        for step in range(6):
+            raw = rng.normal(0.0, 0.05, packet_size).astype(np.float32)
+            raw.flags.writeable = False
+            if step == 5:
+                peak = _measure_peak_alloc_bytes(lambda: proc.process_streaming(raw, 48000, copy_output=False))
+                assert peak < 512
+            else:
+                proc.process_streaming(raw, 48000, copy_output=False)
+    finally:
+        proc.close()
+
+
+@pytest.mark.parametrize("enable_noise_suppression", [False, True])
+def test_convert_chunk_bulk_accumulates_readonly_views_without_quadratic_concat(
+    enable_noise_suppression: bool,
+) -> None:
+    vc = VoiceChanger()
+    ref_rnnoise = RnnoiseProcessor()
+    try:
+        vc._active_snapshot = SessionSnapshot(
+            model_id="test-bulk",
+            enable_noise_suppression=enable_noise_suppression,
+            enable_performance_monitor=False,
+            realtime_process_status_enabled=False,
+        )
         vc.vc_info.bulk_process_start_flag = True
         vc.vc_info.monitor_enabled = False
         vc.input_sample_rate = 48000
@@ -271,16 +298,18 @@ def test_convert_chunk_bulk_accumulates_readonly_views_without_quadratic_concat(
 
         vc.vc_pipeline = SimpleNamespace(get_chunk_sec=lambda: 0.5)  # type: ignore[assignment]
 
-        full_signal = np.arange(24000, dtype=np.float32)
+        full_signal = np.linspace(-0.2, 0.2, 24000, dtype=np.float32)
         raw_packets = [full_signal[i : i + 480].tobytes() for i in range(0, 24000, 480)]
 
-        # Prime internal staging buffer on block 0
+        # Prime internal staging buffer (and RNNoise work buffer when enabled) on block 0
         first_view = np.frombuffer(raw_packets[0], dtype=np.float32)
-        vc.convert_chunk_bulk(first_view)
+        vc._accumulate_bulk_input(first_view, 24000)
 
         # Blocks 1..48 accumulate into pre-allocated staging buffer without reallocating
         peaks = [
-            _measure_peak_alloc_bytes(lambda pkt=pkt: vc.convert_chunk_bulk(np.frombuffer(pkt, dtype=np.float32)))
+            _measure_peak_alloc_bytes(
+                lambda pkt=pkt: vc._accumulate_bulk_input(np.frombuffer(pkt, dtype=np.float32), 24000)
+            )
             for pkt in raw_packets[1:49]
         ]
         assert max(peaks) < 512
@@ -288,13 +317,26 @@ def test_convert_chunk_bulk_accumulates_readonly_views_without_quadratic_concat(
         assert vc.convert_chunk_bulk_queue_in.empty()
 
         # Block 49 completes the 24,000-sample chunk
-        vc.convert_chunk_bulk(np.frombuffer(raw_packets[49], dtype=np.float32))
+        vc._accumulate_bulk_input(np.frombuffer(raw_packets[49], dtype=np.float32), 24000)
         assert len(vc.waveform_rest) == 0
         assembled = vc.convert_chunk_bulk_queue_in.get_nowait()
-        np.testing.assert_array_equal(assembled, full_signal)
+        if enable_noise_suppression:
+            expected = ref_rnnoise.process(full_signal, 48000)
+            assert float(np.max(np.abs(assembled - expected))) == 0.0
+        else:
+            np.testing.assert_array_equal(assembled, full_signal)
+
+        # Callback ingress (`convert_chunk_bulk`) also stays allocation-free within the 16-slot pool
+        vc.convert_chunk_bulk(first_view)
+        ingress_peaks = [
+            _measure_peak_alloc_bytes(lambda pkt=pkt: vc.convert_chunk_bulk(np.frombuffer(pkt, dtype=np.float32)))
+            for pkt in raw_packets[1:11]
+        ]
+        assert max(ingress_peaks) < 512
     finally:
         vc.vc_info.bulk_process_start_flag = False
         vc.rnnoise_processor.close()
+        ref_rnnoise.close()
 
 
 def test_unity_ratio_resamplers_bypass_libsamplerate() -> None:
