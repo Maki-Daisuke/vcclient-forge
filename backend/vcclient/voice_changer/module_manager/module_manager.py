@@ -281,6 +281,7 @@ def _download(target_module: ModuleInfo, callback: ModuleDownloadCallback) -> No
         last_error = e
         target_module.save_to.unlink(missing_ok=True)
 
+
 def download_module(id: str, callback: ModuleDownloadCallback) -> None:
     logger.info("Downloading module: %s", id)
     target_module = _get_target_module(id)
