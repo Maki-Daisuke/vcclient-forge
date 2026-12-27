@@ -79,7 +79,7 @@ def test_convert_chunk_bulk_internal_runs_inside_realtime_audio_thread(
     converted = out_q.get(timeout=2)
     voice_changer.stop_convert_chunk_bulk()
 
-    assert entered == [True]
+    assert entered == [True, True]
     assert converted.shape == (480,)
     assert voice_changer.convert_chunk_bulk_queue_in.empty()
     assert voice_changer.convert_chunk_bulk_queue_out.empty()

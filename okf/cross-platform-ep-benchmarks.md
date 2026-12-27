@@ -3,7 +3,7 @@ type: research
 title: "Cross-Platform Execution Provider Benchmarks"
 description: "Unified 80 ms paced VoiceChanger.convert_chunk() benchmark matrix across Windows, Linux, and macOS execution providers with Boost Mode OFF/ON and RMVPE/FCPE."
 tags: [benchmark, performance, onnxruntime, boost-mode, tensorrt-rtx, cuda, directml, openvino, webgpu, mlx, cpu]
-timestamp: 2026-12-26T00:00:00Z
+timestamp: 2026-12-27T00:00:00Z
 ---
 
 # Cross-Platform Execution Provider Benchmarks
@@ -61,10 +61,10 @@ Because `Noise Gate`, `RNNoise`, and `Index` retrieval are disabled and shapes a
 | | CUDA | 28.3 / 35.4 | 20.3 / 27.2 | 8.9 / 9.6 | 6.9 / 7.4 |
 | | DirectML | 23.1 / 24.1 | 20.1 / 21.1 | 6.6 / 7.0 | 5.2 / 5.6 |
 | | CPU | 41.3 / 47.2 | 37.8 / 41.9 | 40.2 / 44.5 | 34.9 / 39.7 |
-| Intel Core Ultra 7 268V + Intel Arc 140V iGPU (Win11) | OpenVINO (GPU) | TBD | TBD | TBD | TBD |
-| | DirectML | TBD | TBD | TBD | TBD |
-| | OpenVINO (CPU) | TBD | TBD | TBD | TBD |
-| | CPU | TBD | TBD | TBD | TBD |
+| Intel Core Ultra 7 268V + Intel Arc 140V iGPU (Win11) | OpenVINO (GPU) | 34.6 / 36.9 | 28.4 / 30.8 | 18.6 / 19.9 | 14.7 / 16.1 |
+| | DirectML | 87.7 / 90.2 | 51.9 / 54.6 | 20.2 / 21.8 | 16.8 / 18.1 |
+| | OpenVINO (CPU) | 65.2 / 71.7 | 62.0 / 70.7 | 59.5 / 66.4 | 55.3 / 59.0 |
+| | CPU | 88.1 / 93.0 | 91.3 / 103.1 | 92.9 / 98.6 | 88.9 / 93.6 |
 | Intel Core i7-12700H + NVIDIA RTX 3050 Laptop (Win11, dGPU) | TensorRT-RTX | TBD | TBD | TBD | TBD |
 | | CUDA | TBD | TBD | TBD | TBD |
 | | DirectML | TBD | TBD | TBD | TBD |
@@ -92,7 +92,7 @@ Notes:
 | Host | OS | Package / ORT & EP Versions | Audio Source | Notes |
 | --- | --- | --- | --- | --- |
 | AMD Ryzen 9 7950X + NVIDIA RTX 4090 | Win11 | `nvidia`: `onnxruntime-gpu 1.32.0`, `onnxruntime-ep-nv-tensorrt-rtx-cu13 0.5.0`, `onnxruntime-ep-openvino 1.9.0`; `standard`: `onnxruntime-directml 1.24.4`, `onnxruntime-ep-openvino 1.9.0` | `jvs002+jvs003` | Driver `621.47`; `nvidia-smi` reported `P0`, `2520 MHz` core (`max 3105 MHz`) / `10501 MHz` VRAM (`max 10501 MHz`); all 20 arms had `over=0, missed=0`. `CPU` row uses `nvidia` (`1.32.0`); `standard` (`1.24.4`) `CPU` measured `42.1 / 45.9` (OFF RMVPE), `39.6 / 46.8` (OFF FCPE), `40.2 / 48.4` (ON RMVPE), `36.6 / 44.1` (ON FCPE) ms. |
-| Intel Core Ultra 7 268V + Intel Arc 140V iGPU | Win11 | TBD | TBD | TBD |
+| Intel Core Ultra 7 268V + Intel Arc 140V iGPU | Win11 | `standard`: `onnxruntime-directml 1.24.4`, `onnxruntime-ep-openvino 1.9.0` | `jvs002+jvs003` | Windows 11 (`10.0.26300`); Intel Graphics driver `32.0.101.8425` (`Arc 140V`, `16 GB` shared, bundled OpenVINO `2026.5.1`), AC power with default OS/driver power management; `Core Ultra 7 268V` (`8C/8T`, `intra_op_num_threads = 4` on `CPU`; static `U8`/`S8` QDQ with `LATENCY`, `NUM_STREAMS=1` on `OpenVINO (CPU)`). All `OpenVINO (GPU)` arms had `over=0, missed=0`; `DirectML` Boost OFF `RMVPE` had `over=60, missed=60` (other 3 `DirectML` arms `over=0, missed=0`); `OpenVINO (CPU)` Boost OFF `FCPE` had `over=1, missed=2` (other 3 `OpenVINO (CPU)` arms `over=0, missed=0`); all 4 `CPU` arms had `over=60, missed=60`. |
 | Intel Core i7-12700H + NVIDIA RTX 3050 Laptop / Iris Xe | Win11 | TBD | TBD | TBD |
 | AMD Ryzen 5 3500 + AMD Radeon RX 9060 XT | Ubuntu 26.04 | `standard`: `onnxruntime 1.32.0`, `onnxruntime-ep-webgpu 0.6.0`, `onnxruntime-ep-openvino 1.9.0` | `synthetic` | `Ubuntu 26.04.1 LTS` (`Linux 7.0.0-56-generic`); Mesa `26.2.4` (`RADV GFX1200`), default OS/driver power management; `Ryzen 5 3500` (`6C/6T`, no SMT, `intra_op_num_threads = 3`). All 4 `WebGPU` arms had `over=0, missed=0`; all 4 `CPU` arms had `over=60, missed=60`. |
 | DGX Spark (GB10) | Ubuntu 26.04 | TBD | TBD | TBD |
