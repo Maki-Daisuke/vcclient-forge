@@ -231,7 +231,7 @@ def _download(target_module: ModuleInfo, callback: ModuleDownloadCallback) -> No
                 id=target_module.id,
                 status="notice",
                 progress=0.0,
-                error_message=f"URL is unuseable, changing...",
+                error_message="URL is unuseable, changing...",
             )
         )
         foundsource = False
