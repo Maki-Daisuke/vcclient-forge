@@ -213,7 +213,7 @@ test('stages Boost Mode while stopped, locks it while running, and applies it on
   await expect(tooltip).toBeVisible();
 });
 
-test('gates Boost Mode on macOS F0 models to FCPE while allowing FCPE and noF0 models', async ({ page }) => {
+test('supports Boost Mode across RMVPE, FCPE, and noF0 models on macOS', async ({ page }) => {
   const state = await mockSession(page);
   state.config.model_id = 'model_a';
   state.config.compute_device_id = 1;
@@ -244,28 +244,23 @@ test('gates Boost Mode on macOS F0 models to FCPE while allowing FCPE and noF0 m
   await expect(boost).toBeChecked();
   await expect(indexSlider).toBeEnabled();
 
-  // 2. Switching model_a to RMVPE unchecks & disables Boost Mode with tooltip while Index Rate stays enabled.
+  // 2. Switching model_a to RMVPE keeps Boost Mode enabled and checked on macOS.
   await page.getByRole('radio', { name: 'RMVPE' }).check();
-  await expect(boost).toBeDisabled();
-  await expect(boost).not.toBeChecked();
+  await expect(boost).toBeEnabled();
+  await expect(boost).toBeChecked();
   await expect(indexSlider).toBeEnabled();
-  const group = page.locator('.model-heading').getByRole('group', { name: 'Boost Mode', exact: true });
-  const tooltip = group.getByRole('tooltip', { includeHidden: true });
-  await expect(tooltip).toHaveText('macOSでBoost Modeを使うには、ピッチ推定器にFCPEを選択してください。');
-  await group.hover();
-  await expect(tooltip).toBeVisible();
 
   await page.getByRole('button', { name: '開始', exact: true }).click();
   await expect(page.getByRole('button', { name: '停止', exact: true })).toBeVisible();
-  expect(state.models.find(model => model.id === 'model_a')?.boost_mode).toBe(false);
-  expect(state.sessionWrites[0]?.boost_mode).toBe(false);
+  expect(state.models.find(model => model.id === 'model_a')?.boost_mode).toBe(true);
+  expect(state.sessionWrites[0]?.boost_mode).toBe(true);
+  expect(state.sessionWrites[0]?.pitch_estimator).toBe('rmvpe');
 
-  // 3. Stop, switch back to FCPE, enable Boost Mode, and verify boost_mode: true is sent on start.
+  // 3. Stop, switch back to FCPE, and verify Boost Mode stays enabled and checked.
   await page.getByRole('button', { name: '停止', exact: true }).click();
   await page.getByRole('radio', { name: 'FCPE' }).check();
   await expect(boost).toBeEnabled();
-  await expect(boost).not.toBeChecked();
-  await boost.check();
+  await expect(boost).toBeChecked();
   await page.getByRole('button', { name: '開始', exact: true }).click();
   await expect(page.getByRole('button', { name: '停止', exact: true })).toBeVisible();
   expect(state.models.find(model => model.id === 'model_a')?.boost_mode).toBe(true);

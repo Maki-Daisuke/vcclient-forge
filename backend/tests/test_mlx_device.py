@@ -14,7 +14,7 @@ import numpy as np
 import onnx
 import onnxruntime as ort
 import pytest
-from onnx import TensorProto, helper
+from onnx import TensorProto, helper, numpy_helper
 
 from tests.conftest import MinimalRvcOnnxModels
 from tests.test_rvc_progressive_trim import _build_structured_rvc_onnx
@@ -29,8 +29,13 @@ from vcclient.device.providers.mlx import (
     prepare_mlx_model,
     wrap_mlx_session,
 )
-from vcclient.device.rvc_boost import try_build_boost_fused_runner
+from vcclient.device.rvc_boost import (
+    _build_boost_fused_file,
+    rewrite_rmvpe_intermediate_conv3x3_to_im2col_matmul,
+    try_build_boost_fused_runner,
+)
 from vcclient.device.rvc_trim_patch import calculate_rvc_trim_plan
+from vcclient.device.tensorrt_rtx_patch import _convert_rmvpe_resunet_to_fp16
 from vcclient.voice_changer.voice_change_manager.inferencer.rvc_inferencer_onnx_f0 import RVCInferencerOnnxF0
 from vcclient.voice_changer.voice_change_manager.inferencer.rvc_inferencer_onnx_nof0 import RVCInferencerOnnxNoF0
 
@@ -236,7 +241,85 @@ def test_prepare_mlx_model_caches_selective_fp16_and_stft_rewrites(
     assert any(n.op_type == "Conv" for n in rewritten_fcpe.graph.node)
 
 
-def test_mlx_boost_mode_fuses_fcpe_and_nof0_but_skips_rmvpe(
+def _build_synthetic_rmvpe_resunet_onnx(
+    *,
+    spatial_h: int,
+    spatial_w: int = 4,
+    c_in: int = 8,
+    c_out: int = 8,
+    has_bias: bool = True,
+    seed: int = 7,
+) -> onnx.ModelProto:
+    """Build a minimal ResU-Net + GRU ONNX graph matching RMVPE's intermediate Conv names."""
+    rng = np.random.default_rng(seed)
+    x_vi = helper.make_tensor_value_info("mel", TensorProto.FLOAT, [1, c_in, spatial_h, spatial_w])
+    y_vi = helper.make_tensor_value_info("gru_out", TensorProto.FLOAT, [1, spatial_h * spatial_w, 4])
+
+    w3_arr = rng.standard_normal((c_out, c_in, 3, 3), dtype=np.float32) * 0.2
+    w1_arr = rng.standard_normal((c_out, c_in, 1, 1), dtype=np.float32) * 0.2
+    gru_w_arr = rng.standard_normal((2, 12, c_out), dtype=np.float32) * 0.1
+    gru_r_arr = rng.standard_normal((2, 12, 4), dtype=np.float32) * 0.1
+    gru_b_arr = np.zeros((2, 24), dtype=np.float32)
+
+    inits = [
+        numpy_helper.from_array(w3_arr, name="w3"),
+        numpy_helper.from_array(w1_arr, name="w1"),
+        numpy_helper.from_array(gru_w_arr, name="gru_w"),
+        numpy_helper.from_array(gru_r_arr, name="gru_r"),
+        numpy_helper.from_array(gru_b_arr, name="gru_b"),
+        helper.make_tensor("flat_shape", TensorProto.INT64, [3], [1, c_out, spatial_h * spatial_w]),
+        helper.make_tensor("ax0", TensorProto.INT64, [1], [0]),
+        helper.make_tensor("ax1", TensorProto.INT64, [1], [1]),
+        helper.make_tensor("mean_ax", TensorProto.INT64, [1], [1]),
+    ]
+    conv3_inputs = ["mel_log_out", "w3"]
+    if has_bias:
+        b3_arr = rng.standard_normal((c_out,), dtype=np.float32) * 0.1
+        inits.append(numpy_helper.from_array(b3_arr, name="b3"))
+        conv3_inputs.append("b3")
+
+    nodes = [
+        helper.make_node("Identity", ["mel"], ["/rmvpe/mel_extractor/Log_output_0"], name="/rmvpe/mel_extractor/Log"),
+        helper.make_node(
+            "Conv",
+            conv3_inputs,
+            ["conv3_out"],
+            name="/rmvpe/model/unet/intermediate/0/conv/0/Conv",
+            kernel_shape=[3, 3],
+            strides=[1, 1],
+            pads=[1, 1, 1, 1],
+        ),
+        helper.make_node(
+            "Conv",
+            ["mel_log_out", "w1"],
+            ["conv1_out"],
+            name="/rmvpe/model/unet/intermediate/0/shortcut/Conv",
+            kernel_shape=[1, 1],
+            strides=[1, 1],
+            pads=[0, 0, 0, 0],
+        ),
+        helper.make_node("Add", ["conv3_out", "conv1_out"], ["res_out"], name="/rmvpe/model/unet/intermediate/0/Add"),
+        helper.make_node("Reshape", ["res_out", "flat_shape"], ["res_flat"]),
+        helper.make_node("Transpose", ["res_flat"], ["gru_in"], perm=[2, 0, 1]),
+        helper.make_node(
+            "GRU",
+            ["gru_in", "gru_w", "gru_r", "gru_b"],
+            ["gru_y"],
+            name="/rmvpe/model/fc/gru/GRU",
+            direction="bidirectional",
+            hidden_size=4,
+            linear_before_reset=1,
+        ),
+        helper.make_node("ReduceMean", ["gru_y", "mean_ax"], ["gru_mean"], keepdims=0),
+        helper.make_node("Transpose", ["gru_mean"], ["gru_out"], perm=[1, 0, 2]),
+    ]
+    nodes[1].input[0] = "/rmvpe/mel_extractor/Log_output_0"
+    nodes[2].input[0] = "/rmvpe/mel_extractor/Log_output_0"
+    graph = helper.make_graph(nodes, "synthetic_rmvpe_resunet", [x_vi], [y_vi], initializer=inits)
+    return helper.make_model(graph, ir_version=9, opset_imports=[helper.make_opsetid("", 18)])
+
+
+def test_mlx_boost_mode_fuses_rmvpe_fcpe_and_nof0(
     tmp_path: Path,
     synthetic_rvc_modules: MinimalRvcOnnxModels,
     monkeypatch: pytest.MonkeyPatch,
@@ -257,26 +340,6 @@ def test_mlx_boost_mode_fuses_fcpe_and_nof0_but_skips_rmvpe(
         upsample_rate=400,
     )
 
-    # 1. RMVPE on MLX is skipped (returns None without building any fused graph).
-    skipped = try_build_boost_fused_runner(
-        device=mlx_dev,
-        embedder_path=synthetic_rvc_modules.embedder,
-        embedder_output_name="unit12",
-        emb_channels=768,
-        pitch_path=synthetic_rvc_modules.rmvpe,
-        pitch_estimator_type="rmvpe",
-        rvc_path=rvc_f0,
-        is_f0=True,
-        convert_size=8320,
-        hop_frames=8,
-        extra_frame_sec=0.40,
-        sample_rate=40000,
-        trim_plan=plan,
-        formant_shift=0.0,
-    )
-    assert skipped is None
-
-    # 2. FCPE and noF0 build valid fused graphs with baked p_len on MLX (using CPU session stub when Metal is absent).
     real_create_session = ort.InferenceSession
 
     def fake_create_mlx_session(
@@ -308,14 +371,19 @@ def test_mlx_boost_mode_fuses_fcpe_and_nof0_but_skips_rmvpe(
 
     monkeypatch.setattr(DeviceConfig, "create_session", fake_create_mlx_session)
 
-    for is_f0, rvc_path in ((True, rvc_f0), (False, rvc_nof0)):
+    cases = [
+        (True, "rmvpe", synthetic_rvc_modules.rmvpe, rvc_f0),
+        (True, "fcpe", synthetic_rvc_modules.fcpe, rvc_f0),
+        (False, "fcpe", None, rvc_nof0),
+    ]
+    for is_f0, pitch_type, pitch_path, rvc_path in cases:
         runner = try_build_boost_fused_runner(
             device=mlx_dev,
             embedder_path=synthetic_rvc_modules.embedder,
             embedder_output_name="unit12",
             emb_channels=768,
-            pitch_path=synthetic_rvc_modules.fcpe if is_f0 else None,
-            pitch_estimator_type="fcpe",
+            pitch_path=pitch_path,
+            pitch_estimator_type=pitch_type,
             rvc_path=rvc_path,
             is_f0=is_f0,
             convert_size=8320,
@@ -330,6 +398,171 @@ def test_mlx_boost_mode_fuses_fcpe_and_nof0_but_skips_rmvpe(
         assert "p_len" not in input_names
         out = runner.run(np.zeros((8320,), dtype=np.float32), pitch_shift=0)
         assert out.shape == (plan.dec_frames * 400,)
+
+
+@pytest.mark.parametrize(
+    ("spatial_h", "has_bias", "expected_k_mult"),
+    [
+        (1, True, 3),
+        (1, False, 3),
+        (2, True, 9),
+        (3, False, 9),
+    ],
+    ids=["H1_bias", "H1_nobias", "H2_bias", "H3_nobias"],
+)
+def test_rewrite_rmvpe_intermediate_conv3x3_to_im2col_matmul(
+    spatial_h: int,
+    has_bias: bool,
+    expected_k_mult: int,
+) -> None:
+    c_in, c_out, spatial_w = 8, 8, 4
+    orig_model = _build_synthetic_rmvpe_resunet_onnx(
+        spatial_h=spatial_h,
+        spatial_w=spatial_w,
+        c_in=c_in,
+        c_out=c_out,
+        has_bias=has_bias,
+    )
+    rewritten = onnx.ModelProto()
+    rewritten.CopyFrom(orig_model)
+    lowered = rewrite_rmvpe_intermediate_conv3x3_to_im2col_matmul(rewritten.graph, spatial_h=spatial_h)
+    assert lowered == 1
+    onnx.checker.check_model(rewritten)
+
+    # 3x3 intermediate Conv lowered to MatMul; 1x1 shortcut Conv remains intact.
+    conv_names = [n.name for n in rewritten.graph.node if n.op_type == "Conv"]
+    assert conv_names == ["/rmvpe/model/unet/intermediate/0/shortcut/Conv"]
+    init_map = {init.name: init for init in rewritten.graph.initializer}
+    assert "w3" not in init_map
+    assert list(init_map["__im2col_0_W_mm"].dims) == [expected_k_mult * c_in, c_out]
+
+    rng = np.random.default_rng(42)
+    x = rng.standard_normal((1, c_in, spatial_h, spatial_w), dtype=np.float32)
+    so = ort.SessionOptions()
+    so.log_severity_level = 3
+    ref_out = ort.InferenceSession(orig_model.SerializeToString(), so, providers=["CPUExecutionProvider"]).run(
+        None, {"mel": x}
+    )[0]
+    im2col_out = ort.InferenceSession(rewritten.SerializeToString(), so, providers=["CPUExecutionProvider"]).run(
+        None, {"mel": x}
+    )[0]
+    np.testing.assert_allclose(im2col_out, ref_out, atol=1e-5)
+
+    # Chaining selective FP16 conversion converts __im2col_0_W_mm cleanly.
+    fp16_model, converted = _convert_rmvpe_resunet_to_fp16(rewritten)
+    assert converted > 0
+    onnx.checker.check_model(fp16_model)
+    fp16_inits = {init.name: init for init in fp16_model.graph.initializer}
+    assert fp16_inits["__im2col_0_W_mm"].data_type == TensorProto.FLOAT16
+    fp16_out = ort.InferenceSession(fp16_model.SerializeToString(), so, providers=["CPUExecutionProvider"]).run(
+        None, {"mel": x}
+    )[0]
+    np.testing.assert_allclose(fp16_out, ref_out, atol=1e-2)
+
+
+def test_build_boost_fused_file_scopes_rmvpe_im2col_to_opt_in(
+    tmp_path: Path,
+    synthetic_rvc_modules: MinimalRvcOnnxModels,
+) -> None:
+    rmvpe_src = tmp_path / "rmvpe_3x3.onnx"
+    waveform = helper.make_tensor_value_info("waveform", TensorProto.FLOAT, [1, "samples"])
+    threshold = helper.make_tensor_value_info("threshold", TensorProto.FLOAT, [1])
+    pitchf = helper.make_tensor_value_info("pitchf", TensorProto.FLOAT, [1, "frames"])
+    rng = np.random.default_rng(1)
+    w_arr = rng.standard_normal((4, 4, 3, 3), dtype=np.float32) * 0.1
+    inits = [
+        numpy_helper.from_array(w_arr, name="w3"),
+        helper.make_tensor("zero_f", TensorProto.FLOAT, [1], [0.0]),
+        helper.make_tensor("ax1", TensorProto.INT64, [1], [1]),
+        helper.make_tensor("ax23", TensorProto.INT64, [2], [2, 3]),
+        helper.make_tensor("in_shp", TensorProto.INT64, [4], [1, 4, 2, 4]),
+        helper.make_tensor("pad_spec", TensorProto.INT64, [4], [0, 80, 0, 80]),
+        helper.make_tensor("pad_val", TensorProto.FLOAT, [], [0.0]),
+        helper.make_tensor("out_shp", TensorProto.INT64, [1], [-1]),
+        helper.make_tensor("div_c", TensorProto.FLOAT, [1], [1.0]),
+    ]
+    nodes = [
+        helper.make_node("Abs", ["waveform"], ["abs_w"]),
+        helper.make_node("Pad", ["abs_w", "pad_spec", "pad_val"], ["abs_pad"]),
+        helper.make_node("Unsqueeze", ["abs_pad", "ax1"], ["w3d"]),
+        helper.make_node("AveragePool", ["w3d"], ["pooled"], kernel_shape=[160], strides=[160]),
+        helper.make_node("Squeeze", ["pooled", "ax1"], ["frames_2d"]),
+        helper.make_node(
+            "ConstantOfShape", ["in_shp"], ["conv_in"], value=helper.make_tensor("v", TensorProto.FLOAT, [1], [0.1])
+        ),
+        helper.make_node(
+            "Conv",
+            ["conv_in", "w3"],
+            ["conv_out"],
+            name="/rmvpe/model/unet/intermediate/0/conv/0/Conv",
+            kernel_shape=[3, 3],
+            strides=[1, 1],
+            pads=[1, 1, 1, 1],
+        ),
+        helper.make_node("ReduceMean", ["conv_out", "ax23"], ["conv_rm"], keepdims=0),
+        helper.make_node("ReduceMean", ["conv_rm", "ax1"], ["conv_scalar"], keepdims=1),
+        helper.make_node("Mul", ["conv_scalar", "zero_f"], ["conv_zero"]),
+        helper.make_node("Mul", ["threshold", "zero_f"], ["th_zero"]),
+        helper.make_node("Add", ["frames_2d", "conv_zero"], ["p0"]),
+        helper.make_node("Add", ["p0", "th_zero"], ["pitchf"]),
+    ]
+    graph = helper.make_graph(nodes, "rmvpe_im2col_scope", [waveform, threshold], [pitchf], initializer=inits)
+    onnx.save(helper.make_model(graph, ir_version=9, opset_imports=[helper.make_opsetid("", 18)]), rmvpe_src)
+
+    plan = calculate_rvc_trim_plan(chunk_sec=0.08, extra_frame_sec=0.50, max_formant_shift=0.0)
+    rvc_f0 = _build_structured_rvc_onnx(tmp_path / "rvc_f0.onnx", is_f0=True, channels=768, upsample_rate=400)
+
+    out_off = tmp_path / "fused_no_im2col.onnx"
+    _build_boost_fused_file(
+        out_off,
+        embedder_path=synthetic_rvc_modules.embedder,
+        embedder_output_name="unit12",
+        emb_channels=768,
+        pitch_path=rmvpe_src,
+        pitch_estimator_type="rmvpe",
+        rvc_path=rvc_f0,
+        is_f0=True,
+        convert_size=10080,
+        hop_frames=8,
+        extra_frame_sec=0.50,
+        trim_plan=plan,
+        formant_shift=0.0,
+        apply_openvino_patch=False,
+        rewrite_rmvpe_im2col=False,
+    )
+    m_off = onnx.load(str(out_off), load_external_data=False)
+    assert any(
+        n.op_type == "Conv" and "/rmvpe/model/unet/intermediate/0/conv/0/Conv" in (n.name or "")
+        for n in m_off.graph.node
+    )
+
+    out_on = tmp_path / "fused_im2col.onnx"
+    _build_boost_fused_file(
+        out_on,
+        embedder_path=synthetic_rvc_modules.embedder,
+        embedder_output_name="unit12",
+        emb_channels=768,
+        pitch_path=rmvpe_src,
+        pitch_estimator_type="rmvpe",
+        rvc_path=rvc_f0,
+        is_f0=True,
+        convert_size=10080,
+        hop_frames=8,
+        extra_frame_sec=0.50,
+        trim_plan=plan,
+        formant_shift=0.0,
+        apply_openvino_patch=False,
+        rewrite_rmvpe_im2col=True,
+    )
+    m_on = onnx.load(str(out_on), load_external_data=False)
+    assert not any(
+        n.op_type == "Conv" and "/rmvpe/model/unet/intermediate/0/conv/0/Conv" in (n.name or "")
+        for n in m_on.graph.node
+    )
+    assert any(
+        n.op_type == "MatMul" and "/rmvpe/model/unet/intermediate/0/conv/0/Conv_MatMul" in (n.name or "")
+        for n in m_on.graph.node
+    )
 
 
 def test_rvc_inferencer_static_shape_padding_and_slicing(tmp_path: Path) -> None:
@@ -440,3 +673,27 @@ def test_live_mlx_execution_across_threads() -> None:
         results = list(pool.map(lambda _: session.run(None, {"x": x})[0], range(4)))
     for res in results:
         np.testing.assert_allclose(res, expected, atol=1e-5)
+
+
+@pytest.mark.skipif(not is_mlx_available(), reason="Requires macOS Apple Silicon with Metal GPU and MLX EP")
+@pytest.mark.parametrize("spatial_h", [1, 2], ids=["H1", "H2"])
+def test_live_mlx_rmvpe_im2col_fp16_parity(spatial_h: int) -> None:
+    orig_model = _build_synthetic_rmvpe_resunet_onnx(spatial_h=spatial_h, spatial_w=4, c_in=8, c_out=8, has_bias=True)
+    patched = onnx.ModelProto()
+    patched.CopyFrom(orig_model)
+    assert rewrite_rmvpe_intermediate_conv3x3_to_im2col_matmul(patched.graph, spatial_h=spatial_h) == 1
+    patched, _ = _convert_rmvpe_resunet_to_fp16(patched)
+
+    rng = np.random.default_rng(100 + spatial_h)
+    x = rng.standard_normal((1, 8, spatial_h, 4), dtype=np.float32)
+    so_cpu = ort.SessionOptions()
+    so_cpu.log_severity_level = 3
+    ref_out = ort.InferenceSession(orig_model.SerializeToString(), so_cpu, providers=["CPUExecutionProvider"]).run(
+        None, {"mel": x}
+    )[0]
+
+    mlx_sess, providers, _ = _mlx_device().create_session(patched.SerializeToString())
+    assert MLX_EP_NAME in providers
+    assert MLX_EP_NAME in mlx_sess.get_providers()
+    mlx_out = mlx_sess.run(None, {"mel": x})[0]
+    np.testing.assert_allclose(mlx_out, ref_out, atol=1e-2)

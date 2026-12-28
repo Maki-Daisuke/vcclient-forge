@@ -23,16 +23,14 @@
   const currentModel = $derived(session.currentModel);
   const modelSettings = $derived(session.modelSettings);
   const boostDisabled = $derived(
-    !session.canConfigure || !session.settings?.inputMode || currentModel?.status !== 'ready' || session.boostModeRequiresFcpe,
+    !session.canConfigure || !session.settings?.inputMode || currentModel?.status !== 'ready',
   );
   const boostTooltip = $derived(
     !currentModel
       ? undefined
       : session.active === true
         ? ui.t('forge.client_processing_stopped')
-        : session.active === false && session.boostModeRequiresFcpe
-          ? ui.t('forge.boost_mode_macos_fcpe_only')
-          : ui.t('forge.boost_mode_hint'),
+        : ui.t('forge.boost_mode_hint'),
   );
   let initialCatalogChecked = false;
   let initialSamplesOpen = $state(false);

@@ -421,8 +421,9 @@ def _load_audio_chunks(
 
 
 def _is_unsupported_arm(device: DeviceConfig, boost: bool, pitch: str) -> str | None:
-    if device.provider == "mlx" and boost and pitch == "rmvpe":
-        return "MLX Boost Mode supports FCPE / noF0 only"
+    del pitch
+    if device.provider == "openvino" and device.device_type == "NPU" and boost:
+        return "OpenVINO NPU does not support monolithic Boost fusion"
     return None
 
 

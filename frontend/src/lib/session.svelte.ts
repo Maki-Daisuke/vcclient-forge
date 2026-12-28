@@ -233,16 +233,6 @@ export class NativeSession {
     return this.starting || (this.sessionState?.lockedFields.includes('index_ratio') ?? false);
   }
 
-  get boostModeRequiresFcpe(): boolean {
-    const modelSettings = this.modelSettings;
-    return (
-      this.catalog.isMacBackend
-      && this.currentModel?.status === 'ready'
-      && modelSettings?.supportsPitch === true
-      && modelSettings.pitchEstimator !== 'fcpe'
-    );
-  }
-
   get settings(): ConfigurationSnapshot | null {
     const persisted = this.catalog.settings;
     if (!persisted) return null;
@@ -291,11 +281,7 @@ export class NativeSession {
       ...(this.active !== true ? this.stagedModels[model.id] : undefined),
       ...(this.modelDraft?.id === model.id ? this.modelDraft.edits : {}),
     };
-    const requiresFcpe = this.catalog.isMacBackend
-      && model.status === 'ready'
-      && merged.supportsPitch === true
-      && merged.pitchEstimator !== 'fcpe';
-    return requiresFcpe && !snap ? { ...merged, boostMode: false } : merged;
+    return merged;
   }
 
   get dirty() { return Object.keys(this.draft).length > 0 || this.modelDraft !== null; }
@@ -716,12 +702,7 @@ export class NativeSession {
     const model = this.currentModel;
     if (!this.canConfigure || !this.settings?.inputMode || model?.status !== 'ready'
       || !model.settings?.supportsPitch || !this.modelSettings?.pitchEstimator || this.modelSettings.pitchEstimator === value) return;
-    this.stageModel(
-      model.id,
-      this.catalog.isMacBackend && value !== 'fcpe'
-        ? { pitchEstimator: value, boostMode: false }
-        : { pitchEstimator: value },
-    );
+    this.stageModel(model.id, { pitchEstimator: value });
   }
 
   selectModel(id: string) {
@@ -883,8 +864,7 @@ export class NativeSession {
   setBoostMode(enabled: boolean) {
     const model = this.currentModel;
     if (
-      this.boostModeRequiresFcpe
-      || !this.canConfigure
+      !this.canConfigure
       || !this.settings?.inputMode
       || model?.status !== 'ready'
       || !this.modelSettings
@@ -1217,10 +1197,6 @@ export class NativeSession {
         }
 
         this.warmingUp = true;
-        const forceDisableBoost = this.boostModeRequiresFcpe;
-        if (forceDisableBoost && this.currentModelId) {
-          this.stageModel(this.currentModelId, { boostMode: false });
-        }
         await this.applyStagedSettings();
         if (this.disposed) return;
 
@@ -1231,7 +1207,7 @@ export class NativeSession {
           base,
           this.currentModelId,
           model.settings,
-          forceDisableBoost ? { boostMode: false } : {},
+          {},
           this.recordingArmed,
         );
 
