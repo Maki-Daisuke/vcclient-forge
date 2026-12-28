@@ -4,6 +4,7 @@ import pytest
 from vcclient.device.data_types import DeviceConfig
 from vcclient.device.providers import cuda as cuda_module
 from vcclient.device.providers.cuda import (
+    configure_cuda_session_options,
     detect_nvidia_gpus,
     is_cuda_available,
     resolve_cuda_device_provider,
@@ -215,3 +216,52 @@ def test_get_cudart_memcpy_d2d_caches_and_checks_return_code(monkeypatch: pytest
     assert calls == [(200, 100, 192, cuda_module._CUDA_MEMCPY_DEVICE_TO_DEVICE)]
     with pytest.raises(RuntimeError, match="cudaMemcpy\\(DeviceToDevice\\) failed"):
         fn(0, 100, 192)
+
+
+@pytest.mark.parametrize(
+    ("patch_type", "expected_single_thread"),
+    [
+        (None, False),
+        ("embedder", False),
+        ("rvc", False),
+        ("rvc_boost_fused", True),
+    ],
+)
+def test_cuda_session_options_disables_threading_only_for_boost_fused(
+    monkeypatch: pytest.MonkeyPatch,
+    patch_type: str | None,
+    expected_single_thread: bool,
+) -> None:
+    from unittest.mock import MagicMock
+
+    so = MagicMock()
+    configure_cuda_session_options(so, patch_type=patch_type)
+    if expected_single_thread:
+        assert so.intra_op_num_threads == 1
+        assert so.inter_op_num_threads == 1
+        so.add_session_config_entry.assert_called_once_with("session.intra_op.allow_spinning", "0")
+    else:
+        so.add_session_config_entry.assert_not_called()
+
+    monkeypatch.setattr(ort, "get_available_providers", lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"])
+    fake_session = MagicMock()
+    fake_session.get_providers.return_value = ["CUDAExecutionProvider"]
+    monkeypatch.setattr(ort, "InferenceSession", lambda *_args, **_kwargs: fake_session)
+
+    dev = DeviceConfig(
+        id=1,
+        canonical_id="cuda:0",
+        provider="cuda",
+        device_index=0,
+        device_type="GPU",
+        name="[CUDA] NVIDIA RTX 4090",
+    )
+    so_via_create = MagicMock()
+    so_via_create.has_providers.return_value = False
+    dev.create_session(b"dummy", patch_type=patch_type, so=so_via_create)
+    if expected_single_thread:
+        assert so_via_create.intra_op_num_threads == 1
+        assert so_via_create.inter_op_num_threads == 1
+        so_via_create.add_session_config_entry.assert_called_once_with("session.intra_op.allow_spinning", "0")
+    else:
+        so_via_create.add_session_config_entry.assert_not_called()

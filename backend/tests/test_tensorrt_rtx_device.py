@@ -146,6 +146,45 @@ def test_tensorrt_rtx_provider_resolution_and_session_options(
     )
 
 
+@pytest.mark.parametrize(
+    ("patch_type", "expected_single_thread"),
+    [
+        (None, False),
+        ("embedder", False),
+        ("rmvpe", False),
+        ("fcpe", False),
+        ("rvc_boost_fused", True),
+    ],
+)
+def test_tensorrt_rtx_session_options_disables_threading_only_for_boost_fused(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    patch_type: str | None,
+    expected_single_thread: bool,
+) -> None:
+    dev = DeviceConfig(
+        id=1,
+        canonical_id="tensorrt_rtx:0",
+        provider="tensorrt_rtx",
+        device_index=0,
+        device_type="GPU",
+        name="[TensorRT-RTX] NVIDIA GeForce RTX 4090",
+    )
+    ep_dev = _fake_ep_device(TENSORRT_RTX_EP_NAME)
+    monkeypatch.setattr("vcclient.device.providers.tensorrt_rtx.TensorrtRtxCacheDir", tmp_path / "trt_cache")
+    monkeypatch.setattr("vcclient.device.providers.tensorrt_rtx.setup_tensorrt_rtx_runtime", lambda: None)
+    monkeypatch.setattr("onnxruntime.get_ep_devices", lambda: [ep_dev])
+
+    so = MagicMock()
+    configure_tensorrt_rtx_session_options(so, device=dev, patch_type=patch_type)
+    if expected_single_thread:
+        assert so.intra_op_num_threads == 1
+        assert so.inter_op_num_threads == 1
+        so.add_session_config_entry.assert_called_once_with("session.intra_op.allow_spinning", "0")
+    else:
+        so.add_session_config_entry.assert_not_called()
+
+
 def test_device_config_create_session_uses_configured_tensorrt_rtx_options(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

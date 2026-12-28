@@ -1,5 +1,14 @@
 from __future__ import annotations
 
+from typing import Any
+
+
+def configure_single_thread_boost_session_options(so: Any) -> None:
+    """Limit ORT session pools to 1 non-spinning thread when GPU Boost has no CPU fallback."""
+    so.intra_op_num_threads = 1
+    so.inter_op_num_threads = 1
+    so.add_session_config_entry("session.intra_op.allow_spinning", "0")
+
 
 def parse_vram_string(val: str | None) -> int:
     """Parse human-readable VRAM string like '128 MB' or '8 GB' into bytes."""

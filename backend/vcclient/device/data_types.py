@@ -158,7 +158,11 @@ class DeviceConfig(BaseModel):
             configure_cpu_session_options(so)
             return so
 
-        if self.provider == "directml":
+        if self.provider == "cuda":
+            from .providers.cuda import configure_cuda_session_options
+
+            configure_cuda_session_options(so, patch_type=patch_type)
+        elif self.provider == "directml":
             from .providers.directml import configure_directml_session_options
 
             configure_directml_session_options(so)

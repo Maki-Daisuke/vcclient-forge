@@ -11,7 +11,7 @@ import onnxruntime
 from vcclient.logger import logger
 
 from .cuda import setup_cuda_runtime
-from .util import parse_vram_string
+from .util import configure_single_thread_boost_session_options, parse_vram_string
 
 if TYPE_CHECKING:
     from ..data_types import DeviceConfig
@@ -198,6 +198,9 @@ def configure_tensorrt_rtx_session_options(
     ep_dev = find_tensorrt_rtx_ep_device(device.device_index)
     if ep_dev is None:
         return
+
+    if patch_type == "rvc_boost_fused":
+        configure_single_thread_boost_session_options(so)
 
     opts = _build_tensorrt_rtx_provider_options(patch_type=patch_type)
     so.add_provider_for_devices([ep_dev], opts)

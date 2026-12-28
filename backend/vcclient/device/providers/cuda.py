@@ -15,7 +15,7 @@ import onnxruntime
 from vcclient.logger import logger
 from vcclient.voice_changer.data_types.data_types import GPUInfo
 
-from .util import parse_vram_string
+from .util import configure_single_thread_boost_session_options, parse_vram_string
 
 if TYPE_CHECKING:
     from ..data_types import DeviceConfig
@@ -300,6 +300,16 @@ def detect_nvidia_gpus() -> list[GPUInfo]:
     except Exception as e:
         logger.debug("NVIDIA GPU detection skipped: %s", e)
     return gpu_list
+
+
+def configure_cuda_session_options(
+    so: onnxruntime.SessionOptions,
+    *,
+    patch_type: str | None = None,
+) -> None:
+    """Configure SessionOptions for CUDAExecutionProvider."""
+    if patch_type == "rvc_boost_fused":
+        configure_single_thread_boost_session_options(so)
 
 
 def resolve_cuda_device_provider(
