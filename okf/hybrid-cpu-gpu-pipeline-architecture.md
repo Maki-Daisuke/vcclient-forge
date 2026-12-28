@@ -158,11 +158,14 @@ flowchart TD
 ## 6. Implementation Status & Roadmap
 
 ### 6.1 Formal Deprecation of Standalone ROCm EP (`--edition rocm`)
-Upstream investigation revealed that Microsoft and AMD officially deprecated and **deleted `ROCmExecutionProvider` from ONNX Runtime** in [PR #25181](https://github.com/microsoft/onnxruntime/pull/25181) (`Delete ROCM EP`, ONNX Runtime 1.23+). The `onnxruntime-rocm==1.22.2.post3` package represents an abandoned final release hardcoded for Wave64 CDNA hardware (`GPU_WARP_SIZE=64`), causing silent $2\times$ reduction doubling on consumer RDNA3/RDNA4 Wave32 GPUs.
+Upstream investigation revealed that Microsoft and AMD officially deprecated and **deleted `ROCMExecutionProvider` from ONNX Runtime** in [PR #25181](https://github.com/microsoft/onnxruntime/pull/25181) (`Delete ROCM EP`, ONNX Runtime 1.23+). The `onnxruntime-rocm==1.22.2.post3` package represents an abandoned final release hardcoded for Wave64 CDNA hardware (`GPU_WARP_SIZE=64`), causing silent $2\times$ reduction doubling on consumer RDNA3/RDNA4 Wave32 GPUs.
 
-Consequently, Forge explicitly **abandons standalone ROCm support**:
+Forge excludes the standalone `rocm` edition based on this legacy provider.
+
 * Attempting to maintain a custom ROCm build imposes fragile host dependencies (~30 GB ROCm SDKs) without upstream maintenance.
 * Linux AMD users are instead directed to the CPU provider or experimental WebGPU on Linux.
+
+The [proposed MIGraphX plugin](./optional-migraphx-on-linux.md) would use ROCm runtime libraries downloaded on demand in both Linux x64 editions.
 
 ### 6.2 Production Platform Strategy
 

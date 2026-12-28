@@ -3,7 +3,7 @@ type: roadmap
 title: "Consolidated Implementation Roadmap"
 description: "Remaining audio and inference work, ordered by dependency, with conditional experiments."
 tags: [roadmap, priorities, architecture, frontend, audio, packaging]
-timestamp: 2026-12-22T00:00:00Z
+timestamp: 2026-12-28T00:00:00Z
 ---
 
 # Consolidated Implementation Roadmap
@@ -48,9 +48,10 @@ Planned inference work is sequenced so each stage establishes the graph and runt
 
 Supporting platform and runtime investigations (pursued as measurements justify them):
 
+- Evaluate [optional MIGraphX acceleration](./optional-migraphx-on-linux.md) on Linux x64 in both `standard` and `nvidia` packages. Verify plugin compatibility and compare sustained performance with WebGPU on the RX 9060 XT.
 - Investigate NPU front-end offload, lightweight vocoders, and remaining `CUDA` / `TRT-RTX` evaluation items (broader model variants, low-VRAM Ampere behavior, and cold-cache warmup progress feedback). See [Hybrid CPU-GPU pipelining](./hybrid-cpu-gpu-pipeline-architecture.md), [Stable runtime shapes](./server-first-architecture-and-static-pipeline-roadmap.md#phase-2-stable-runtime-shapes--gpu-io-binding), and [TensorRT-RTX & CUDA Graph Evaluation](./tensorrt-rtx-and-cuda-graph-evaluation.md#7-remaining-follow-up-questions).
 - Keep canonical `.onnx` models in `model_dir/` and `modules/` device-agnostic FP32 while materializing EP-specific transforms (graph-boundary slicing, static-shape folding, or selective FP16) only in the disposable Tier-2 derived ONNX cache.
-- On Windows Standard editions, monitor upstream `onnxruntime-ep-webgpu` (moving past preview D3D12 Agility SDK / Developer Mode requirements) and optional Windows ML `ExecutionProviderCatalog` discovery as future paths to unify the Windows base runtime on current `onnxruntime` once `onnxruntime-directml` (`1.24.4`, in sustained engineering) constrains plugin EP upgrades.
+- Keep DirectML in Windows `standard` and monitor upstream `onnxruntime-ep-webgpu` deployment requirements. Revisit [Windows ML and the AMDGPU EP](./optional-migraphx-on-linux.md#windows-ml-and-the-amdgpu-ep) if DirectML limits runtime upgrades or same-GPU measurements justify supporting an additional Windows 11 24H2+ path.
 
 ## 5. Expand Applio ONNX and embedder compatibility
 

@@ -34,6 +34,7 @@ entries:
   - boost-mode-architecture-and-ep-dispatch-rationale.md
   - openvino-cpu-graph-experiments.md
   - cross-platform-ep-benchmarks.md
+  - optional-migraphx-on-linux.md
 ---
 
 # VCClient Forge Knowledge Base
@@ -130,3 +131,6 @@ For recommended implementation order, dependencies, and conditional experiments,
 
 28. **[Cross-Platform Execution Provider Benchmarks](./cross-platform-ep-benchmarks.md)**
     Unified `80 ms` paced `VoiceChanger.convert_chunk()` benchmark matrix (`Boost OFF / ON` × `RMVPE / FCPE`, Amitaro, `extra = 310 ms`, `48 kHz`) and reproduction guide across Windows, Linux, and macOS hosts.
+
+29. **[Optional MIGraphX Acceleration on Linux x64](./optional-migraphx-on-linux.md)**
+    Proposed AMD GPU runtime download from Inference Settings in both Linux x64 editions, with GPU detection, package sizes, and compatibility checks. Explains why Forge is deferring Windows ML and the AMDGPU EP.
