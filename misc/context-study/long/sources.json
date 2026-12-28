@@ -1,0 +1,17 @@
+[
+  {
+    "speaker": "6930",
+    "source": "LibriSpeech/test-clean/6930/75918/6930-75918-0003.flac",
+    "duration": 23.315
+  },
+  {
+    "speaker": "1320",
+    "source": "LibriSpeech/test-clean/1320/122617/1320-122617-0007.flac",
+    "duration": 18.525
+  },
+  {
+    "speaker": "5639",
+    "source": "LibriSpeech/test-clean/5639/40744/5639-40744-0032.flac",
+    "duration": 17.43
+  }
+]
