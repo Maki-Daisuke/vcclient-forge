@@ -14,9 +14,11 @@ formant warping, Mel quantization, and progressively trimmed RVC into one static
   `openvino` GPU `RMVPE`) with double-buffered host `IOBinding`.
 - `cpu`: per-channel `QUInt8` embedder `MatMul` dynamic quantization via `CpuOnnxCacheDir`, FCPE STFT-to-Conv1D, and
   double-buffered host `IOBinding`; ORT stops spinning workers after each inference.
-- `mlx`: selective FP16, baked `rvc_p_len`, `STFT -> Conv1D` rewrite for F0 models, and static `RMVPE`
+- `mlx`: selective FP16, baked `rvc_p_len`, `STFT -> Conv1D` rewrite for F0 models, static `RMVPE`
   `/rmvpe/model/unet/intermediate/` 3x3 `Conv` lowering to `Im2Col + MatMul`
-  (`rewrite_rmvpe_intermediate_conv3x3_to_im2col_matmul`) with double-buffered host `IOBinding`.
+  (`rewrite_rmvpe_intermediate_conv3x3_to_im2col_matmul`), and RVC `/enc_p/` and `/flow/` 1D `Conv`
+  lowering (excluding `cond_layer`) to `Im2Col + MatMul`
+  (`rewrite_rvc_enc_flow_conv1d_to_im2col_matmul`) with double-buffered host `IOBinding`.
 - `webgpu`: static `ORT_ENABLE_BASIC` pre-optimization before selective FP16, baked `rvc_p_len`,
   `STFT -> Conv1D` rewrite for F0 models, compact static `RMVPE` `BiGRU` parallel unrolling
   (`rewrite_static_bigru_to_unrolled`), in-graph GPU PRNG (`rewrite_webgpu_cpu_fallback_nodes`),
@@ -66,7 +68,7 @@ from .tensorrt_rtx_patch import _convert_rmvpe_resunet_to_fp16
 
 BoostOnnxCacheDir = Path(tempfile.gettempdir()) / "vcclient" / "boost_onnx_cache"
 BOOST_CACHE_MAX_ENTRIES = 2
-BOOST_RECIPE_VERSION = "v15"
+BOOST_RECIPE_VERSION = "v16"
 
 _RMVPE_HOP_SAMPLES = 160
 _RMVPE_BLOCK_FRAMES = 32
@@ -1371,6 +1373,162 @@ def rewrite_rmvpe_intermediate_conv3x3_to_im2col_matmul(
     return count
 
 
+def rewrite_rvc_enc_flow_conv1d_to_im2col_matmul(
+    graph: onnx.GraphProto,
+    *,
+    scope_prefixes: tuple[str, ...] = ("/enc_p/", "/flow/"),
+    max_kernel: int = 15,
+    fp32_name_substrings: tuple[str, ...] = ("m_source", "cond_layer", "dec/cond"),
+) -> int:
+    """Lower RVC `/enc_p/` and `/flow/` 1D `Conv` nodes to shape-free `Im2Col + MatMul`.
+
+    Excludes blocklisted FP32 layers (such as `cond_layer`) and mutates `graph` in place so
+    downstream selective FP16 conversion preserves original scope prefixes.
+    """
+    init_map = {init.name: init for init in graph.initializer}
+    matched_indices: set[int] = set()
+    conv_meta: dict[int, tuple[int, int, int, int]] = {}
+
+    for idx, node in enumerate(graph.node):
+        name = node.name or ""
+        if node.op_type != "Conv" or not name.startswith(scope_prefixes):
+            continue
+        if any(sub in name for sub in fp32_name_substrings):
+            continue
+        if len(node.input) < 2:
+            continue
+        w_init = init_map.get(node.input[1])
+        if w_init is None or w_init.data_type != TensorProto.FLOAT or len(w_init.dims) != 3:
+            continue
+        attrs = {a.name: helper.get_attribute_value(a) for a in node.attribute}
+        if attrs.get("auto_pad", b"NOTSET") not in (b"NOTSET", "NOTSET"):
+            continue
+        strides = list(attrs.get("strides", [1]))
+        pads = list(attrs.get("pads", [0, 0]))
+        dilations = list(attrs.get("dilations", [1]))
+        group = int(attrs.get("group", 1))
+        if group != 1 or strides != [1] or len(pads) != 2 or len(dilations) != 1:
+            continue
+        k = int(w_init.dims[2])
+        if k < 1 or k > max_kernel:
+            continue
+        matched_indices.add(idx)
+        conv_meta[idx] = (k, int(pads[0]), int(pads[1]), int(dilations[0]))
+
+    if not matched_indices:
+        return 0
+
+    used_elsewhere: set[str] = set()
+    for idx, node in enumerate(graph.node):
+        if idx in matched_indices:
+            used_elsewhere.add(node.input[0])
+            used_elsewhere.update(node.input[2:])
+        else:
+            used_elsewhere.update(node.input)
+
+    new_nodes: list[onnx.NodeProto] = []
+    new_inits: list[onnx.TensorProto] = []
+    replaced_inits: set[str] = set()
+    count = 0
+
+    for idx, node in enumerate(graph.node):
+        if idx not in matched_indices:
+            new_nodes.append(node)
+            continue
+
+        k, pad_l, pad_r, dil = conv_meta[idx]
+        w_name = node.input[1]
+        w_arr = numpy_helper.to_array(init_map[w_name])
+        b_name = node.input[2] if len(node.input) > 2 and node.input[2] else ""
+        base_name = node.name or f"rvc_conv1d_{count}"
+        pfx = f"{base_name}__im1d"
+        replaced_inits.add(w_name)
+
+        if k == 1 and pad_l == 0 and pad_r == 0:
+            w_mm = np.ascontiguousarray(w_arr[:, :, 0].T, dtype=np.float32)
+            w_mm_name = f"{pfx}_W_mm"
+            new_inits.append(numpy_helper.from_array(w_mm, name=w_mm_name))
+            tp_in = f"{pfx}_tpin"
+            mm_out = f"{pfx}_mm"
+            new_nodes.append(
+                helper.make_node("Transpose", [node.input[0]], [tp_in], perm=[0, 2, 1], name=f"{pfx}_tpin")
+            )
+            new_nodes.append(helper.make_node("MatMul", [tp_in, w_mm_name], [mm_out], name=f"{pfx}_mm"))
+        else:
+            if pad_l > 0 or pad_r > 0:
+                pad_name = f"{pfx}_pads"
+                zero_name = f"{pfx}_zero"
+                new_inits.extend(
+                    [
+                        helper.make_tensor(pad_name, TensorProto.INT64, [6], [0, 0, pad_l, 0, 0, pad_r]),
+                        helper.make_tensor(zero_name, TensorProto.FLOAT, [], [0.0]),
+                    ]
+                )
+                xp = f"{pfx}_xp"
+                new_nodes.append(helper.make_node("Pad", [node.input[0], pad_name, zero_name], [xp], name=f"{pfx}_pad"))
+            else:
+                xp = node.input[0]
+
+            ax2_name = f"{pfx}_ax2"
+            new_inits.append(helper.make_tensor(ax2_name, TensorProto.INT64, [1], [2]))
+            span = dil * (k - 1)
+            slice_outs: list[str] = []
+            for ki in range(k):
+                st = ki * dil
+                rem = span - st
+                en = -rem if rem > 0 else _SLICE_END_INF
+                st_n = f"{pfx}_st_{ki}"
+                en_n = f"{pfx}_en_{ki}"
+                s_out = f"{pfx}_sl_{ki}"
+                new_inits.extend(
+                    [
+                        helper.make_tensor(st_n, TensorProto.INT64, [1], [st]),
+                        helper.make_tensor(en_n, TensorProto.INT64, [1], [en]),
+                    ]
+                )
+                new_nodes.append(helper.make_node("Slice", [xp, st_n, en_n, ax2_name], [s_out], name=f"{pfx}_sl_{ki}"))
+                slice_outs.append(s_out)
+
+            if k == 1:
+                cat_out = slice_outs[0]
+            else:
+                cat_out = f"{pfx}_cat"
+                new_nodes.append(helper.make_node("Concat", slice_outs, [cat_out], axis=1, name=f"{pfx}_cat"))
+
+            w_cat = np.concatenate([w_arr[:, :, ki] for ki in range(k)], axis=1)
+            w_mm = np.ascontiguousarray(w_cat.T, dtype=np.float32)
+            w_mm_name = f"{pfx}_W_mm"
+            new_inits.append(numpy_helper.from_array(w_mm, name=w_mm_name))
+
+            tp_in = f"{pfx}_tpin"
+            mm_out = f"{pfx}_mm"
+            new_nodes.extend(
+                [
+                    helper.make_node("Transpose", [cat_out], [tp_in], perm=[0, 2, 1], name=f"{pfx}_tpin"),
+                    helper.make_node("MatMul", [tp_in, w_mm_name], [mm_out], name=f"{pfx}_mm"),
+                ]
+            )
+
+        cur = mm_out
+        if b_name:
+            b_out = f"{pfx}_biased"
+            new_nodes.append(helper.make_node("Add", [cur, b_name], [b_out], name=f"{pfx}_bias"))
+            cur = b_out
+        new_nodes.append(helper.make_node("Transpose", [cur], [node.output[0]], perm=[0, 2, 1], name=f"{pfx}_tpout"))
+        count += 1
+
+    dropped_inits = replaced_inits - used_elsewhere
+    del graph.node[:]
+    graph.node.extend(new_nodes)
+    del graph.value_info[:]
+    if dropped_inits:
+        kept_inits = [init for init in graph.initializer if init.name not in dropped_inits]
+        del graph.initializer[:]
+        graph.initializer.extend(kept_inits)
+    graph.initializer.extend(new_inits)
+    return count
+
+
 def rewrite_static_bigru_to_unrolled(
     graph: onnx.GraphProto,
     *,
@@ -1959,6 +2117,7 @@ def _build_boost_fused_file(
     bake_p_len: bool = False,
     rewrite_stft: bool = False,
     promote_conv_transpose_2d: bool = False,
+    rewrite_rvc_enc_flow_im2col: bool = False,
     rewrite_rmvpe_im2col: bool = False,
     unroll_rmvpe_bigru: bool = False,
     boost_index: BoostIndexArtifact | None = None,
@@ -1980,6 +2139,14 @@ def _build_boost_fused_file(
         n_ct2d = rewrite_1d_conv_transpose_to_2d(rvc_model.graph)
         if n_ct2d > 0:
             logger.info("Promoted %d RVC 1D ConvTranspose node(s) to 2D for OpenVINO.", n_ct2d)
+
+    if rewrite_rvc_enc_flow_im2col:
+        n_rvc_im2col = rewrite_rvc_enc_flow_conv1d_to_im2col_matmul(rvc_model.graph)
+        if n_rvc_im2col > 0:
+            logger.info(
+                "Lowered %d RVC enc_p/flow 1D Conv node(s) to Im2Col+MatMul.",
+                n_rvc_im2col,
+            )
 
     enc_frames = trim_plan.enc_frames
     rvc_prebaked_ids = False
@@ -3200,6 +3367,7 @@ def try_build_boost_fused_runner(
         is_f0 and (is_mlx or is_webgpu or ((apply_ov or device.provider == "cpu") and pitch_estimator_type == "fcpe"))
     )
     promote_conv_transpose_2d = ov_cpu or (apply_ov and is_f0 and pitch_estimator_type == "rmvpe")
+    rewrite_rvc_enc_flow_im2col = is_mlx
     rewrite_rmvpe_im2col = is_mlx and is_f0 and pitch_estimator_type == "rmvpe"
     unroll_bigru = is_webgpu and is_f0 and pitch_estimator_type == "rmvpe"
     apply_fp16 = apply_ov or device.provider in ("cuda", "tensorrt_rtx", "directml", "mlx", "webgpu")
@@ -3232,6 +3400,7 @@ def try_build_boost_fused_runner(
         "bake_p_len": bake_p_len,
         "rewrite_stft": rewrite_stft,
         "promote_ct2d": promote_conv_transpose_2d,
+        "rvc_enc_flow_im2col": rewrite_rvc_enc_flow_im2col,
         "rmvpe_im2col": rewrite_rmvpe_im2col,
         "unroll_bigru": unroll_bigru,
         "fp16": apply_fp16,
@@ -3266,6 +3435,7 @@ def try_build_boost_fused_runner(
             bake_p_len=bake_p_len,
             rewrite_stft=rewrite_stft,
             promote_conv_transpose_2d=promote_conv_transpose_2d,
+            rewrite_rvc_enc_flow_im2col=rewrite_rvc_enc_flow_im2col,
             rewrite_rmvpe_im2col=rewrite_rmvpe_im2col,
             unroll_rmvpe_bigru=unroll_bigru,
             boost_index=boost_index,
@@ -3396,6 +3566,7 @@ __all__ = [
     "rewrite_1d_conv_transpose_to_2d",
     "rewrite_fcpe_splits_to_slices",
     "rewrite_rmvpe_intermediate_conv3x3_to_im2col_matmul",
+    "rewrite_rvc_enc_flow_conv1d_to_im2col_matmul",
     "rewrite_static_bigru_to_unrolled",
     "rewrite_stft_nodes_to_conv1d",
     "rewrite_webgpu_cpu_fallback_nodes",

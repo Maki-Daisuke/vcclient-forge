@@ -19,6 +19,7 @@ from onnx import TensorProto, helper, numpy_helper
 from tests.conftest import MinimalRvcOnnxModels
 from tests.test_rvc_progressive_trim import _build_structured_rvc_onnx
 from vcclient.device.data_types import DeviceConfig
+from vcclient.device.fp16_patch import convert_rvc_to_selective_fp16
 from vcclient.device.providers import mlx as mlx_provider
 from vcclient.device.providers.mlx import (
     MLX_EP_NAME,
@@ -32,6 +33,7 @@ from vcclient.device.providers.mlx import (
 from vcclient.device.rvc_boost import (
     _build_boost_fused_file,
     rewrite_rmvpe_intermediate_conv3x3_to_im2col_matmul,
+    rewrite_rvc_enc_flow_conv1d_to_im2col_matmul,
     try_build_boost_fused_runner,
 )
 from vcclient.device.rvc_trim_patch import calculate_rvc_trim_plan
@@ -675,6 +677,287 @@ def test_live_mlx_execution_across_threads() -> None:
         np.testing.assert_allclose(res, expected, atol=1e-5)
 
 
+def _build_synthetic_rvc_enc_flow_onnx(
+    *,
+    k_enc: int,
+    k_flow: int,
+    dil_flow: int,
+    has_bias: bool,
+    channels: int = 8,
+    seed: int = 19,
+) -> onnx.ModelProto:
+    """Build a minimal graph covering `/enc_p/`, `/flow/`, `cond_layer`, and `/dec/` 1D Convs."""
+    rng = np.random.default_rng(seed)
+    x_vi = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, channels, "seq"])
+    y_vi = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, channels, "seq"])
+
+    w_q = rng.standard_normal((channels, channels, 1), dtype=np.float32) * 0.2
+    w_enc = rng.standard_normal((channels, channels, k_enc), dtype=np.float32) * 0.2
+    w_flow = rng.standard_normal((channels, channels, k_flow), dtype=np.float32) * 0.2
+    w_cond = rng.standard_normal((channels, channels, 1), dtype=np.float32) * 0.2
+    w_dec = rng.standard_normal((channels, channels, 3), dtype=np.float32) * 0.2
+
+    inits = [
+        numpy_helper.from_array(w_q, name="w_q"),
+        numpy_helper.from_array(w_enc, name="w_enc"),
+        numpy_helper.from_array(w_flow, name="w_flow"),
+        numpy_helper.from_array(w_cond, name="w_cond"),
+        numpy_helper.from_array(w_dec, name="w_dec"),
+    ]
+    q_ins = ["x", "w_q"]
+    enc_ins = ["q_out", "w_enc"]
+    flow_ins = ["enc_out", "w_flow"]
+    if has_bias:
+        for bname in ("b_q", "b_enc", "b_flow"):
+            inits.append(numpy_helper.from_array(rng.standard_normal((channels,), dtype=np.float32) * 0.1, name=bname))
+        q_ins.append("b_q")
+        enc_ins.append("b_enc")
+        flow_ins.append("b_flow")
+
+    pad_enc = k_enc // 2
+    pad_flow = dil_flow * (k_flow // 2)
+    nodes = [
+        helper.make_node(
+            "Conv",
+            q_ins,
+            ["q_out"],
+            name="/enc_p/attn/conv_q/Conv",
+            kernel_shape=[1],
+            strides=[1],
+            pads=[0, 0],
+        ),
+        helper.make_node(
+            "Conv",
+            enc_ins,
+            ["enc_out"],
+            name="/enc_p/ffn/conv_1/Conv",
+            kernel_shape=[k_enc],
+            strides=[1],
+            pads=[pad_enc, pad_enc],
+        ),
+        helper.make_node(
+            "Conv",
+            flow_ins,
+            ["flow_out"],
+            name="/flow/wn/in_layers/Conv",
+            kernel_shape=[k_flow],
+            strides=[1],
+            dilations=[dil_flow],
+            pads=[pad_flow, pad_flow],
+        ),
+        helper.make_node(
+            "Conv",
+            ["flow_out", "w_cond"],
+            ["cond_out"],
+            name="/flow/wn/cond_layer/Conv",
+            kernel_shape=[1],
+            strides=[1],
+            pads=[0, 0],
+        ),
+        helper.make_node(
+            "Conv",
+            ["cond_out", "w_dec"],
+            ["y"],
+            name="/dec/resblock/Conv",
+            kernel_shape=[3],
+            strides=[1],
+            pads=[1, 1],
+        ),
+    ]
+    graph = helper.make_graph(nodes, "synthetic_rvc_enc_flow", [x_vi], [y_vi], initializer=inits)
+    return helper.make_model(graph, ir_version=9, opset_imports=[helper.make_opsetid("", 18)])
+
+
+@pytest.mark.parametrize(
+    ("k_enc", "k_flow", "dil_flow", "has_bias"),
+    [
+        (3, 5, 1, True),
+        (3, 5, 1, False),
+        (3, 3, 2, True),
+    ],
+    ids=["k3_k5_bias", "k3_k5_nobias", "k3_k3d2_bias"],
+)
+def test_rewrite_rvc_enc_flow_conv1d_to_im2col_matmul(
+    k_enc: int,
+    k_flow: int,
+    dil_flow: int,
+    has_bias: bool,
+) -> None:
+    orig_model = _build_synthetic_rvc_enc_flow_onnx(
+        k_enc=k_enc,
+        k_flow=k_flow,
+        dil_flow=dil_flow,
+        has_bias=has_bias,
+    )
+    rewritten = onnx.ModelProto()
+    rewritten.CopyFrom(orig_model)
+    lowered = rewrite_rvc_enc_flow_conv1d_to_im2col_matmul(rewritten.graph)
+    assert lowered == 3
+    onnx.checker.check_model(rewritten)
+
+    conv_names = [n.name for n in rewritten.graph.node if n.op_type == "Conv"]
+    assert conv_names == ["/flow/wn/cond_layer/Conv", "/dec/resblock/Conv"]
+    init_names = {init.name for init in rewritten.graph.initializer}
+    assert {"w_q", "w_enc", "w_flow"}.isdisjoint(init_names)
+    assert {"w_cond", "w_dec"}.issubset(init_names)
+
+    so = ort.SessionOptions()
+    so.log_severity_level = 3
+    ref_sess = ort.InferenceSession(orig_model.SerializeToString(), so, providers=["CPUExecutionProvider"])
+    im_sess = ort.InferenceSession(rewritten.SerializeToString(), so, providers=["CPUExecutionProvider"])
+    fp16_model, converted = convert_rvc_to_selective_fp16(rewritten)
+    assert converted > 0
+    onnx.checker.check_model(fp16_model)
+    fp16_inits = {init.name: init for init in fp16_model.graph.initializer}
+    im_weight_inits = [v for k, v in fp16_inits.items() if "__im1d_W_mm" in k]
+    assert len(im_weight_inits) == 3
+    assert all(init.data_type == TensorProto.FLOAT16 for init in im_weight_inits)
+    assert fp16_inits["w_cond"].data_type == TensorProto.FLOAT
+    fp16_sess = ort.InferenceSession(fp16_model.SerializeToString(), so, providers=["CPUExecutionProvider"])
+
+    rng = np.random.default_rng(77)
+    for seq_len in (12, 42):
+        x = rng.standard_normal((1, 8, seq_len), dtype=np.float32)
+        ref_out = ref_sess.run(None, {"x": x})[0]
+        im_out = im_sess.run(None, {"x": x})[0]
+        fp16_out = fp16_sess.run(None, {"x": x})[0]
+        np.testing.assert_allclose(im_out, ref_out, atol=1e-5)
+        np.testing.assert_allclose(fp16_out, ref_out, atol=1e-2)
+
+
+def test_build_boost_fused_file_scopes_rvc_enc_flow_im2col_to_opt_in(
+    tmp_path: Path,
+    synthetic_rvc_modules: MinimalRvcOnnxModels,
+) -> None:
+    rvc_src = tmp_path / "rvc_enc_flow.onnx"
+    channels, upsample = 8, 400
+    feats = helper.make_tensor_value_info("feats", TensorProto.FLOAT, [1, "time", channels])
+    p_len = helper.make_tensor_value_info("p_len", TensorProto.INT64, [1])
+    pitch = helper.make_tensor_value_info("pitch", TensorProto.INT64, [1, "time"])
+    pitchf = helper.make_tensor_value_info("pitchf", TensorProto.FLOAT, [1, "time"])
+    sid = helper.make_tensor_value_info("sid", TensorProto.INT64, [1])
+    audio_out = helper.make_tensor_value_info("audio", TensorProto.FLOAT, [1, 1, "samples"])
+
+    rng = np.random.default_rng(11)
+    inits = [
+        numpy_helper.from_array(rng.standard_normal((channels, channels, 3), dtype=np.float32) * 0.1, name="w_enc"),
+        numpy_helper.from_array(rng.standard_normal((channels, channels, 5), dtype=np.float32) * 0.1, name="w_flow"),
+        numpy_helper.from_array(rng.standard_normal((channels, channels, 1), dtype=np.float32) * 0.1, name="w_cond"),
+        numpy_helper.from_array(rng.standard_normal((channels, channels, 3), dtype=np.float32) * 0.1, name="w_dec"),
+        helper.make_tensor("ax1", TensorProto.INT64, [1], [1]),
+        helper.make_tensor("zero_f", TensorProto.FLOAT, [1], [0.0]),
+        helper.make_tensor("tile_reps", TensorProto.INT64, [3], [1, 1, upsample]),
+        helper.make_tensor("out_shp", TensorProto.INT64, [3], [1, 1, -1]),
+    ]
+    nodes = [
+        helper.make_node("Transpose", ["feats"], ["f_ncl"], perm=[0, 2, 1]),
+        helper.make_node(
+            "Conv",
+            ["f_ncl", "w_enc"],
+            ["enc_out"],
+            name="/enc_p/ffn/conv_1/Conv",
+            kernel_shape=[3],
+            strides=[1],
+            pads=[1, 1],
+        ),
+        helper.make_node(
+            "Conv",
+            ["enc_out", "w_flow"],
+            ["flow_out"],
+            name="/flow/wn/in_layers/Conv",
+            kernel_shape=[5],
+            strides=[1],
+            pads=[2, 2],
+        ),
+        helper.make_node(
+            "Conv",
+            ["flow_out", "w_cond"],
+            ["cond_out"],
+            name="/flow/wn/cond_layer/Conv",
+            kernel_shape=[1],
+            strides=[1],
+            pads=[0, 0],
+        ),
+        helper.make_node(
+            "Conv",
+            ["cond_out", "w_dec"],
+            ["dec_out"],
+            name="/dec/resblock/Conv",
+            kernel_shape=[3],
+            strides=[1],
+            pads=[1, 1],
+        ),
+        helper.make_node("ReduceMean", ["dec_out", "ax1"], ["mean_1"], keepdims=1),
+        helper.make_node("Cast", ["p_len"], ["pl_f"], to=TensorProto.FLOAT),
+        helper.make_node("Cast", ["sid"], ["sid_f"], to=TensorProto.FLOAT),
+        helper.make_node("Add", ["pl_f", "sid_f"], ["ps_sum"]),
+        helper.make_node("Mul", ["ps_sum", "zero_f"], ["ps_z"]),
+        helper.make_node("Cast", ["pitch"], ["p_f"], to=TensorProto.FLOAT),
+        helper.make_node("Add", ["p_f", "pitchf"], ["pf_sum"]),
+        helper.make_node("Mul", ["pf_sum", "zero_f"], ["pf_z"]),
+        helper.make_node("Unsqueeze", ["pf_z", "ax1"], ["pf_3d"]),
+        helper.make_node("Add", ["mean_1", "pf_3d"], ["m1"]),
+        helper.make_node("Add", ["m1", "ps_z"], ["m2"]),
+        helper.make_node("Tile", ["m2", "tile_reps"], ["tiled"]),
+        helper.make_node("Reshape", ["tiled", "out_shp"], ["audio"]),
+    ]
+    graph = helper.make_graph(
+        nodes, "rvc_enc_flow_scope", [feats, p_len, pitch, pitchf, sid], [audio_out], initializer=inits
+    )
+    onnx.save(helper.make_model(graph, ir_version=9, opset_imports=[helper.make_opsetid("", 18)]), rvc_src)
+
+    plan = calculate_rvc_trim_plan(chunk_sec=0.08, extra_frame_sec=0.31, max_formant_shift=0.0)
+
+    out_off = tmp_path / "fused_rvc_no_im2col.onnx"
+    _build_boost_fused_file(
+        out_off,
+        embedder_path=synthetic_rvc_modules.embedder,
+        embedder_output_name="unit12",
+        emb_channels=channels,
+        pitch_path=synthetic_rvc_modules.fcpe,
+        pitch_estimator_type="fcpe",
+        rvc_path=rvc_src,
+        is_f0=True,
+        convert_size=7040,
+        hop_frames=8,
+        extra_frame_sec=0.31,
+        trim_plan=plan,
+        formant_shift=0.0,
+        apply_openvino_patch=False,
+        rewrite_rvc_enc_flow_im2col=False,
+    )
+    m_off = onnx.load(str(out_off), load_external_data=False)
+    off_convs = [n.name for n in m_off.graph.node if n.op_type == "Conv" and (n.name or "").startswith("rvc_/")]
+    assert "rvc_/enc_p/ffn/conv_1/Conv" in off_convs
+    assert "rvc_/flow/wn/in_layers/Conv" in off_convs
+    assert "rvc_/flow/wn/cond_layer/Conv" in off_convs
+    assert "rvc_/dec/resblock/Conv" in off_convs
+
+    out_on = tmp_path / "fused_rvc_im2col.onnx"
+    _build_boost_fused_file(
+        out_on,
+        embedder_path=synthetic_rvc_modules.embedder,
+        embedder_output_name="unit12",
+        emb_channels=channels,
+        pitch_path=synthetic_rvc_modules.fcpe,
+        pitch_estimator_type="fcpe",
+        rvc_path=rvc_src,
+        is_f0=True,
+        convert_size=7040,
+        hop_frames=8,
+        extra_frame_sec=0.31,
+        trim_plan=plan,
+        formant_shift=0.0,
+        apply_openvino_patch=False,
+        rewrite_rvc_enc_flow_im2col=True,
+    )
+    m_on = onnx.load(str(out_on), load_external_data=False)
+    on_convs = [n.name for n in m_on.graph.node if n.op_type == "Conv" and (n.name or "").startswith("rvc_/")]
+    assert on_convs == ["rvc_/flow/wn/cond_layer/Conv", "rvc_/dec/resblock/Conv"]
+    on_mms = [n.name for n in m_on.graph.node if n.op_type == "MatMul" and "__im1d_mm" in (n.name or "")]
+    assert on_mms == ["rvc_/enc_p/ffn/conv_1/Conv__im1d_mm", "rvc_/flow/wn/in_layers/Conv__im1d_mm"]
+
+
 @pytest.mark.skipif(not is_mlx_available(), reason="Requires macOS Apple Silicon with Metal GPU and MLX EP")
 @pytest.mark.parametrize("spatial_h", [1, 2], ids=["H1", "H2"])
 def test_live_mlx_rmvpe_im2col_fp16_parity(spatial_h: int) -> None:
@@ -696,4 +979,28 @@ def test_live_mlx_rmvpe_im2col_fp16_parity(spatial_h: int) -> None:
     assert MLX_EP_NAME in providers
     assert MLX_EP_NAME in mlx_sess.get_providers()
     mlx_out = mlx_sess.run(None, {"mel": x})[0]
+    np.testing.assert_allclose(mlx_out, ref_out, atol=1e-2)
+
+
+@pytest.mark.skipif(not is_mlx_available(), reason="Requires macOS Apple Silicon with Metal GPU and MLX EP")
+@pytest.mark.parametrize("seq_len", [12, 42], ids=["L12", "L42"])
+def test_live_mlx_rvc_enc_flow_im2col_fp16_parity(seq_len: int) -> None:
+    orig_model = _build_synthetic_rvc_enc_flow_onnx(k_enc=3, k_flow=5, dil_flow=1, has_bias=True)
+    patched = onnx.ModelProto()
+    patched.CopyFrom(orig_model)
+    assert rewrite_rvc_enc_flow_conv1d_to_im2col_matmul(patched.graph) == 3
+    patched, _ = convert_rvc_to_selective_fp16(patched)
+
+    rng = np.random.default_rng(200 + seq_len)
+    x = rng.standard_normal((1, 8, seq_len), dtype=np.float32)
+    so_cpu = ort.SessionOptions()
+    so_cpu.log_severity_level = 3
+    ref_out = ort.InferenceSession(orig_model.SerializeToString(), so_cpu, providers=["CPUExecutionProvider"]).run(
+        None, {"x": x}
+    )[0]
+
+    mlx_sess, providers, _ = _mlx_device().create_session(patched.SerializeToString())
+    assert MLX_EP_NAME in providers
+    assert MLX_EP_NAME in mlx_sess.get_providers()
+    mlx_out = mlx_sess.run(None, {"x": x})[0]
     np.testing.assert_allclose(mlx_out, ref_out, atol=1e-2)
