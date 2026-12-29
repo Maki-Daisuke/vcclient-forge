@@ -63,7 +63,7 @@ npm run build -- --edition nvidia     # NVIDIA Turing or newer (CUDA 13.x / cuDN
 * `npm run clean` removes generated build artifacts, virtual environments (`backend/.venv`, `.venv`), `node_modules` directories (`node_modules`, `frontend/node_modules`, `desktop/frontend/node_modules`), generated assets (`backend/vcclient/assets`), downloaded `modules/`, and caches while preserving `model_dir/`.
 * Python 3.14 is automatically downloaded, isolated, and pinned via `.python-version`.
 * The lockfile (`backend/uv.lock`) records dependency versions for supported platforms and editions.
-* Advanced: You can also synchronize the Python backend directly using `uv sync --project backend --extra <edition>`, then run `uv run --project backend --no-sync python scripts/export_astraf0.py` (or use `npm run build:backend -- --edition <edition>`) to generate `backend/vcclient/assets/astraf0.onnx` before using AstraF0 from source.
+* Advanced: You can also synchronize the Python backend directly using `uv sync --project backend --extra <edition> --group build`, then run `uv run --project backend --no-sync python scripts/export_astraf0.py --output backend/vcclient/assets/astraf0.onnx` (or use `npm run build:backend -- --edition <edition>`) to generate `backend/vcclient/assets/astraf0.onnx` before using AstraF0 from source.
 
 ---
 

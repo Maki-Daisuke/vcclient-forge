@@ -17,6 +17,8 @@ def sync_backend(edition: str = "standard", python_version: str = "3.14") -> Non
             "backend",
             "--extra",
             edition,
+            "--group",
+            "build",
             "--python",
             python_version,
         ],

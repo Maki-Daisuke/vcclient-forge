@@ -33,7 +33,6 @@ env/
 model_dir/
 modules/
 backend/vcclient/assets/astraf0.onnx
-backend/vcclient/assets/astraf0.onnx.meta.json
 settings/
 stored_setting.json
 vcclient.log

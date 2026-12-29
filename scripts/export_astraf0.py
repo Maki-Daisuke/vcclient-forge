@@ -1,33 +1,24 @@
-"""Build-time downloader and ONNX exporter for AstraF0 (MIT License).
+"""Build-time ONNX exporter for the uv-managed AstraF0 package (MIT License).
 
-Standalone build script that does not import `vcclient`, keeping the backend
-runtime completely free of AstraF0 download/export code and PyTorch imports.
+Standalone build script that does not import `vcclient` or `astraf0`, keeping
+the backend runtime free of AstraF0 export code and PyTorch imports while
+avoiding `astraf0`'s runtime `torchaudio`/`torchcodec` dependencies.
 """
 
 from __future__ import annotations
 
 import argparse
-import hashlib
+import importlib.metadata
 import io
-import json
 import math
 import os
 import uuid
-import zipfile
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
-ASTRAF0_VERSION = "0.1.0"
-ASTRAF0_WHEEL_URL = (
-    "https://files.pythonhosted.org/packages/4e/17/"
-    "c8efac2d278a82d16c3d2e4759de2d65d82c37897708acf37d305d90c46a/"
-    "astraf0-0.1.0-py3-none-any.whl"
-)
-ASTRAF0_WHEEL_SHA256 = "fe82b5e0c1360f4ec082fed373edc09a50da0b92db61c9003019b6aa7c0b28a5"
 ASTRAF0_WEIGHTS_MEMBER = "astraf0/astraf0.pt"
-ASTRAF0_EXPORT_RECIPE = "v1"
 
 ASTRAF0_SAMPLE_RATE = 16000
 ASTRAF0_HOP_SAMPLES = 160
@@ -218,6 +209,7 @@ def build_astraf0_export_model(state_dict: dict[str, Any] | None = None) -> Any:
 def export_astraf0_state_dict_to_onnx(state_dict: dict[str, Any], output_path: Path) -> Path:
     """Export an AstraF0 `PitchNetwork` state dict to a validated dynamic-shape FP32 ONNX file."""
     import onnx
+    import onnxscript.optimizer
     import torch
 
     model = build_astraf0_export_model(state_dict)
@@ -240,7 +232,9 @@ def export_astraf0_state_dict_to_onnx(state_dict: dict[str, Any], output_path: P
                 dynamo=False,
             )
         onnx_model = onnx.load(str(tmp_path))
+        onnx_model = onnxscript.optimizer.optimize(onnx_model)
         onnx.checker.check_model(onnx_model)
+        onnx.save(onnx_model, str(tmp_path))
         os.replace(tmp_path, output_path)
     finally:
         if tmp_path.exists():
@@ -251,83 +245,38 @@ def export_astraf0_state_dict_to_onnx(state_dict: dict[str, Any], output_path: P
     return output_path
 
 
-def download_and_extract_astraf0_wheel(wheel_path: Path | None = None) -> bytes:
-    """Read (or download) the pinned AstraF0 PyPI wheel, verify SHA-256, and return `astraf0.pt` bytes."""
-    if wheel_path is not None:
-        wheel_bytes = wheel_path.read_bytes()
-    else:
-        import requests
-
-        print(f"Downloading AstraF0 v{ASTRAF0_VERSION} wheel from PyPI...", flush=True)
-        response = requests.get(ASTRAF0_WHEEL_URL, timeout=(15.0, 120.0))
-        response.raise_for_status()
-        wheel_bytes = response.content
-
-    actual_sha256 = hashlib.sha256(wheel_bytes).hexdigest()
-    if actual_sha256 != ASTRAF0_WHEEL_SHA256:
-        raise ValueError(f"AstraF0 wheel SHA-256 mismatch: expected {ASTRAF0_WHEEL_SHA256}, got {actual_sha256}")
-
-    with zipfile.ZipFile(io.BytesIO(wheel_bytes)) as archive:
-        return archive.read(ASTRAF0_WEIGHTS_MEMBER)
-
-
-def _meta_path_for(output_path: Path) -> Path:
-    return output_path.with_name(f"{output_path.name}.meta.json")
-
-
-def is_astraf0_onnx_up_to_date(output_path: Path) -> bool:
-    meta_path = _meta_path_for(output_path)
-    if not output_path.is_file() or output_path.stat().st_size == 0 or not meta_path.is_file():
-        return False
+def load_installed_astraf0_weights() -> tuple[str, bytes]:
+    """Read `astraf0.pt` from the installed `astraf0` distribution without importing `astraf0`."""
     try:
-        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    except OSError, ValueError:
-        return False
-    return (
-        meta.get("version") == ASTRAF0_VERSION
-        and meta.get("wheel_sha256") == ASTRAF0_WHEEL_SHA256
-        and meta.get("recipe") == ASTRAF0_EXPORT_RECIPE
-    )
+        dist = importlib.metadata.distribution("astraf0")
+    except importlib.metadata.PackageNotFoundError as exc:
+        raise RuntimeError(
+            "The 'astraf0' package is not installed; run `npm run build:backend` "
+            "(or `uv sync --project backend --group build`) first."
+        ) from exc
+
+    weights_path = Path(str(dist.locate_file(ASTRAF0_WEIGHTS_MEMBER)))
+    if not weights_path.is_file():
+        raise FileNotFoundError(f"Installed astraf0 package is missing {ASTRAF0_WEIGHTS_MEMBER}: {weights_path}")
+    return dist.version, weights_path.read_bytes()
 
 
-def ensure_astraf0_onnx(output_path: Path, *, wheel_path: Path | None = None) -> Path:
-    """Ensure `output_path` contains the verified ONNX export for the pinned AstraF0 release."""
-    if is_astraf0_onnx_up_to_date(output_path):
-        print(f"AstraF0 ONNX already up to date: {output_path}", flush=True)
-        return output_path
-
+def export_installed_astraf0_to_onnx(output_path: Path) -> Path:
+    """Export weights from the installed `astraf0` distribution to an optimized ONNX model."""
     import torch
 
-    weights_bytes = download_and_extract_astraf0_wheel(wheel_path=wheel_path)
+    version, weights_bytes = load_installed_astraf0_weights()
     state_dict = torch.load(io.BytesIO(weights_bytes), map_location="cpu", weights_only=True)
     export_astraf0_state_dict_to_onnx(state_dict, output_path)
-
-    meta = {
-        "version": ASTRAF0_VERSION,
-        "wheel_sha256": ASTRAF0_WHEEL_SHA256,
-        "recipe": ASTRAF0_EXPORT_RECIPE,
-    }
-    meta_path = _meta_path_for(output_path)
-    meta_tmp = meta_path.with_name(f".{meta_path.name}.{uuid.uuid4().hex}.tmp")
-    try:
-        meta_tmp.write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
-        os.replace(meta_tmp, meta_path)
-    finally:
-        if meta_tmp.exists():
-            try:
-                meta_tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
-    print(f"Exported AstraF0 v{ASTRAF0_VERSION} ONNX model to {output_path}", flush=True)
+    print(f"Exported AstraF0 v{version} ONNX model to {output_path}", flush=True)
     return output_path
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Download AstraF0 wheel weights and export to ONNX.")
+    parser = argparse.ArgumentParser(description="Export installed AstraF0 package weights to ONNX.")
     parser.add_argument("--output", type=Path, required=True, help="Destination path for astraf0.onnx")
-    parser.add_argument("--wheel-path", type=Path, default=None, help="Optional local path to astraf0 wheel")
     args = parser.parse_args(argv)
-    ensure_astraf0_onnx(args.output, wheel_path=args.wheel_path)
+    export_installed_astraf0_to_onnx(args.output)
     return 0
 
 

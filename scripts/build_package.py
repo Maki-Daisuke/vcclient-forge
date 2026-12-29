@@ -25,6 +25,7 @@ NVIDIA_CUDA_PACKAGES = (
 NVIDIA_BINARY_PATTERNS = ("*.dll", "*.dylib", "lib*.so", "lib*.so.*")
 PYRNNOISE_BINARY_NAMES = ("rnnoise.dll", "librnnoise.dylib", "librnnoise.so")
 PYRNNOISE_EXCLUDED_MODULES = ("pyrnnoise", "audiolab", "av", "matplotlib")
+BUILD_ONLY_EXCLUDED_MODULES = ("astraf0",)
 
 
 def requires_nvidia_wheel_binaries(edition: str) -> bool:
@@ -227,7 +228,7 @@ def freeze_backend(edition: str, python_version: str = "3.14") -> Path:
         "--hidden-import",
         "vcclient.voice_changer.slot_manager.onnx_exporter",
     ]
-    for excluded in PYRNNOISE_EXCLUDED_MODULES:
+    for excluded in (*PYRNNOISE_EXCLUDED_MODULES, *BUILD_ONLY_EXCLUDED_MODULES):
         freeze_command.extend(["--exclude-module", excluded])
     freeze_command.extend(collect_pyrnnoise_binary_args(runtime_dir))
     if requires_nvidia_wheel_binaries(edition):

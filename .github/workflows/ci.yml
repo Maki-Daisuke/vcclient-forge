@@ -49,7 +49,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libportaudio2 build-essential pkg-config libgtk-4-dev libwebkitgtk-6.0-dev
 
       - name: Install dependencies (Standard + Dev)
-        run: uv sync --project backend --extra standard --extra dev --python 3.14
+        run: uv sync --project backend --extra standard --extra dev --group build --python 3.14
 
       - name: Cache RVC modules and full-stack test models
         uses: actions/cache@v5
@@ -57,10 +57,9 @@ jobs:
           path: |
             modules
             model_dir
-            backend/vcclient/assets
-          key: rvc-e2e-assets-v2-${{ hashFiles('backend/vcclient/voice_changer/module_manager/module_manager.py', 'frontend/src/lib/sample-models.json', 'scripts/export_astraf0.py') }}
+          key: rvc-e2e-assets-v1-${{ hashFiles('backend/vcclient/voice_changer/module_manager/module_manager.py', 'frontend/src/lib/sample-models.json') }}
           restore-keys: |
-            rvc-e2e-assets-v2-
+            rvc-e2e-assets-v1-
           enableCrossOsArchive: true
 
       - name: Build AstraF0 ONNX asset
@@ -130,7 +129,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libportaudio2
 
       - name: Install dependencies (NVIDIA + Dev)
-        run: uv sync --project backend --extra nvidia --extra dev --python 3.14
+        run: uv sync --project backend --extra nvidia --extra dev --group build --python 3.14
 
       - name: Build AstraF0 ONNX asset
         run: uv run --project backend --no-sync python scripts/export_astraf0.py --output backend/vcclient/assets/astraf0.onnx
