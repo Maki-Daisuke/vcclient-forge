@@ -14,11 +14,14 @@ formant warping, Mel quantization, and progressively trimmed RVC into one static
   `openvino` GPU `RMVPE`) with double-buffered host `IOBinding`.
 - `cpu`: per-channel `QUInt8` embedder `MatMul` dynamic quantization via `CpuOnnxCacheDir`, FCPE STFT-to-Conv1D, and
   double-buffered host `IOBinding`; ORT stops spinning workers after each inference.
-- `mlx`: selective FP16, baked `rvc_p_len`, `STFT -> Conv1D` rewrite for F0 models, static `RMVPE`
+- `mlx`: selective FP16, baked `rvc_p_len`, `STFT -> Conv1D` rewrite for F0 models, 1D->2D
+  `ConvTranspose` promotion (`rewrite_1d_conv_transpose_to_2d`), static `RMVPE`
   `/rmvpe/model/unet/intermediate/` 3x3 `Conv` lowering to `Im2Col + MatMul`
-  (`rewrite_rmvpe_intermediate_conv3x3_to_im2col_matmul`), and RVC `/enc_p/` and `/flow/` 1D `Conv`
+  (`rewrite_rmvpe_intermediate_conv3x3_to_im2col_matmul`), RVC `/enc_p/` and `/flow/` 1D `Conv`
   lowering (excluding `cond_layer`) to `Im2Col + MatMul`
-  (`rewrite_rvc_enc_flow_conv1d_to_im2col_matmul`) with double-buffered host `IOBinding`.
+  (`rewrite_rvc_enc_flow_conv1d_to_im2col_matmul`), and high-channel RVC decoder resblock 1D `Conv`
+  lowering in NCL layout (`rewrite_rvc_dec_resblock_conv1d_to_im2col_matmul` when `dec_frames <= 32`)
+  with double-buffered host `IOBinding`.
 - `webgpu`: static `ORT_ENABLE_BASIC` pre-optimization before selective FP16 (keeping `AstraF0`
   in pure FP32 to avoid `Cast` ping-pong around `Gemm`/`RMSNorm`), embedder and RVC `enc_p` QKV
   projection fusion (`fuse_embedder_qkv_gemms`, `fuse_rvc_enc_p_qkv_convs`), baked `rvc_p_len`,
@@ -71,7 +74,7 @@ from .tensorrt_rtx_patch import _convert_rmvpe_resunet_to_fp16
 
 BoostOnnxCacheDir = Path(tempfile.gettempdir()) / "vcclient" / "boost_onnx_cache"
 BOOST_CACHE_MAX_ENTRIES = 2
-BOOST_RECIPE_VERSION = "v19"
+BOOST_RECIPE_VERSION = "v20"
 
 _RMVPE_HOP_SAMPLES = 160
 _RMVPE_BLOCK_FRAMES = 32
@@ -79,6 +82,8 @@ _RMVPE_BLOCK_SAMPLES = _RMVPE_HOP_SAMPLES * _RMVPE_BLOCK_FRAMES
 _RMVPE_THRESHOLD_VALUE = 0.3
 _FCPE_MIN_SAMPLES = 3200
 _ASTRAF0_MIN_SAMPLES = 1600
+_MLX_DEC_IM2COL_MIN_CHANNELS = 256
+_MLX_DEC_IM2COL_MAX_FRAMES = 32
 _F0_MIN = 50.0
 _F0_MAX = 1100.0
 _F0_MEL_MIN = 1127.0 * math.log(1.0 + _F0_MIN / 700.0)
@@ -1113,8 +1118,8 @@ def rewrite_1d_conv_transpose_to_2d(graph: onnx.GraphProto) -> int:
 
     OpenVINO's Intel GPU plugin drops graph-wide 4D blocked layout optimization (`aBcd16b`) when a
     fused model also contains RMVPE's `GRU`, leaving 1D `ConvTranspose` nodes in 3D planar `abc`
-    format where oneDNN falls back to slow `ocl:ref:any` kernels. Explicit 2D promotion preserves
-    fast `jit:ir` deconvolution dispatch without changing model math.
+    format where oneDNN falls back to slow `ocl:ref:any` kernels. On MLX (Apple Silicon), 2D
+    promotion also selects faster Metal deconvolution kernels (especially RVC HiFi-GAN `ups.1`).
     """
     init_map = {init.name: init for init in graph.initializer if init.name}
     axis3_name = "__ct2d_axis3"
@@ -1556,6 +1561,158 @@ def rewrite_rvc_enc_flow_conv1d_to_im2col_matmul(
             new_nodes.append(helper.make_node("Add", [cur, b_name], [b_out], name=f"{pfx}_bias"))
             cur = b_out
         new_nodes.append(helper.make_node("Transpose", [cur], [node.output[0]], perm=[0, 2, 1], name=f"{pfx}_tpout"))
+        count += 1
+
+    dropped_inits = replaced_inits - used_elsewhere
+    del graph.node[:]
+    graph.node.extend(new_nodes)
+    del graph.value_info[:]
+    if dropped_inits:
+        kept_inits = [init for init in graph.initializer if init.name not in dropped_inits]
+        del graph.initializer[:]
+        graph.initializer.extend(kept_inits)
+    graph.initializer.extend(new_inits)
+    return count
+
+
+def rewrite_rvc_dec_resblock_conv1d_to_im2col_matmul(
+    graph: onnx.GraphProto,
+    *,
+    scope_prefixes: tuple[str, ...] = ("/dec/resblocks.",),
+    min_channels: int = _MLX_DEC_IM2COL_MIN_CHANNELS,
+    max_kernel: int = 15,
+    fp32_name_substrings: tuple[str, ...] = ("m_source", "cond_layer", "dec/cond"),
+) -> int:
+    """Lower high-channel RVC decoder resblock 1D `Conv` nodes to NCL `Im2Col + MatMul` without `Transpose`.
+
+    Targets compute-dense stage-0 resblocks (`C_in >= 256`, `C_out >= 256`, short `L`) while leaving
+    long lower-channel decoder stages as native `Conv` to avoid `Slice`/`Concat` memory-bandwidth overhead.
+    """
+    init_map = {init.name: init for init in graph.initializer}
+    matched_indices: set[int] = set()
+    conv_meta: dict[int, tuple[int, int, int, int, int, int]] = {}
+
+    for idx, node in enumerate(graph.node):
+        name = node.name or ""
+        if node.op_type != "Conv" or not name.startswith(scope_prefixes):
+            continue
+        if any(sub in name for sub in fp32_name_substrings):
+            continue
+        if len(node.input) < 2:
+            continue
+        w_init = init_map.get(node.input[1])
+        if w_init is None or w_init.data_type != TensorProto.FLOAT or len(w_init.dims) != 3:
+            continue
+        c_out, c_in, k = (int(d) for d in w_init.dims)
+        if c_out < min_channels or c_in < min_channels or k < 2 or k > max_kernel:
+            continue
+        attrs = {a.name: helper.get_attribute_value(a) for a in node.attribute}
+        if attrs.get("auto_pad", b"NOTSET") not in (b"NOTSET", "NOTSET"):
+            continue
+        strides = list(attrs.get("strides", [1]))
+        pads = list(attrs.get("pads", [0, 0]))
+        dilations = list(attrs.get("dilations", [1]))
+        group = int(attrs.get("group", 1))
+        if group != 1 or strides != [1] or len(pads) != 2 or len(dilations) != 1:
+            continue
+        matched_indices.add(idx)
+        conv_meta[idx] = (c_out, c_in, k, int(pads[0]), int(pads[1]), int(dilations[0]))
+
+    if not matched_indices:
+        return 0
+
+    used_elsewhere: set[str] = set()
+    for idx, node in enumerate(graph.node):
+        if idx in matched_indices:
+            used_elsewhere.add(node.input[0])
+            for b_inp in node.input[2:]:
+                if b_inp and b_inp not in init_map:
+                    used_elsewhere.add(b_inp)
+        else:
+            used_elsewhere.update(node.input)
+
+    new_nodes: list[onnx.NodeProto] = []
+    new_inits: list[onnx.TensorProto] = []
+    replaced_inits: set[str] = set()
+    count = 0
+
+    for idx, node in enumerate(graph.node):
+        if idx not in matched_indices:
+            new_nodes.append(node)
+            continue
+
+        c_out, c_in, k, pad_l, pad_r, dil = conv_meta[idx]
+        w_name = node.input[1]
+        w_arr = numpy_helper.to_array(init_map[w_name]).astype(np.float32, copy=False)
+        b_name = node.input[2] if len(node.input) > 2 and node.input[2] else ""
+        base_name = node.name or f"rvc_dec_conv1d_{count}"
+        pfx = f"{base_name}__im1d"
+        replaced_inits.add(w_name)
+
+        if pad_l > 0 or pad_r > 0:
+            pad_name = f"{pfx}_pads"
+            zero_name = f"{pfx}_zero"
+            new_inits.extend(
+                [
+                    helper.make_tensor(pad_name, TensorProto.INT64, [6], [0, 0, pad_l, 0, 0, pad_r]),
+                    helper.make_tensor(zero_name, TensorProto.FLOAT, [], [0.0]),
+                ]
+            )
+            xp = f"{pfx}_xp"
+            new_nodes.append(helper.make_node("Pad", [node.input[0], pad_name, zero_name], [xp], name=f"{pfx}_pad"))
+        else:
+            xp = node.input[0]
+
+        ax2_name = f"{pfx}_ax2"
+        new_inits.append(helper.make_tensor(ax2_name, TensorProto.INT64, [1], [2]))
+        span = dil * (k - 1)
+        slice_outs: list[str] = []
+        for ki in range(k):
+            st = ki * dil
+            rem = span - st
+            if st == 0 and rem == 0:
+                slice_outs.append(xp)
+                continue
+            en = -rem if rem > 0 else _SLICE_END_INF
+            st_n = f"{pfx}_st_{ki}"
+            en_n = f"{pfx}_en_{ki}"
+            s_out = f"{pfx}_sl_{ki}"
+            new_inits.extend(
+                [
+                    helper.make_tensor(st_n, TensorProto.INT64, [1], [st]),
+                    helper.make_tensor(en_n, TensorProto.INT64, [1], [en]),
+                ]
+            )
+            new_nodes.append(helper.make_node("Slice", [xp, st_n, en_n, ax2_name], [s_out], name=f"{pfx}_sl_{ki}"))
+            slice_outs.append(s_out)
+
+        if len(slice_outs) == 1:
+            cat_out = slice_outs[0]
+        else:
+            cat_out = f"{pfx}_cat"
+            new_nodes.append(helper.make_node("Concat", slice_outs, [cat_out], axis=1, name=f"{pfx}_cat"))
+
+        w_mm = np.ascontiguousarray(w_arr.transpose(0, 2, 1).reshape(c_out, k * c_in), dtype=np.float32)
+        w_mm_name = f"{pfx}_W_mm"
+        new_inits.append(numpy_helper.from_array(w_mm, name=w_mm_name))
+
+        mm_out = f"{pfx}_mm" if b_name else node.output[0]
+        new_nodes.append(helper.make_node("MatMul", [w_mm_name, cat_out], [mm_out], name=f"{pfx}_mm"))
+        if b_name:
+            if b_name in init_map:
+                replaced_inits.add(b_name)
+                b_col = np.ascontiguousarray(
+                    numpy_helper.to_array(init_map[b_name]).astype(np.float32, copy=False).reshape(1, c_out, 1)
+                )
+                b_col_name = f"{pfx}_b_col"
+                new_inits.append(numpy_helper.from_array(b_col, name=b_col_name))
+                new_nodes.append(helper.make_node("Add", [mm_out, b_col_name], [node.output[0]], name=f"{pfx}_bias"))
+            else:
+                b_shp_name = f"{pfx}_bshp"
+                b_3d = f"{pfx}_b3d"
+                new_inits.append(helper.make_tensor(b_shp_name, TensorProto.INT64, [3], [1, c_out, 1]))
+                new_nodes.append(helper.make_node("Reshape", [b_name, b_shp_name], [b_3d], name=f"{pfx}_b_rshp"))
+                new_nodes.append(helper.make_node("Add", [mm_out, b_3d], [node.output[0]], name=f"{pfx}_bias"))
         count += 1
 
     dropped_inits = replaced_inits - used_elsewhere
@@ -2426,6 +2583,7 @@ def _build_boost_fused_file(
     rewrite_stft: bool = False,
     promote_conv_transpose_2d: bool = False,
     rewrite_rvc_enc_flow_im2col: bool = False,
+    rewrite_rvc_dec_im2col: bool = False,
     rewrite_rmvpe_im2col: bool = False,
     unroll_rmvpe_bigru: bool = False,
     boost_index: BoostIndexArtifact | None = None,
@@ -2446,7 +2604,7 @@ def _build_boost_fused_file(
     if promote_conv_transpose_2d:
         n_ct2d = rewrite_1d_conv_transpose_to_2d(rvc_model.graph)
         if n_ct2d > 0:
-            logger.info("Promoted %d RVC 1D ConvTranspose node(s) to 2D for OpenVINO.", n_ct2d)
+            logger.info("Promoted %d RVC 1D ConvTranspose node(s) to 2D.", n_ct2d)
 
     if rewrite_rvc_enc_flow_im2col:
         n_rvc_im2col = rewrite_rvc_enc_flow_conv1d_to_im2col_matmul(rvc_model.graph)
@@ -2454,6 +2612,14 @@ def _build_boost_fused_file(
             logger.info(
                 "Lowered %d RVC enc_p/flow 1D Conv node(s) to Im2Col+MatMul.",
                 n_rvc_im2col,
+            )
+
+    if rewrite_rvc_dec_im2col:
+        n_dec_im2col = rewrite_rvc_dec_resblock_conv1d_to_im2col_matmul(rvc_model.graph)
+        if n_dec_im2col > 0:
+            logger.info(
+                "Lowered %d RVC decoder stage-0 1D Conv node(s) to NCL Im2Col+MatMul.",
+                n_dec_im2col,
             )
 
     enc_frames = trim_plan.enc_frames
@@ -2657,7 +2823,7 @@ def _build_boost_fused_file(
                 n_astra_ct2d = rewrite_1d_conv_transpose_to_2d(pitch_model.graph)
                 if n_astra_ct2d > 0:
                     logger.info(
-                        "Promoted %d AstraF0 1D ConvTranspose node(s) to 2D for OpenVINO.",
+                        "Promoted %d AstraF0 1D ConvTranspose node(s) to 2D.",
                         n_astra_ct2d,
                     )
             if apply_webgpu_graph_patch:
@@ -3734,8 +3900,11 @@ def try_build_boost_fused_runner(
             or ((apply_ov or device.provider == "cpu") and pitch_estimator_type in ("fcpe", "astraf0"))
         )
     )
-    promote_conv_transpose_2d = ov_cpu or (apply_ov and is_f0 and pitch_estimator_type in ("rmvpe", "astraf0"))
+    promote_conv_transpose_2d = (
+        is_mlx or ov_cpu or (apply_ov and is_f0 and pitch_estimator_type in ("rmvpe", "astraf0"))
+    )
     rewrite_rvc_enc_flow_im2col = is_mlx
+    rewrite_rvc_dec_im2col = is_mlx and trim_plan.dec_frames <= _MLX_DEC_IM2COL_MAX_FRAMES
     rewrite_rmvpe_im2col = is_mlx and is_f0 and pitch_estimator_type == "rmvpe"
     unroll_bigru = is_webgpu and is_f0 and pitch_estimator_type == "rmvpe"
     apply_fp16 = apply_ov or device.provider in ("cuda", "tensorrt_rtx", "directml", "mlx", "webgpu")
@@ -3769,6 +3938,7 @@ def try_build_boost_fused_runner(
         "rewrite_stft": rewrite_stft,
         "promote_ct2d": promote_conv_transpose_2d,
         "rvc_enc_flow_im2col": rewrite_rvc_enc_flow_im2col,
+        "rvc_dec_im2col": rewrite_rvc_dec_im2col,
         "rmvpe_im2col": rewrite_rmvpe_im2col,
         "unroll_bigru": unroll_bigru,
         "fp16": apply_fp16,
@@ -3804,6 +3974,7 @@ def try_build_boost_fused_runner(
             rewrite_stft=rewrite_stft,
             promote_conv_transpose_2d=promote_conv_transpose_2d,
             rewrite_rvc_enc_flow_im2col=rewrite_rvc_enc_flow_im2col,
+            rewrite_rvc_dec_im2col=rewrite_rvc_dec_im2col,
             rewrite_rmvpe_im2col=rewrite_rmvpe_im2col,
             unroll_rmvpe_bigru=unroll_bigru,
             boost_index=boost_index,
@@ -3937,6 +4108,7 @@ __all__ = [
     "rewrite_1d_conv_transpose_to_2d",
     "rewrite_fcpe_splits_to_slices",
     "rewrite_rmvpe_intermediate_conv3x3_to_im2col_matmul",
+    "rewrite_rvc_dec_resblock_conv1d_to_im2col_matmul",
     "rewrite_rvc_enc_flow_conv1d_to_im2col_matmul",
     "rewrite_static_bigru_to_unrolled",
     "rewrite_stft_nodes_to_conv1d",

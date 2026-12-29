@@ -228,9 +228,20 @@ class DeviceConfig(BaseModel):
 
             model_payload, patch_type = prepare_tensorrt_rtx_model(model_payload, patch_type)
         elif target_device.provider == "mlx":
-            from .providers.mlx import prepare_mlx_model
+            if patch_type == "astraf0":
+                target_device = DeviceConfig(
+                    id=0,
+                    canonical_id="cpu",
+                    provider="cpu",
+                    device_index=0,
+                    device_type="CPU",
+                    name="CPU",
+                    adapter_ram=0,
+                )
+            else:
+                from .providers.mlx import prepare_mlx_model
 
-            model_payload = prepare_mlx_model(model_payload, patch_type)
+                model_payload = prepare_mlx_model(model_payload, patch_type)
 
         if target_device.provider == "cuda" and patch_type == "rvc_boost_fused":
             extra_resolve_kwargs["enable_cuda_graph"] = True

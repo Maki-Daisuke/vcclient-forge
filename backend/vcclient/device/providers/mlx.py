@@ -302,45 +302,6 @@ def _prepare_mlx_fcpe_payload(
     return cache_path
 
 
-def _prepare_mlx_astraf0_payload(
-    model_source: Path | str | bytes,
-    *,
-    cache_dir: Path,
-) -> Path | str | bytes:
-    from ..fp16_patch import FP16_PATCH_VERSION, convert_astraf0_to_selective_fp16
-    from ..rvc_boost import rewrite_stft_nodes_to_conv1d
-
-    if not isinstance(model_source, bytes) and not Path(model_source).is_file():
-        return model_source
-
-    digest = _payload_fingerprint(model_source, f"astraf0:{FP16_PATCH_VERSION}:{MLX_PATCH_VERSION}")
-    cache_path = cache_dir / f"astraf0_mlx_fp16_{digest}.onnx"
-    if cache_path.is_file() and cache_path.stat().st_size > 0:
-        try:
-            os.utime(cache_path, None)
-        except OSError:
-            pass
-        _evict_cache_glob_lru(cache_dir, "astraf0_mlx_fp16_*.onnx", cache_path, max_entries=1)
-        logger.info("Reusing cached MLX FP16 AstraF0 graph: %s", cache_path.name)
-        return cache_path
-
-    model = _load_onnx_model(model_source)
-    model, converted_nodes = convert_astraf0_to_selective_fp16(model)
-    rewritten_stft = rewrite_stft_nodes_to_conv1d(model.graph)
-    if converted_nodes == 0 and rewritten_stft == 0:
-        return model_source
-
-    _save_atomic_onnx(model, cache_path)
-    _evict_cache_glob_lru(cache_dir, "astraf0_mlx_fp16_*.onnx", cache_path, max_entries=1)
-    logger.info(
-        "Built and cached MLX FP16 AstraF0 graph: %s (fp16_nodes=%d, stft_rewritten=%d)",
-        cache_path.name,
-        converted_nodes,
-        rewritten_stft,
-    )
-    return cache_path
-
-
 def _prepare_mlx_rmvpe_payload(
     model_source: Path | str | bytes,
     *,
@@ -432,9 +393,6 @@ def prepare_mlx_model(
 
     if patch_type == "fcpe":
         return _prepare_mlx_fcpe_payload(model_payload, cache_dir=MlxCacheDir)
-
-    if patch_type == "astraf0":
-        return _prepare_mlx_astraf0_payload(model_payload, cache_dir=MlxCacheDir)
 
     if patch_type == "rmvpe":
         return _prepare_mlx_rmvpe_payload(model_payload, cache_dir=MlxCacheDir)

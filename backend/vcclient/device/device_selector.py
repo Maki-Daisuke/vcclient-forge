@@ -83,10 +83,22 @@ def _verify_device_sessions(pipeline: RVCPipeline, device: DeviceConfig) -> None
         "directml": "DmlExecutionProvider",
         "webgpu": "WebGpuExecutionProvider",
     }[device.provider]
+    pitch_session = (
+        getattr(getattr(pipeline, "pitch_estimator", None), "onnx_session", None)
+        if (
+            getattr(pipeline, "_boost_fused_runner", None) is None
+            and device.provider == "mlx"
+            and getattr(pipeline, "pitch_estimator_type", None) == "astraf0"
+        )
+        else None
+    )
     sessions = pipeline.get_onnx_sessions()
     for session in sessions:
         providers = session.get_providers()
-        if expected_provider not in providers:
+        if session is pitch_session:
+            if providers != ["CPUExecutionProvider"]:
+                raise RuntimeError(f"Expected CPUExecutionProvider, got {providers}")
+        elif expected_provider not in providers:
             raise RuntimeError(f"Expected {expected_provider}, got {providers}")
         session.disable_fallback()
 
