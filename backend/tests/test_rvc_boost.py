@@ -9,7 +9,7 @@ import numpy as np
 import onnx
 import onnxruntime as ort
 import pytest
-from onnx import TensorProto, helper
+from onnx import TensorProto, helper, numpy_helper
 
 from tests.conftest import MinimalRvcOnnxModels
 from tests.test_rvc_progressive_trim import _build_structured_rvc_onnx
@@ -3153,3 +3153,187 @@ def test_boost_fused_webgpu_graph_capture_end_to_end(
     runner.close()
     del prof_sess, pipe, runner
     gc.collect()
+
+
+def test_boost_fused_promotes_astraf0_1d_conv_transpose_to_2d_with_fp16(
+    synthetic_rvc_modules: MinimalRvcOnnxModels,
+    tmp_path: Path,
+) -> None:
+    """Verify `_build_boost_fused_file` rewrites AstraF0 STFT and promotes 1D grouped ConvTranspose to 2D FP16."""
+    from vcclient.device.rvc_trim_patch import calculate_rvc_trim_plan
+
+    rng = np.random.default_rng(13)
+    n_fft = 16
+    hop = 4
+    window = np.hanning(n_fft + 1)[:-1].astype(np.float32)
+    w_ct = rng.standard_normal((4, 1, 4), dtype=np.float32) * 0.1
+    b_ct = np.zeros((4,), dtype=np.float32)
+    w_mm = rng.standard_normal((4, 4), dtype=np.float32) * 0.1
+
+    astra_path = tmp_path / "astraf0_ct1d.onnx"
+    nodes = [
+        helper.make_node("STFT", ["waveform", "hop_t", "win_t", "nfft_t"], ["spec"], onesided=1, name="/mel/STFT"),
+        helper.make_node("Slice", ["spec", "s0", "s1", "ax3"], ["real_4d"], name="/mel/SliceRe"),
+        helper.make_node("Slice", ["real_4d", "f0", "f4", "ax2"], ["real_4"], name="/mel/SliceFreq"),
+        helper.make_node("Transpose", ["real_4"], ["real_t"], perm=[0, 2, 1, 3], name="/mel/Transpose"),
+        helper.make_node("Reshape", ["real_t", "sh_ct"], ["ct_in"], name="/network/Reshape"),
+        helper.make_node(
+            "ConvTranspose",
+            ["ct_in", "w_ct", "b_ct"],
+            ["ct_out"],
+            name="/network/up/ConvTranspose",
+            kernel_shape=[4],
+            strides=[4],
+            pads=[0, 0],
+            group=4,
+        ),
+        helper.make_node("Transpose", ["ct_out"], ["mm_in"], perm=[0, 2, 1], name="/network/Transpose"),
+        helper.make_node("MatMul", ["mm_in", "w_mm"], ["mm_out"], name="/network/out/MatMul"),
+        helper.make_node("ReduceMean", ["mm_out", "ax2"], ["f0_hz"], keepdims=0, name="/out/ReduceMean"),
+    ]
+    inits = [
+        numpy_helper.from_array(np.array(hop, dtype=np.int64), "hop_t"),
+        numpy_helper.from_array(window, "win_t"),
+        numpy_helper.from_array(np.array(n_fft, dtype=np.int64), "nfft_t"),
+        numpy_helper.from_array(np.array([0], dtype=np.int64), "s0"),
+        numpy_helper.from_array(np.array([1], dtype=np.int64), "s1"),
+        numpy_helper.from_array(np.array([3], dtype=np.int64), "ax3"),
+        numpy_helper.from_array(np.array([0], dtype=np.int64), "f0"),
+        numpy_helper.from_array(np.array([4], dtype=np.int64), "f4"),
+        numpy_helper.from_array(np.array([2], dtype=np.int64), "ax2"),
+        numpy_helper.from_array(np.array([1, 4, -1], dtype=np.int64), "sh_ct"),
+        numpy_helper.from_array(w_ct, "w_ct"),
+        numpy_helper.from_array(b_ct, "b_ct"),
+        numpy_helper.from_array(w_mm, "w_mm"),
+    ]
+    astra_model = helper.make_model(
+        helper.make_graph(
+            nodes,
+            "astraf0_ct1d",
+            [helper.make_tensor_value_info("waveform", TensorProto.FLOAT, [1, "samples"])],
+            [helper.make_tensor_value_info("f0_hz", TensorProto.FLOAT, [1, "frames"])],
+            initializer=inits,
+        ),
+        opset_imports=[helper.make_opsetid("", 18)],
+        ir_version=9,
+    )
+    onnx.checker.check_model(astra_model)
+    onnx.save(astra_model, str(astra_path))
+
+    out_path = tmp_path / "fused_astra_ov.onnx"
+    trim_plan = calculate_rvc_trim_plan(0.08, 0.31)
+    rvc_boost._build_boost_fused_file(
+        out_path,
+        embedder_path=synthetic_rvc_modules.embedder,
+        embedder_output_name="unit12",
+        emb_channels=768,
+        pitch_path=astra_path,
+        pitch_estimator_type="astraf0",
+        rvc_path=synthetic_rvc_modules.rvc_f0_768,
+        is_f0=True,
+        convert_size=7040,
+        hop_frames=8,
+        extra_frame_sec=0.31,
+        trim_plan=trim_plan,
+        formant_shift=0.0,
+        apply_openvino_patch=True,
+        apply_fp16_patch=True,
+        bake_p_len=True,
+        rewrite_stft=True,
+        promote_conv_transpose_2d=True,
+    )
+
+    fused = onnx.load(str(out_path))
+    onnx.checker.check_model(fused)
+    init_map = {t.name: t for t in fused.graph.initializer}
+    assert not any(n.op_type == "STFT" for n in fused.graph.node)
+    assert not any(n.op_type == "IsNaN" for n in fused.graph.node)
+    ct_nodes = [n for n in fused.graph.node if n.op_type == "ConvTranspose"]
+    assert ct_nodes
+    for ct_node in ct_nodes:
+        w_init = init_map[ct_node.input[1]]
+        assert len(w_init.dims) == 4, f"Expected 4D ConvTranspose weight for {ct_node.name}, got {w_init.dims}"
+    astra_ct = next(n for n in fused.graph.node if n.name == "f0_/network/up/ConvTranspose")
+    assert init_map[astra_ct.input[1]].data_type == TensorProto.FLOAT16
+
+
+def test_boost_f0_sanitizer_zeros_nonfinite_and_negative_after_where(
+    synthetic_rvc_modules: MinimalRvcOnnxModels,
+    tmp_path: Path,
+) -> None:
+    """Verify Boost F0 sanitization keeps finite positive Hz and zeros NaN/+Inf/-Inf/<=0 after `Where`."""
+    from vcclient.device import get_device_catalog
+    from vcclient.device.rvc_trim_patch import calculate_rvc_trim_plan
+
+    # 8-frame output matching convert_size=1280 -> padded to 1600 -> AveragePool produces 10 frames;
+    # keep convert_size=1600 (10 frames) and emit `[220, -5, nan, +inf, -inf, 0, 330, 110, 0, 440]` via Where.
+    convert_size = 1600
+    raw_vals = np.array([[220.0, -5.0, np.nan, np.inf, -np.inf, 0.0, 330.0, 110.0, 0.0, 440.0]], dtype=np.float32)
+    cond_vals = np.array([[True, True, True, True, True, False, True, True, False, True]], dtype=bool)
+    expected = np.array([[220.0, 0.0, 0.0, 0.0, 0.0, 0.0, 330.0, 110.0, 0.0, 440.0]], dtype=np.float32)
+
+    astra_path = tmp_path / "astraf0_where_edge.onnx"
+    nodes = [
+        helper.make_node("Unsqueeze", ["waveform", "ax1"], ["w3"]),
+        helper.make_node("AveragePool", ["w3"], ["pooled"], kernel_shape=[160], strides=[160]),
+        helper.make_node("Squeeze", ["pooled", "ax1"], ["mean"]),
+        helper.make_node("Add", ["mean", "raw_vals"], ["cand"]),
+        helper.make_node("Where", ["cond_vals", "cand", "zero_vec"], ["f0_hz"]),
+    ]
+    inits = [
+        numpy_helper.from_array(np.array([1], dtype=np.int64), "ax1"),
+        numpy_helper.from_array(raw_vals, "raw_vals"),
+        numpy_helper.from_array(cond_vals, "cond_vals"),
+        numpy_helper.from_array(np.zeros_like(raw_vals), "zero_vec"),
+    ]
+    astra_model = helper.make_model(
+        helper.make_graph(
+            nodes,
+            "astraf0_where_edge",
+            [helper.make_tensor_value_info("waveform", TensorProto.FLOAT, [1, "samples"])],
+            [helper.make_tensor_value_info("f0_hz", TensorProto.FLOAT, [1, "frames"])],
+            initializer=inits,
+        ),
+        opset_imports=[helper.make_opsetid("", 18)],
+        ir_version=9,
+    )
+    onnx.checker.check_model(astra_model)
+    onnx.save(astra_model, str(astra_path))
+
+    out_path = tmp_path / "fused_sanitize_edge.onnx"
+    trim_plan = calculate_rvc_trim_plan(0.08, 0.01)
+    up_frames, _ = rvc_boost._build_boost_fused_file(
+        out_path,
+        embedder_path=synthetic_rvc_modules.embedder,
+        embedder_output_name="unit12",
+        emb_channels=768,
+        pitch_path=astra_path,
+        pitch_estimator_type="astraf0",
+        rvc_path=synthetic_rvc_modules.rvc_f0_768,
+        is_f0=True,
+        convert_size=convert_size,
+        hop_frames=8,
+        extra_frame_sec=0.01,
+        trim_plan=trim_plan,
+        formant_shift=0.0,
+        apply_openvino_patch=False,
+        apply_fp16_patch=False,
+        bake_p_len=True,
+    )
+    fused = onnx.load(str(out_path))
+    assert not any(n.op_type == "IsNaN" for n in fused.graph.node)
+
+    feeds = {
+        "audio": np.zeros((1, convert_size), dtype=np.float32),
+        "prev_pitchf": np.zeros((1, up_frames), dtype=np.float32),
+        "pitch_scale": np.array([1.0], dtype=np.float32),
+    }
+    cpu_sess = ort.InferenceSession(str(out_path), providers=["CPUExecutionProvider"])
+    cpu_pf = cpu_sess.run(["next_pitchf"], feeds)[0]
+    np.testing.assert_allclose(cpu_pf[0, -10:], expected[0, -10:], atol=1e-5)
+
+    ov_cpu = next((d for d in get_device_catalog() if d.is_openvino_cpu()), None)
+    if ov_cpu is not None:
+        ov_sess, _, _ = ov_cpu.create_session(out_path, patch_type="rvc_boost_fused")
+        ov_pf = ov_sess.run(["next_pitchf"], feeds)[0]
+        np.testing.assert_allclose(ov_pf[0, -10:], expected[0, -10:], atol=1e-5)

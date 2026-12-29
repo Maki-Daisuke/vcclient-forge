@@ -14,6 +14,7 @@ from vcclient.device import (
 )
 from vcclient.device import device_manager as dm_module
 from vcclient.device.openvino_patch import (
+    patch_astraf0_model_for_openvino,
     patch_rmvpe_model_for_openvino,
     patch_rvc_model_for_openvino,
 )
@@ -555,3 +556,213 @@ def test_openvino_cpu_conv_per_channel_bias(monkeypatch):
     np.testing.assert_allclose(params["bias_scale"], params["weights_scale"] * (2 / 255))
     assert params["bias_quantized"].dtype == np.int32
     np.testing.assert_allclose(params["bias_quantized"] * params["bias_scale"], [0.5, -0.5], atol=1e-4)
+
+
+def test_patch_astraf0_model_for_openvino_promotes_1d_grouped_conv_transpose():
+    rng = np.random.default_rng(0)
+    x = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4, 8])
+    y = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4, 32])
+    w = helper.make_tensor("w", TensorProto.FLOAT, [4, 1, 4], rng.standard_normal((4, 1, 4), dtype=np.float32))
+    b = helper.make_tensor("b", TensorProto.FLOAT, [4], rng.standard_normal((4,), dtype=np.float32))
+    ct = helper.make_node(
+        "ConvTranspose",
+        ["x", "w", "b"],
+        ["y"],
+        name="/network/up/ConvTranspose",
+        kernel_shape=[4],
+        strides=[4],
+        pads=[0, 0],
+        group=4,
+    )
+    model = helper.make_model(
+        helper.make_graph([ct], "astra_ct", [x], [y], [w, b]),
+        opset_imports=[helper.make_opsetid("", 18)],
+        ir_version=9,
+    )
+    orig_bytes = model.SerializeToString()
+
+    patched_bytes = patch_astraf0_model_for_openvino(orig_bytes)
+    assert patched_bytes != orig_bytes
+    patched = onnx.load_model_from_string(patched_bytes)
+    onnx.checker.check_model(patched)
+    ct_node = next(n for n in patched.graph.node if n.op_type == "ConvTranspose")
+    init_map = {t.name: t for t in patched.graph.initializer}
+    assert len(init_map[ct_node.input[1]].dims) == 4
+    assert [n.op_type for n in patched.graph.node] == ["Unsqueeze", "ConvTranspose", "Squeeze"]
+
+    sample = rng.standard_normal((1, 4, 8), dtype=np.float32)
+    ref = ort.InferenceSession(orig_bytes, providers=["CPUExecutionProvider"]).run(None, {"x": sample})[0]
+    actual = ort.InferenceSession(patched_bytes, providers=["CPUExecutionProvider"]).run(None, {"x": sample})[0]
+    np.testing.assert_allclose(actual, ref, atol=1e-6)
+
+    # prepare_openvino_model routes astraf0 through the patch on GPU
+    prepare = dm_module.providers.openvino.prepare_openvino_model
+    gpu = DeviceConfig(id=1, canonical_id="openvino:gpu:0", provider="openvino", device_type="GPU")
+    assert prepare(gpu, orig_bytes, "astraf0")[1] == patched_bytes
+
+    # Model with no 1D ConvTranspose is returned unchanged
+    assert patch_astraf0_model_for_openvino(patched_bytes) == patched_bytes
+
+
+def test_openvino_cpu_prepare_module_astraf0_rewrites_folds_and_caches(tmp_path, monkeypatch):
+    from vcclient.device.providers import openvino_cpu as ov
+
+    monkeypatch.setattr(ov, "OpenVinoCacheDir", tmp_path)
+    rng = np.random.default_rng(7)
+    n_fft = 16
+    hop = 4
+    n_freq = n_fft // 2 + 1
+    window = np.hanning(n_fft + 1)[:-1].astype(np.float32)
+    w_ct = rng.standard_normal((4, 1, 4), dtype=np.float32)
+    b_ct = np.zeros((4,), dtype=np.float32)
+
+    nodes = [
+        helper.make_node("Shape", ["waveform"], ["w_shape"], name="/mel/Shape"),
+        helper.make_node("Gather", ["w_shape", "idx1"], ["w_len"], axis=0, name="/mel/Gather"),
+        helper.make_node("STFT", ["waveform", "hop_t", "win_t", "nfft_t"], ["spec"], onesided=1, name="/mel/STFT"),
+        helper.make_node("Slice", ["spec", "s0", "s1", "ax3"], ["real_4d"], name="/mel/Slice"),
+        helper.make_node("Reshape", ["real_4d", "sh_ct"], ["ct_in"], name="/network/Reshape"),
+        helper.make_node(
+            "ConvTranspose",
+            ["ct_in", "w_ct", "b_ct"],
+            ["ct_out"],
+            name="/network/up/ConvTranspose",
+            kernel_shape=[4],
+            strides=[4],
+            pads=[0, 0],
+            group=4,
+        ),
+        helper.make_node("ReduceMean", ["ct_out", "ax1"], ["f0_hz"], keepdims=0, name="/out/ReduceMean"),
+    ]
+    # Keep w_len reachable from output by adding a zero-scaled scalar? Simpler: check dynamic Shape fold on wave
+    # via STFT + ConvTranspose + ReduceMean, and also check Shape node count drops when samples is fixed.
+    inits = [
+        onnx.numpy_helper.from_array(np.array(1, dtype=np.int64), "idx1"),
+        onnx.numpy_helper.from_array(np.array(hop, dtype=np.int64), "hop_t"),
+        onnx.numpy_helper.from_array(window, "win_t"),
+        onnx.numpy_helper.from_array(np.array(n_fft, dtype=np.int64), "nfft_t"),
+        onnx.numpy_helper.from_array(np.array([0], dtype=np.int64), "s0"),
+        onnx.numpy_helper.from_array(np.array([1], dtype=np.int64), "s1"),
+        onnx.numpy_helper.from_array(np.array([3], dtype=np.int64), "ax3"),
+        onnx.numpy_helper.from_array(np.array([1, 4, -1], dtype=np.int64), "sh_ct"),
+        onnx.numpy_helper.from_array(w_ct, "w_ct"),
+        onnx.numpy_helper.from_array(b_ct, "b_ct"),
+        onnx.numpy_helper.from_array(np.array([1], dtype=np.int64), "ax1"),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        "astra_cpu_test",
+        [helper.make_tensor_value_info("waveform", TensorProto.FLOAT, [1, "samples"])],
+        [helper.make_tensor_value_info("f0_hz", TensorProto.FLOAT, [1, "frames"])],
+        initializer=inits,
+    )
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)], ir_version=9)
+    # Use a real shape-dependent node path: feed w_len into Add(0 * float(w_len)) so static fold eliminates Shape.
+    model.graph.node.extend(
+        [
+            helper.make_node("Cast", ["w_len"], ["w_len_f"], to=TensorProto.FLOAT, name="/mel/CastLen"),
+            helper.make_node("Mul", ["w_len_f", "zero_f"], ["w_zero"], name="/mel/MulZero"),
+            helper.make_node("Add", ["f0_hz_raw", "w_zero"], ["f0_hz"], name="/out/AddZero"),
+        ]
+    )
+    model.graph.initializer.append(onnx.numpy_helper.from_array(np.array(0.0, dtype=np.float32), "zero_f"))
+    rm_node = next(n for n in model.graph.node if n.op_type == "ReduceMean")
+    rm_node.output[0] = "f0_hz_raw"
+    # Ensure sh_ct is valid for [1, T, n_freq, 1] with T=157, n_freq=9 -> 157*9=1413 not div by 4; slice [0:4] on axis 2
+    model.graph.initializer.extend(
+        [
+            onnx.numpy_helper.from_array(np.array([0], dtype=np.int64), "s2_0"),
+            onnx.numpy_helper.from_array(np.array([4], dtype=np.int64), "s2_4"),
+            onnx.numpy_helper.from_array(np.array([2], dtype=np.int64), "ax2"),
+        ]
+    )
+    sl_node = next(n for n in model.graph.node if n.name == "/mel/Slice")
+    sl_node.output[0] = "real_4d_all"
+    idx_rs = next(i for i, n in enumerate(model.graph.node) if n.name == "/network/Reshape")
+    model.graph.node.insert(
+        idx_rs,
+        helper.make_node("Slice", ["real_4d_all", "s2_0", "s2_4", "ax2"], ["real_4d_4"], name="/mel/SliceFreq"),
+    )
+    model.graph.node[idx_rs + 1].input[0] = "real_4d_4"
+    # Transpose [1, T, 4, 1] -> [1, 4, T, 1] before Reshape [1, 4, -1]
+    model.graph.node.insert(
+        idx_rs + 1,
+        helper.make_node("Transpose", ["real_4d_4"], ["real_4d_t"], perm=[0, 2, 1, 3], name="/mel/Transpose"),
+    )
+    model.graph.node[idx_rs + 2].input[0] = "real_4d_t"
+
+    src = tmp_path / "astraf0.onnx"
+    onnx.checker.check_model(model)
+    onnx.save(model, src)
+
+    samples = 640
+    assert n_freq == 9
+    cached = ov.prepare_module(src, "astraf0", samples=samples)
+    cached_model = onnx.load(cached)
+    onnx.checker.check_model(cached_model)
+    assert not any(n.op_type == "STFT" for n in cached_model.graph.node)
+    assert not any(n.op_type == "Shape" for n in cached_model.graph.node)
+    ct_node = next(n for n in cached_model.graph.node if n.op_type == "ConvTranspose")
+    init_map = {t.name: t for t in cached_model.graph.initializer}
+    assert len(init_map[ct_node.input[1]].dims) == 4
+    assert not any(n.op_type == "QuantizeLinear" for n in cached_model.graph.node)
+
+    # Cache hit skips rebuild
+    monkeypatch.setattr(ov, "rewrite_stft_nodes_to_conv1d", lambda *_: pytest.fail("unexpected rebuild"))
+    assert ov.prepare_module(src, "astraf0", samples=samples) == cached
+
+    # Output parity against original ONNX
+    wav = rng.standard_normal((1, samples), dtype=np.float32) * 0.1
+    ref = ort.InferenceSession(str(src), providers=["CPUExecutionProvider"]).run(None, {"waveform": wav})[0]
+    actual = ort.InferenceSession(str(cached), providers=["CPUExecutionProvider"]).run(None, {"waveform": wav})[0]
+    np.testing.assert_allclose(actual, ref, atol=1e-5)
+
+
+def test_openvino_patches_apply_to_exporter_optimized_astraf0(tmp_path, monkeypatch):
+    import importlib.util
+    from pathlib import Path
+
+    import torch
+
+    from vcclient.device.providers import openvino_cpu as ov
+
+    monkeypatch.setattr(ov, "OpenVinoCacheDir", tmp_path / "ov_cache")
+
+    script_path = Path(__file__).resolve().parents[2] / "scripts" / "export_astraf0.py"
+    spec = importlib.util.spec_from_file_location("export_astraf0", script_path)
+    assert spec is not None and spec.loader is not None
+    exporter = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(exporter)
+
+    torch.manual_seed(7)
+    pt_model = exporter.build_astraf0_export_model(None)
+    with torch.no_grad():
+        pt_model.network.output.bias.fill_(1.0)
+    out_path = exporter.export_astraf0_state_dict_to_onnx(pt_model.network.state_dict(), tmp_path / "astraf0_opt.onnx")
+
+    orig_bytes = out_path.read_bytes()
+    samples = 1920
+    wav = np.random.default_rng(3).standard_normal((1, samples), dtype=np.float32) * 0.2
+    ref = ort.InferenceSession(str(out_path), providers=["CPUExecutionProvider"]).run(None, {"waveform": wav})[0]
+
+    # GPU Standard patch promotes /network/up/ConvTranspose to 4D weights
+    patched_bytes = patch_astraf0_model_for_openvino(out_path)
+    assert patched_bytes != orig_bytes
+    patched_model = onnx.load_model_from_string(patched_bytes)
+    init_gpu = {t.name: t for t in patched_model.graph.initializer}
+    ct_gpu = next(n for n in patched_model.graph.node if n.name == "/network/up/ConvTranspose")
+    assert len(init_gpu[ct_gpu.input[1]].dims) == 4
+    actual_gpu = ort.InferenceSession(patched_bytes, providers=["CPUExecutionProvider"]).run(None, {"waveform": wav})[0]
+    np.testing.assert_allclose(actual_gpu, ref, atol=1e-4)
+
+    # OpenVINO CPU prep rewrites STFT to Conv1D, promotes ConvTranspose to 4D, and folds Shape ops
+    cpu_path = ov.prepare_module(out_path, "astraf0", samples=samples)
+    cpu_model = onnx.load(str(cpu_path))
+    onnx.checker.check_model(cpu_model)
+    assert not any(n.op_type == "STFT" for n in cpu_model.graph.node)
+    assert not any(n.op_type == "Shape" for n in cpu_model.graph.node)
+    init_cpu = {t.name: t for t in cpu_model.graph.initializer}
+    ct_cpu = next(n for n in cpu_model.graph.node if n.op_type == "ConvTranspose")
+    assert len(init_cpu[ct_cpu.input[1]].dims) == 4
+    actual_cpu = ort.InferenceSession(str(cpu_path), providers=["CPUExecutionProvider"]).run(None, {"waveform": wav})[0]
+    np.testing.assert_allclose(actual_cpu, ref, rtol=1e-5, atol=1e-4)

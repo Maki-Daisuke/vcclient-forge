@@ -44,6 +44,7 @@ from .fp16_patch import (
     resolve_or_build_trt_rtx_embedder_payload,
 )
 from .openvino_patch import (
+    patch_astraf0_model_for_openvino,
     patch_rmvpe_model_for_openvino,
     patch_rvc_model_for_openvino,
 )
@@ -107,6 +108,7 @@ __all__ = [
     "is_tensorrt_rtx_available",
     "is_webgpu_available",
     "measure_recommended_chunk_sec_for_device",
+    "patch_astraf0_model_for_openvino",
     "patch_rmvpe_model_for_openvino",
     "patch_rmvpe_model_for_tensorrt_rtx",
     "patch_rvc_model_for_openvino",

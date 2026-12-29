@@ -291,6 +291,10 @@ def prepare_openvino_model(
         from ..openvino_patch import patch_rvc_model_for_openvino
 
         model_payload = patch_rvc_model_for_openvino(model_payload)
+    elif patch_type == "astraf0":
+        from ..openvino_patch import patch_astraf0_model_for_openvino
+
+        model_payload = patch_astraf0_model_for_openvino(model_payload)
     elif patch_type == "rmvpe" and target_device.device_type == "NPU":
         # The GPU Clip fix was verified on OpenVINO 2026.5.1. Keep the NPU path unchanged.
         from ..openvino_patch import patch_rmvpe_model_for_openvino

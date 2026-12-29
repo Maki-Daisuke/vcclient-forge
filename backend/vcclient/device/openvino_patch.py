@@ -193,3 +193,28 @@ def patch_rmvpe_model_for_openvino(model_source: Path | str | bytes) -> bytes:
     onnx.checker.check_model(m)
     logger.info("Successfully applied OpenVINO Clip fix patch (%s node(s)) to %s", patched_count, model_name)
     return m.SerializeToString()
+
+
+def patch_astraf0_model_for_openvino(model_source: Path | str | bytes) -> bytes:
+    """In-memory ONNX patch: promote AstraF0 1D grouped ConvTranspose to 2D for OpenVINO."""
+    from .rvc_boost import rewrite_1d_conv_transpose_to_2d
+
+    if isinstance(model_source, bytes):
+        m = onnx.load_model_from_string(model_source)
+        model_name = "in-memory-model"
+    else:
+        path = Path(model_source)
+        model_name = path.name
+        m = onnx.load(str(path), load_external_data=False)
+
+    rewritten = rewrite_1d_conv_transpose_to_2d(m.graph)
+    if rewritten == 0:
+        logger.debug("No 1D ConvTranspose nodes found in %s; skipping 2D patch.", model_name)
+        if isinstance(model_source, bytes):
+            return model_source
+        with open(model_source, "rb") as f:
+            return f.read()
+
+    onnx.checker.check_model(m)
+    logger.info("Promoted %d AstraF0 1D ConvTranspose node(s) to 2D for OpenVINO (%s)", rewritten, model_name)
+    return m.SerializeToString()

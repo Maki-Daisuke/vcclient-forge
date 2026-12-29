@@ -69,7 +69,7 @@ from .tensorrt_rtx_patch import _convert_rmvpe_resunet_to_fp16
 
 BoostOnnxCacheDir = Path(tempfile.gettempdir()) / "vcclient" / "boost_onnx_cache"
 BOOST_CACHE_MAX_ENTRIES = 2
-BOOST_RECIPE_VERSION = "v17"
+BOOST_RECIPE_VERSION = "v18"
 
 _RMVPE_HOP_SAMPLES = 160
 _RMVPE_BLOCK_FRAMES = 32
@@ -637,6 +637,40 @@ def _append_f0_formant_warp_nodes(
             helper.make_node("Mul", [ph, f"{prefix}_frac"], [wh], name=f"{prefix}_mul_high"),
             helper.make_node("Add", [wl, wh], [lerp], name=f"{prefix}_lerp"),
             helper.make_node("Where", [both_v, lerp, near], [output_name], name=f"{prefix}_select"),
+        ]
+    )
+
+
+def _append_sanitize_f0_hz_nodes(
+    nodes: list[onnx.NodeProto],
+    inits: list[onnx.TensorProto],
+    *,
+    raw_f0_name: str,
+    output_name: str,
+    prefix: str,
+) -> None:
+    """Clamp non-finite (`NaN`, `+/-Inf`) and non-positive F0 Hz values to `0.0` without `IsNaN`.
+
+    Avoids an OpenVINO CPU (`2026.5.1`) bug where `Where -> IsNaN -> Where` zeroes out all frames.
+    """
+    flt_max = float(np.finfo(np.float32).max)
+    inits.extend(
+        [
+            helper.make_tensor(f"{prefix}_zero", TensorProto.FLOAT, [1], [0.0]),
+            helper.make_tensor(f"{prefix}_fmax", TensorProto.FLOAT, [1], [flt_max]),
+        ]
+    )
+    nodes.extend(
+        [
+            helper.make_node("Greater", [raw_f0_name, f"{prefix}_zero"], [f"{prefix}_gt0"], name=f"{prefix}_gt0"),
+            helper.make_node("Greater", [f"{prefix}_fmax", raw_f0_name], [f"{prefix}_fin"], name=f"{prefix}_fin"),
+            helper.make_node("And", [f"{prefix}_gt0", f"{prefix}_fin"], [f"{prefix}_ok"], name=f"{prefix}_ok"),
+            helper.make_node(
+                "Where",
+                [f"{prefix}_ok", raw_f0_name, f"{prefix}_zero"],
+                [output_name],
+                name=f"{prefix}_sanitize",
+            ),
         ]
     )
 
@@ -1803,7 +1837,7 @@ def rewrite_static_bigru_to_unrolled(
     return rewritten
 
 
-def _optimize_static_onnx_basic(
+def optimize_static_onnx_basic(
     model: onnx.ModelProto,
     static_inputs: list[onnx.ValueInfoProto],
     extra_inits: list[onnx.TensorProto] | None = None,
@@ -2168,7 +2202,7 @@ def _build_boost_fused_file(
             helper.make_tensor("p_len", TensorProto.INT64, [1], [enc_frames]),
             helper.make_tensor("sid", TensorProto.INT64, [1], [0]),
         ]
-        rvc_model = _optimize_static_onnx_basic(rvc_model, rvc_static_inputs, rvc_baked_inits)
+        rvc_model = optimize_static_onnx_basic(rvc_model, rvc_static_inputs, rvc_baked_inits)
         rvc_init_names = {init.name for init in rvc_model.graph.initializer}
         rvc_prebaked_ids = "p_len" in rvc_init_names and "sid" in rvc_init_names
 
@@ -2193,7 +2227,7 @@ def _build_boost_fused_file(
     prune_dead_nodes(emb_model.graph)
     if apply_webgpu_graph_patch:
         emb_in_name = emb_model.graph.input[0].name
-        emb_model = _optimize_static_onnx_basic(
+        emb_model = optimize_static_onnx_basic(
             emb_model,
             [helper.make_tensor_value_info(emb_in_name, TensorProto.FLOAT, [1, convert_size])],
         )
@@ -2331,7 +2365,7 @@ def _build_boost_fused_file(
                     if rewritten_stft > 0:
                         logger.info("Rewrote %d FCPE STFT node(s) to Conv1D DFT.", rewritten_stft)
                 fcpe_in_orig = orig_pitch_in_names[0]
-                pitch_model = _optimize_static_onnx_basic(
+                pitch_model = optimize_static_onnx_basic(
                     pitch_model,
                     [helper.make_tensor_value_info(fcpe_in_orig, TensorProto.FLOAT, [1, f0_in_samples, 1])],
                 )
@@ -2340,6 +2374,13 @@ def _build_boost_fused_file(
                 if n_fcpe_fp16 > 0:
                     logger.info("Converted %d FCPE Conformer fused node(s) to selective FP16.", n_fcpe_fp16)
         elif pitch_estimator_type == "astraf0":
+            if promote_conv_transpose_2d:
+                n_astra_ct2d = rewrite_1d_conv_transpose_to_2d(pitch_model.graph)
+                if n_astra_ct2d > 0:
+                    logger.info(
+                        "Promoted %d AstraF0 1D ConvTranspose node(s) to 2D for OpenVINO.",
+                        n_astra_ct2d,
+                    )
             if apply_webgpu_graph_patch:
                 if effective_rewrite_stft:
                     rewritten_stft = rewrite_stft_nodes_to_conv1d(pitch_model.graph)
@@ -2347,7 +2388,7 @@ def _build_boost_fused_file(
                     if rewritten_stft > 0:
                         logger.info("Rewrote %d AstraF0 STFT node(s) to Conv1D DFT.", rewritten_stft)
                 astraf0_in_orig = orig_pitch_in_names[0]
-                pitch_model = _optimize_static_onnx_basic(
+                pitch_model = optimize_static_onnx_basic(
                     pitch_model,
                     [helper.make_tensor_value_info(astraf0_in_orig, TensorProto.FLOAT, [1, f0_in_samples])],
                 )
@@ -2368,7 +2409,7 @@ def _build_boost_fused_file(
                 if "threshold" in orig_pitch_in_names
                 else None
             )
-            pitch_model = _optimize_static_onnx_basic(
+            pitch_model = optimize_static_onnx_basic(
                 pitch_model,
                 [helper.make_tensor_value_info(rmv_wave_orig, TensorProto.FLOAT, [1, f0_in_samples])],
                 rmv_extra,
@@ -2481,28 +2522,12 @@ def _build_boost_fused_file(
                 nodes.append(helper.make_node("Identity", ["audio"], [astra_in_name], name="__f0_astra_in"))
             nodes.extend(pitch_model.graph.node)
             astra_raw_pref = "f0_" + f0_out_name_orig
-            inits.extend(
-                [
-                    helper.make_tensor("__f0_zero_s", TensorProto.FLOAT, [], [0.0]),
-                    helper.make_tensor("__f0_inf_s", TensorProto.FLOAT, [], [float("inf")]),
-                ]
-            )
-            nodes.extend(
-                [
-                    helper.make_node("IsNaN", [astra_raw_pref], ["__f0_isnan"], name="__f0_astra_isnan"),
-                    helper.make_node(
-                        "Clip",
-                        [astra_raw_pref, "__f0_zero_s", "__f0_inf_s"],
-                        ["__f0_clipped"],
-                        name="__f0_astra_clip",
-                    ),
-                    helper.make_node(
-                        "Where",
-                        ["__f0_isnan", "__f0_zero_s", "__f0_clipped"],
-                        ["__f0_astra_sanitized"],
-                        name="__f0_astra_sanitize",
-                    ),
-                ]
+            _append_sanitize_f0_hz_nodes(
+                nodes,
+                inits,
+                raw_f0_name=astra_raw_pref,
+                output_name="__f0_astra_sanitized",
+                prefix="__f0_astra",
             )
             raw_f0_pref = "__f0_astra_sanitized"
         else:
@@ -2535,28 +2560,12 @@ def _build_boost_fused_file(
                 )
             nodes.extend(pitch_model.graph.node)
             fcpe_raw_pref = "f0_" + f0_out_name_orig
-            inits.extend(
-                [
-                    helper.make_tensor("__f0_zero_s", TensorProto.FLOAT, [], [0.0]),
-                    helper.make_tensor("__f0_inf_s", TensorProto.FLOAT, [], [float("inf")]),
-                ]
-            )
-            nodes.extend(
-                [
-                    helper.make_node("IsNaN", [fcpe_raw_pref], ["__f0_isnan"], name="__f0_fcpe_isnan"),
-                    helper.make_node(
-                        "Clip",
-                        [fcpe_raw_pref, "__f0_zero_s", "__f0_inf_s"],
-                        ["__f0_clipped"],
-                        name="__f0_fcpe_clip",
-                    ),
-                    helper.make_node(
-                        "Where",
-                        ["__f0_isnan", "__f0_zero_s", "__f0_clipped"],
-                        ["__f0_fcpe_sanitized"],
-                        name="__f0_fcpe_sanitize",
-                    ),
-                ]
+            _append_sanitize_f0_hz_nodes(
+                nodes,
+                inits,
+                raw_f0_name=fcpe_raw_pref,
+                output_name="__f0_fcpe_sanitized",
+                prefix="__f0_fcpe",
             )
             raw_f0_pref = "__f0_fcpe_sanitized"
 
@@ -3640,6 +3649,7 @@ __all__ = [
     "compute_rmvpe_window_spec",
     "fold_fcpe_squeeze_if",
     "is_standard_boostable_rvc_graph",
+    "optimize_static_onnx_basic",
     "prefix_graph",
     "prune_dead_nodes",
     "resolve_or_build_cached_onnx",
