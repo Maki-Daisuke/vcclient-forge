@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -7,6 +8,7 @@ import onnx
 import pytest
 from onnx import TensorProto, helper
 
+from tests.conftest import SyntheticAstraF0ExportSuite
 from vcclient.voice_changer.data_types.slot_manager_data_types import RVCSlotInfo
 from vcclient.voice_changer.voice_change_manager.pitch_estimator.onnxastraf0_pitch_estimator import (
     AstraF0OnnxPitchEstimator,
@@ -128,38 +130,23 @@ def test_fcpe_onnx_estimation_handles_short_audio_and_440hz() -> None:
             assert 430.0 < float(np.median(valid_f0)) < 450.0
 
 
-def test_astraf0_exporter_matches_pytorch_on_synthetic_weights(tmp_path: Path) -> None:
+def test_astraf0_exporter_matches_pytorch_on_synthetic_weights(
+    synthetic_astraf0_export_suite: SyntheticAstraF0ExportSuite,
+) -> None:
     """Verify synthetic AstraF0 ONNX export matches PyTorch output across 4-multiple and non-4-multiple lengths."""
-    import importlib.util
-
     import onnxruntime as ort
-    import torch
 
-    script_path = Path(__file__).resolve().parents[2] / "scripts" / "export_astraf0.py"
-    spec = importlib.util.spec_from_file_location("export_astraf0", script_path)
-    assert spec is not None and spec.loader is not None
-    exporter = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(exporter)
+    assert "torch" not in sys.modules
+    sess = ort.InferenceSession(str(synthetic_astraf0_export_suite.onnx_path), providers=["CPUExecutionProvider"])
 
-    torch.manual_seed(42)
-    pt_model = exporter.build_astraf0_export_model(None)
-    # Raise output bias slightly so frames exceed the voicing threshold and exercise frequency decoding.
-    with torch.no_grad():
-        pt_model.network.output.bias.fill_(1.0)
-    state_dict = pt_model.network.state_dict()
-
-    out_path = exporter.export_astraf0_state_dict_to_onnx(state_dict, tmp_path / "astraf0_synth.onnx")
-    sess = ort.InferenceSession(str(out_path), providers=["CPUExecutionProvider"])
-
-    rng = np.random.default_rng(7)
-    for samples in (1600, 1920, 2080, 4000):
-        wave = rng.standard_normal((1, samples)).astype(np.float32) * 0.2
-        with torch.inference_mode():
-            expected = pt_model(torch.from_numpy(wave)).numpy()
-        actual = sess.run(["f0_hz"], {"waveform": wave})[0]
-        assert actual.shape == expected.shape
-        np.testing.assert_array_equal(actual > 0, expected > 0)
-        np.testing.assert_allclose(actual, expected, rtol=1e-4, atol=5e-2)
+    with np.load(synthetic_astraf0_export_suite.cases_npz) as cases:
+        for samples in synthetic_astraf0_export_suite.sample_lengths:
+            wave = cases[f"wave_{samples}"]
+            expected = cases[f"expected_{samples}"]
+            actual = sess.run(["f0_hz"], {"waveform": wave})[0]
+            assert actual.shape == expected.shape
+            np.testing.assert_array_equal(actual > 0, expected > 0)
+            np.testing.assert_allclose(actual, expected, rtol=1e-4, atol=5e-2)
 
 
 def test_astraf0_onnx_estimation_handles_short_audio_and_440hz() -> None:

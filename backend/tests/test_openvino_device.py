@@ -1,3 +1,4 @@
+import sys
 from dataclasses import dataclass
 from typing import Any
 
@@ -7,6 +8,7 @@ import onnxruntime as ort
 import pytest
 from onnx import TensorProto, helper
 
+from tests.conftest import SyntheticAstraF0ExportSuite
 from vcclient.device import (
     DeviceConfig,
     find_openvino_ep_device,
@@ -718,28 +720,17 @@ def test_openvino_cpu_prepare_module_astraf0_rewrites_folds_and_caches(tmp_path,
     np.testing.assert_allclose(actual, ref, atol=1e-5)
 
 
-def test_openvino_patches_apply_to_exporter_optimized_astraf0(tmp_path, monkeypatch):
-    import importlib.util
-    from pathlib import Path
-
-    import torch
-
+def test_openvino_patches_apply_to_exporter_optimized_astraf0(
+    tmp_path,
+    monkeypatch,
+    synthetic_astraf0_export_suite: SyntheticAstraF0ExportSuite,
+):
     from vcclient.device.providers import openvino_cpu as ov
 
+    assert "torch" not in sys.modules
     monkeypatch.setattr(ov, "OpenVinoCacheDir", tmp_path / "ov_cache")
 
-    script_path = Path(__file__).resolve().parents[2] / "scripts" / "export_astraf0.py"
-    spec = importlib.util.spec_from_file_location("export_astraf0", script_path)
-    assert spec is not None and spec.loader is not None
-    exporter = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(exporter)
-
-    torch.manual_seed(7)
-    pt_model = exporter.build_astraf0_export_model(None)
-    with torch.no_grad():
-        pt_model.network.output.bias.fill_(1.0)
-    out_path = exporter.export_astraf0_state_dict_to_onnx(pt_model.network.state_dict(), tmp_path / "astraf0_opt.onnx")
-
+    out_path = synthetic_astraf0_export_suite.onnx_path
     orig_bytes = out_path.read_bytes()
     samples = 1920
     wav = np.random.default_rng(3).standard_normal((1, samples), dtype=np.float32) * 0.2
