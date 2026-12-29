@@ -57,10 +57,14 @@ jobs:
           path: |
             modules
             model_dir
-          key: rvc-e2e-assets-v2-${{ hashFiles('backend/vcclient/voice_changer/module_manager/module_manager.py', 'frontend/src/lib/sample-models.json') }}
+            backend/vcclient/assets
+          key: rvc-e2e-assets-v2-${{ hashFiles('backend/vcclient/voice_changer/module_manager/module_manager.py', 'frontend/src/lib/sample-models.json', 'scripts/export_astraf0.py') }}
           restore-keys: |
             rvc-e2e-assets-v2-
           enableCrossOsArchive: true
+
+      - name: Build AstraF0 ONNX asset
+        run: uv run --project backend --no-sync python scripts/export_astraf0.py --output backend/vcclient/assets/astraf0.onnx
 
       - name: Set up Go
         uses: actions/setup-go@v7
@@ -127,6 +131,9 @@ jobs:
 
       - name: Install dependencies (NVIDIA + Dev)
         run: uv sync --project backend --extra nvidia --extra dev --python 3.14
+
+      - name: Build AstraF0 ONNX asset
+        run: uv run --project backend --no-sync python scripts/export_astraf0.py --output backend/vcclient/assets/astraf0.onnx
 
       - name: Run test suite (mypy & pytest with CUDA)
         run: npm run test:backend

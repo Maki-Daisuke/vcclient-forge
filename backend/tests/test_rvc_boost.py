@@ -105,23 +105,27 @@ def _make_dummy_index(path: Path, dim: int) -> Path:
         (True, 768, "rmvpe", 0.08, 0.40, 0.0),
         (True, 256, "rmvpe", 0.08, 0.40, 0.0),
         (True, 768, "fcpe", 0.08, 0.40, 0.0),
+        (True, 768, "astraf0", 0.08, 0.40, 0.0),
         (True, 768, "rmvpe", 0.08, 0.40, 1.5),
         (True, 768, "rmvpe", 0.08, 0.40, -1.2),
         (False, 768, "rmvpe", 0.08, 0.40, 0.0),
         (False, 256, "rmvpe", 0.08, 0.40, 0.0),
         (True, 768, "rmvpe", 0.05, 0.01, 0.0),
         (True, 768, "fcpe", 0.05, 0.01, 0.0),
+        (True, 768, "astraf0", 0.05, 0.01, 0.0),
     ],
     ids=[
         "f0_768_rmvpe",
         "f0_256_rmvpe",
         "f0_768_fcpe",
+        "f0_768_astraf0",
         "f0_768_rmvpe_fs_pos",
         "f0_768_rmvpe_fs_neg",
         "nof0_768",
         "nof0_256",
         "f0_768_rmvpe_short_pad",
         "f0_768_fcpe_short_pad",
+        "f0_768_astraf0_short_pad",
     ],
 )
 def test_boost_fused_matches_standard_pipeline_without_index(
@@ -146,6 +150,31 @@ def test_boost_fused_matches_standard_pipeline_without_index(
         ]
         monkeypatch.setattr(mm_mod, "REGISTERED_MODULES", patched_modules)
         monkeypatch.setattr(mm_mod, "_status_initialized", False)
+    elif pitch_estimator == "astraf0":
+        from vcclient.voice_changer.module_manager import module_manager as mm_mod
+
+        astra_path = tmp_path / "astraf0_synth.onnx"
+        w_in = helper.make_tensor_value_info("waveform", TensorProto.FLOAT, [1, "samples"])
+        f0_out = helper.make_tensor_value_info("f0_hz", TensorProto.FLOAT, [1, "frames"])
+        ax1 = helper.make_tensor("ax1", TensorProto.INT64, [1], [1])
+        base_f0 = helper.make_tensor("base_f0", TensorProto.FLOAT, [1], [220.0])
+        pad_spec = helper.make_tensor("pad_spec", TensorProto.INT64, [4], [0, 0, 80, 80])
+        zero = helper.make_tensor("zero", TensorProto.FLOAT, [1], [0.0])
+        astra_graph = helper.make_graph(
+            [
+                helper.make_node("Pad", ["waveform", "pad_spec", "zero"], ["padded"]),
+                helper.make_node("Unsqueeze", ["padded", "ax1"], ["w3"]),
+                helper.make_node("AveragePool", ["w3"], ["pooled"], kernel_shape=[160], strides=[160]),
+                helper.make_node("Squeeze", ["pooled", "ax1"], ["mean"]),
+                helper.make_node("Add", ["mean", "base_f0"], ["f0_hz"]),
+            ],
+            "astraf0_synth",
+            [w_in],
+            [f0_out],
+            initializer=[ax1, base_f0, pad_spec, zero],
+        )
+        onnx.save(helper.make_model(astra_graph, ir_version=9, opset_imports=[helper.make_opsetid("", 18)]), astra_path)
+        monkeypatch.setattr(mm_mod, "get_bundled_astraf0_filepath", lambda: astra_path)
 
     model_path = _build_structured_rvc_for_boost(
         tmp_path / f"rvc_{'f0' if is_f0 else 'nof0'}_{emb_channels}.onnx",

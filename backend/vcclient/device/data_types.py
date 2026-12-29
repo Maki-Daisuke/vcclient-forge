@@ -237,7 +237,7 @@ class DeviceConfig(BaseModel):
 
         # 2. Resolve provider options and configure session options
         providers_list, provider_options = target_device._resolve_provider(**extra_resolve_kwargs)
-        if patch_type in ("embedder", "fcpe") and (
+        if patch_type in ("embedder", "fcpe", "astraf0") and (
             target_device.provider == "cpu" or providers_list == ["CPUExecutionProvider"]
         ):
             from .providers.cpu import prepare_cpu_model

@@ -38,6 +38,12 @@ class PitchEstimatorManager:
             path = get_module_filepath("fcpe.onnx")
             return FCPEOnnxPitchEstimator("fcpe", path, target)
 
+        if pitch_estimator_type == "astraf0":
+            from .onnxastraf0_pitch_estimator import AstraF0OnnxPitchEstimator
+
+            path = get_module_filepath("astraf0.onnx")
+            return AstraF0OnnxPitchEstimator("astraf0", path, target)
+
         if pitch_estimator_type != "rmvpe":
             logger.warning(
                 "Pitch estimator '%s' is unimplemented or deprecated. Falling back to 'rmvpe'.", pitch_estimator_type

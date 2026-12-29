@@ -307,6 +307,22 @@ def convert_fcpe_to_selective_fp16(model: onnx.ModelProto) -> tuple[onnx.ModelPr
     )
 
 
+def convert_astraf0_to_selective_fp16(model: onnx.ModelProto) -> tuple[onnx.ModelProto, int]:
+    """Convert AstraF0 `PitchNetwork` backbone nodes to FP16 while keeping Mel STFT and pitch decode FP32."""
+    backbone_prefixes = ("/network/",)
+    has_backbone_compute = any(
+        n.op_type in ("Conv", "ConvTranspose", "MatMul") and (n.name or "").startswith(backbone_prefixes)
+        for n in model.graph.node
+    )
+    if not has_backbone_compute:
+        return model, 0
+    return convert_graph_selective_fp16(
+        model,
+        fp32_op_types=RVC_FP32_OPS,
+        include_prefixes=backbone_prefixes,
+    )
+
+
 def convert_rvc_to_selective_fp16(
     model: onnx.ModelProto,
     *,
@@ -411,6 +427,7 @@ def resolve_or_build_trt_rtx_embedder_payload(
 __all__ = [
     "FP16_PATCH_VERSION",
     "RVC_FP32_OPS",
+    "convert_astraf0_to_selective_fp16",
     "convert_embedder_to_selective_fp16",
     "convert_fcpe_to_selective_fp16",
     "convert_graph_selective_fp16",

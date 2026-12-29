@@ -57,6 +57,7 @@ from .boost_index import (
 )
 from .data_types import DeviceConfig
 from .fp16_patch import (
+    convert_astraf0_to_selective_fp16,
     convert_embedder_to_selective_fp16,
     convert_fcpe_to_selective_fp16,
     convert_rvc_to_selective_fp16,
@@ -68,13 +69,14 @@ from .tensorrt_rtx_patch import _convert_rmvpe_resunet_to_fp16
 
 BoostOnnxCacheDir = Path(tempfile.gettempdir()) / "vcclient" / "boost_onnx_cache"
 BOOST_CACHE_MAX_ENTRIES = 2
-BOOST_RECIPE_VERSION = "v16"
+BOOST_RECIPE_VERSION = "v17"
 
 _RMVPE_HOP_SAMPLES = 160
 _RMVPE_BLOCK_FRAMES = 32
 _RMVPE_BLOCK_SAMPLES = _RMVPE_HOP_SAMPLES * _RMVPE_BLOCK_FRAMES
 _RMVPE_THRESHOLD_VALUE = 0.3
 _FCPE_MIN_SAMPLES = 3200
+_ASTRAF0_MIN_SAMPLES = 1600
 _F0_MIN = 50.0
 _F0_MAX = 1100.0
 _F0_MEL_MIN = 1127.0 * math.log(1.0 + _F0_MIN / 700.0)
@@ -417,6 +419,9 @@ def _probe_pitch_out_frames(
             },
         )[0]
         return (out_name, int(np.asarray(out).reshape(-1).shape[0]), th_rank)
+    if pitch_estimator_type == "astraf0":
+        out = sess.run([out_name], {"waveform": np.zeros((1, input_samples), dtype=np.float32)})[0]
+        return (out_name, int(np.asarray(out).reshape(-1).shape[0]), 0)
     out = sess.run([out_name], {"audio": np.zeros((1, input_samples, 1), dtype=np.float32)})[0]
     return (out_name, int(np.asarray(out).reshape(-1).shape[0]), 0)
 
@@ -2279,13 +2284,20 @@ def _build_boost_fused_file(
             nodes.append(helper.make_node("Identity", [aligned_feats], ["rvc_feats"], name="__boost_feats_id"))
 
     if is_f0:
-        assert pitch_path is not None and pitch_estimator_type in ("rmvpe", "fcpe")
+        assert pitch_path is not None and pitch_estimator_type in ("rmvpe", "fcpe", "astraf0")
         if pitch_estimator_type == "rmvpe":
             mode, f0_in_samples = compute_rmvpe_window_spec(convert_size, extra_frame_sec)
             f0_out_name_orig, f0_out_frames, th_rank = _probe_pitch_out_frames(
                 pitch_path, pitch_estimator_type, f0_in_samples
             )
             pitch_model = onnx.load(str(pitch_path))
+        elif pitch_estimator_type == "astraf0":
+            f0_in_samples = max(_ASTRAF0_MIN_SAMPLES, convert_size)
+            f0_out_name_orig, f0_out_frames, th_rank = _probe_pitch_out_frames(
+                pitch_path, pitch_estimator_type, f0_in_samples
+            )
+            pitch_model = onnx.load(str(pitch_path))
+            mode = "pad" if convert_size < _ASTRAF0_MIN_SAMPLES else "direct"
         else:
             f0_in_samples = max(_FCPE_MIN_SAMPLES, convert_size)
             f0_out_name_orig, f0_out_frames, th_rank = _probe_pitch_out_frames(
@@ -2327,6 +2339,22 @@ def _build_boost_fused_file(
                 pitch_model, n_fcpe_fp16 = convert_fcpe_to_selective_fp16(pitch_model)
                 if n_fcpe_fp16 > 0:
                     logger.info("Converted %d FCPE Conformer fused node(s) to selective FP16.", n_fcpe_fp16)
+        elif pitch_estimator_type == "astraf0":
+            if apply_webgpu_graph_patch:
+                if effective_rewrite_stft:
+                    rewritten_stft = rewrite_stft_nodes_to_conv1d(pitch_model.graph)
+                    stft_rewritten_early = True
+                    if rewritten_stft > 0:
+                        logger.info("Rewrote %d AstraF0 STFT node(s) to Conv1D DFT.", rewritten_stft)
+                astraf0_in_orig = orig_pitch_in_names[0]
+                pitch_model = _optimize_static_onnx_basic(
+                    pitch_model,
+                    [helper.make_tensor_value_info(astraf0_in_orig, TensorProto.FLOAT, [1, f0_in_samples])],
+                )
+            if apply_fp16_patch:
+                pitch_model, n_astra_fp16 = convert_astraf0_to_selective_fp16(pitch_model)
+                if n_astra_fp16 > 0:
+                    logger.info("Converted %d AstraF0 backbone fused node(s) to selective FP16.", n_astra_fp16)
         elif apply_webgpu_graph_patch and pitch_estimator_type == "rmvpe":
             if effective_rewrite_stft:
                 rewritten_stft = rewrite_stft_nodes_to_conv1d(pitch_model.graph)
@@ -2431,6 +2459,52 @@ def _build_boost_fused_file(
                 )
             nodes.extend(pitch_model.graph.node)
             raw_f0_pref = "f0_" + f0_out_name_orig
+        elif pitch_estimator_type == "astraf0":
+            astra_in_name = "f0_" + pitch_in_names[0]
+            if mode == "pad":
+                pad_left = _ASTRAF0_MIN_SAMPLES - convert_size
+                inits.extend(
+                    [
+                        helper.make_tensor("__f0_astra_pad_spec", TensorProto.INT64, [4], [0, pad_left, 0, 0]),
+                        helper.make_tensor("__f0_astra_pad_val", TensorProto.FLOAT, [], [0.0]),
+                    ]
+                )
+                nodes.append(
+                    helper.make_node(
+                        "Pad",
+                        ["audio", "__f0_astra_pad_spec", "__f0_astra_pad_val"],
+                        [astra_in_name],
+                        name="__f0_astra_pad",
+                    )
+                )
+            else:
+                nodes.append(helper.make_node("Identity", ["audio"], [astra_in_name], name="__f0_astra_in"))
+            nodes.extend(pitch_model.graph.node)
+            astra_raw_pref = "f0_" + f0_out_name_orig
+            inits.extend(
+                [
+                    helper.make_tensor("__f0_zero_s", TensorProto.FLOAT, [], [0.0]),
+                    helper.make_tensor("__f0_inf_s", TensorProto.FLOAT, [], [float("inf")]),
+                ]
+            )
+            nodes.extend(
+                [
+                    helper.make_node("IsNaN", [astra_raw_pref], ["__f0_isnan"], name="__f0_astra_isnan"),
+                    helper.make_node(
+                        "Clip",
+                        [astra_raw_pref, "__f0_zero_s", "__f0_inf_s"],
+                        ["__f0_clipped"],
+                        name="__f0_astra_clip",
+                    ),
+                    helper.make_node(
+                        "Where",
+                        ["__f0_isnan", "__f0_zero_s", "__f0_clipped"],
+                        ["__f0_astra_sanitized"],
+                        name="__f0_astra_sanitize",
+                    ),
+                ]
+            )
+            raw_f0_pref = "__f0_astra_sanitized"
         else:
             fcpe_in_name = "f0_" + pitch_in_names[0]
             inits.append(helper.make_tensor("__f0_fcpe_shape", TensorProto.INT64, [3], [1, convert_size, 1]))
@@ -3351,11 +3425,12 @@ def try_build_boost_fused_runner(
 
         embedder_path = prepare_module(embedder_path, "embedder", output=embedder_output_name)
         if is_f0 and pitch_path is not None and pitch_estimator_type:
-            samples = (
-                compute_rmvpe_window_spec(convert_size, extra_frame_sec)[1]
-                if pitch_estimator_type == "rmvpe"
-                else convert_size
-            )
+            if pitch_estimator_type == "rmvpe":
+                samples = compute_rmvpe_window_spec(convert_size, extra_frame_sec)[1]
+            elif pitch_estimator_type == "astraf0":
+                samples = max(_ASTRAF0_MIN_SAMPLES, convert_size)
+            else:
+                samples = convert_size
             pitch_path = prepare_module(pitch_path, pitch_estimator_type, samples=samples)
     is_trt_rtx = device.provider == "tensorrt_rtx"
     apply_cuda_cg = device.provider == "cuda"
@@ -3364,9 +3439,14 @@ def try_build_boost_fused_runner(
     apply_webgpu_cg = is_webgpu
     bake_p_len = device.provider in ("cuda", "openvino", "directml", "mlx", "webgpu")
     rewrite_stft = apply_cuda_cg or (
-        is_f0 and (is_mlx or is_webgpu or ((apply_ov or device.provider == "cpu") and pitch_estimator_type == "fcpe"))
+        is_f0
+        and (
+            is_mlx
+            or is_webgpu
+            or ((apply_ov or device.provider == "cpu") and pitch_estimator_type in ("fcpe", "astraf0"))
+        )
     )
-    promote_conv_transpose_2d = ov_cpu or (apply_ov and is_f0 and pitch_estimator_type == "rmvpe")
+    promote_conv_transpose_2d = ov_cpu or (apply_ov and is_f0 and pitch_estimator_type in ("rmvpe", "astraf0"))
     rewrite_rvc_enc_flow_im2col = is_mlx
     rewrite_rmvpe_im2col = is_mlx and is_f0 and pitch_estimator_type == "rmvpe"
     unroll_bigru = is_webgpu and is_f0 and pitch_estimator_type == "rmvpe"

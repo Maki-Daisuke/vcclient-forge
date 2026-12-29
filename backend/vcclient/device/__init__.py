@@ -37,6 +37,7 @@ from .device_selector import (
     select_recommended_chunk_sec,
 )
 from .fp16_patch import (
+    convert_astraf0_to_selective_fp16,
     convert_embedder_to_selective_fp16,
     convert_fcpe_to_selective_fp16,
     convert_rvc_to_selective_fp16,
@@ -88,6 +89,7 @@ __all__ = [
     "calculate_rvc_trim_plan",
     "compute_boost_index_budget_bytes",
     "compute_rmvpe_window_spec",
+    "convert_astraf0_to_selective_fp16",
     "convert_embedder_to_selective_fp16",
     "convert_fcpe_to_selective_fp16",
     "convert_rvc_to_selective_fp16",

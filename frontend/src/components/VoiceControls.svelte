@@ -3,6 +3,13 @@
   import PendingIndicator from './PendingIndicator.svelte';
   import { useUi } from '../lib/ui.svelte';
   import { useSession } from '../lib/session.svelte';
+  import type { PitchEstimator } from '../lib/settings';
+  const PITCH_ESTIMATOR_LABELS: Record<PitchEstimator, string> = {
+    rmvpe: 'RMVPE',
+    fcpe: 'FCPE',
+    astraf0: 'AstraF0',
+  };
+  const PITCH_ESTIMATORS: readonly PitchEstimator[] = ['rmvpe', 'fcpe', 'astraf0'];
   const ui = useUi();
   const session = useSession();
   const modelSettings = $derived(session.modelSettings);
@@ -40,9 +47,9 @@
         <legend class="visually-hidden">{ui.t('common.voice_controls.pitch_estimator')}</legend>
         <h3>{ui.t('common.voice_controls.pitch_estimator')} {#if !session.error && session.modelDraft?.edits.pitchEstimator !== undefined}<PendingIndicator />{/if}</h3>
         <div class="estimator-options">
-          {#each ['rmvpe', 'fcpe'] as estimator}
+          {#each PITCH_ESTIMATORS as estimator}
             <label><input type="radio" name="pitch-estimator" value={estimator} checked={modelSettings?.pitchEstimator === estimator}
-              onchange={() => session.setPitchEstimator(estimator as 'rmvpe' | 'fcpe')} />{estimator.toUpperCase()}</label>
+              onchange={() => session.setPitchEstimator(estimator)} />{PITCH_ESTIMATOR_LABELS[estimator]}</label>
           {/each}
           {#if !modelSettings?.pitchEstimator}<span class="muted">—</span>{/if}
         </div>

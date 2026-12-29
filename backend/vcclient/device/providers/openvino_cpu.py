@@ -202,7 +202,7 @@ def prepare_model(
                     inp.type.tensor_type.shape.dim[1].dim_value = frames
         rewrite_1d_conv_transpose_to_2d(model.graph)
         return model.SerializeToString()
-    if stage in ("embedder", "rmvpe", "fcpe") and not isinstance(payload, bytes):
+    if stage in ("embedder", "rmvpe", "fcpe", "astraf0") and not isinstance(payload, bytes):
         if stage == "embedder":
             return prepare_module(Path(payload), stage, output=device.metadata.get("embedder_output"))
         return prepare_module(Path(payload), stage, samples=device.metadata.get("pitch_samples"))

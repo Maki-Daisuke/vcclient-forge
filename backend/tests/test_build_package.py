@@ -80,6 +80,9 @@ def test_backend_freezes_isolated_environment(tmp_path: Path, monkeypatch: pytes
     assert freeze[freeze.index("--optimize") + 1] == "1"
     assert not Path(freeze[0]).is_relative_to(package)
     assert str(tmp_path / "package.json") + ":vcclient" in freeze
+    expected_astraf0 = builder.get_build_dir(edition, "3.14") / "assets" / "astraf0.onnx"
+    assert f"{expected_astraf0}:vcclient/assets" in freeze
+    assert any("export_astraf0.py" in arg for cmd in commands for arg in cmd)
     assert "vcclient.server.vcserver_websocket" in freeze
     assert "vcclient.voice_changer.slot_manager.onnx_exporter" in freeze
     for excluded in ("pyrnnoise", "audiolab", "av", "matplotlib"):

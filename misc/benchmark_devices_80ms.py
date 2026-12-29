@@ -620,22 +620,24 @@ def _print_markdown_table(
     machine_label: str,
     devices: list[DeviceConfig],
     results: list[dict[str, Any]],
+    pitches: list[str],
+    modes: list[str],
 ) -> None:
     by_key: dict[tuple[str, bool, str], dict[str, Any]] = {}
     for entry in results:
         by_key[(entry["canonical_id"], bool(entry["boost"]), str(entry["pitch"]))] = entry
 
+    labels = {"rmvpe": "RMVPE", "fcpe": "FCPE", "astraf0": "AstraF0"}
+    columns = [(mode == "on", pitch) for mode in modes for pitch in pitches]
+    headers = [f"Boost {'ON' if is_boost else 'OFF'} ({labels.get(pitch, pitch.upper())})" for is_boost, pitch in columns]
     print()
-    print("| Machine / OS | EP | Boost OFF (RMVPE) | Boost OFF (FCPE) | Boost ON (RMVPE) | Boost ON (FCPE) |")
-    print("| --- | --- | ---: | ---: | ---: | ---: |")
+    print("| Machine / OS | EP | " + " | ".join(headers) + " |")
+    print("| --- | --- | " + " | ".join("---:" for _ in columns) + " |")
     for idx, dev in enumerate(devices):
         machine_col = machine_label if idx == 0 else ""
         ep_col = _format_ep_label(dev)
-        c_off_r = _format_cell(by_key.get((dev.canonical_id, False, "rmvpe")))
-        c_off_f = _format_cell(by_key.get((dev.canonical_id, False, "fcpe")))
-        c_on_r = _format_cell(by_key.get((dev.canonical_id, True, "rmvpe")))
-        c_on_f = _format_cell(by_key.get((dev.canonical_id, True, "fcpe")))
-        print(f"| {machine_col} | {ep_col} | {c_off_r} | {c_off_f} | {c_on_r} | {c_on_f} |")
+        cells = [_format_cell(by_key.get((dev.canonical_id, is_boost, pitch))) for is_boost, pitch in columns]
+        print(f"| {machine_col} | {ep_col} | " + " | ".join(cells) + " |")
     print()
 
 
@@ -644,8 +646,8 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument(
         "pitches",
         nargs="*",
-        choices=["rmvpe", "fcpe"],
-        help="Pitch estimator(s) to benchmark (default: both rmvpe and fcpe).",
+        choices=["rmvpe", "fcpe", "astraf0"],
+        help="Pitch estimator(s) to benchmark (default: rmvpe and fcpe).",
     )
     parser.add_argument(
         "--modes",
@@ -897,7 +899,7 @@ def main() -> int:
                 results.append(entry)
                 out_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    _print_markdown_table(machine_label, devices, results)
+    _print_markdown_table(machine_label, devices, results, pitches, args.modes)
     return 0
 
 

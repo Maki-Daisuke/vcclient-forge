@@ -140,6 +140,21 @@ def get_build_dir(edition: str, python_version: str) -> Path:
     )
 
 
+def prepare_astraf0_onnx(runtime_python: Path, build_dir: Path) -> Path:
+    out_path = build_dir / "assets" / "astraf0.onnx"
+    export_script = Path(__file__).resolve().parent / "export_astraf0.py"
+    run_cmd(
+        [
+            str(runtime_python),
+            str(export_script),
+            "--output",
+            str(out_path),
+        ],
+        cwd=PROJECT_ROOT,
+    )
+    return out_path
+
+
 def freeze_backend(edition: str, python_version: str = "3.14") -> Path:
     build_dir = get_build_dir(edition, python_version)
     manifest = build_dir / "backend-manifest.json"
@@ -180,6 +195,7 @@ def freeze_backend(edition: str, python_version: str = "3.14") -> Path:
         env=env,
     )
 
+    astraf0_onnx = prepare_astraf0_onnx(runtime_python, build_dir)
     print(">>> 3. Freezing backend with PyInstaller (onedir)...")
     freeze_command = [
         str(runtime_python),
@@ -202,6 +218,8 @@ def freeze_backend(edition: str, python_version: str = "3.14") -> Path:
         str(backend_dir),
         "--add-data",
         f"{PROJECT_ROOT / 'package.json'}:vcclient",
+        "--add-data",
+        f"{astraf0_onnx}:vcclient/assets",
         "--collect-submodules",
         "uvicorn",
         "--hidden-import",

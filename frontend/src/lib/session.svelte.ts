@@ -126,7 +126,7 @@ function buildSessionPayload(
     || formantShift === null
     || indexRatio === null
     || chunkSec === null
-    || (estimator !== 'rmvpe' && estimator !== 'fcpe')
+    || (estimator !== 'rmvpe' && estimator !== 'fcpe' && estimator !== 'astraf0')
   ) {
     throw new ApiError('invalid_response');
   }
@@ -273,7 +273,7 @@ export class NativeSession {
           ...(snap.pitch !== null ? { pitch: snap.pitch } : {}),
           ...(snap.formantShift !== null ? { formantShift: snap.formantShift } : {}),
           ...(snap.indexRatio !== null ? { indexRatio: snap.indexRatio } : {}),
-          ...(snap.pitchEstimator === 'rmvpe' || snap.pitchEstimator === 'fcpe'
+          ...(snap.pitchEstimator === 'rmvpe' || snap.pitchEstimator === 'fcpe' || snap.pitchEstimator === 'astraf0'
             ? { pitchEstimator: snap.pitchEstimator } : {}),
           ...(snap.chunkSeconds !== null ? { chunkSeconds: snap.chunkSeconds } : {}),
           ...(snap.boostMode !== undefined ? { boostMode: snap.boostMode } : {}),

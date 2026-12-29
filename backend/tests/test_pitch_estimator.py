@@ -8,6 +8,9 @@ import pytest
 from onnx import TensorProto, helper
 
 from vcclient.voice_changer.data_types.slot_manager_data_types import RVCSlotInfo
+from vcclient.voice_changer.voice_change_manager.pitch_estimator.onnxastraf0_pitch_estimator import (
+    AstraF0OnnxPitchEstimator,
+)
 from vcclient.voice_changer.voice_change_manager.pitch_estimator.onnxfcpe_pitch_estimator import (
     FCPEOnnxPitchEstimator,
 )
@@ -58,6 +61,7 @@ def echo_rmvpe_onnx(tmp_path_factory: pytest.TempPathFactory) -> Path:
     [
         ("rmvpe", "rmvpe"),
         ("fcpe", "fcpe"),
+        ("astraf0", "astraf0"),
         ("harvest", "rmvpe"),
         ("dio", "rmvpe"),
         ("crepe", "rmvpe"),
@@ -122,6 +126,70 @@ def test_fcpe_onnx_estimation_handles_short_audio_and_440hz() -> None:
             valid_f0 = pitch[0, pitch[0] > 0]
             assert valid_f0.size > 0
             assert 430.0 < float(np.median(valid_f0)) < 450.0
+
+
+def test_astraf0_exporter_matches_pytorch_on_synthetic_weights(tmp_path: Path) -> None:
+    """Verify synthetic AstraF0 ONNX export matches PyTorch output across 4-multiple and non-4-multiple lengths."""
+    import importlib.util
+
+    import onnxruntime as ort
+    import torch
+
+    script_path = Path(__file__).resolve().parents[2] / "scripts" / "export_astraf0.py"
+    spec = importlib.util.spec_from_file_location("export_astraf0", script_path)
+    assert spec is not None and spec.loader is not None
+    exporter = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(exporter)
+
+    torch.manual_seed(42)
+    pt_model = exporter.build_astraf0_export_model(None)
+    # Raise output bias slightly so frames exceed the voicing threshold and exercise frequency decoding.
+    with torch.no_grad():
+        pt_model.network.output.bias.fill_(1.0)
+    state_dict = pt_model.network.state_dict()
+
+    out_path = exporter.export_astraf0_state_dict_to_onnx(state_dict, tmp_path / "astraf0_synth.onnx")
+    sess = ort.InferenceSession(str(out_path), providers=["CPUExecutionProvider"])
+
+    rng = np.random.default_rng(7)
+    for samples in (1600, 1920, 2080, 4000):
+        wave = rng.standard_normal((1, samples)).astype(np.float32) * 0.2
+        with torch.inference_mode():
+            expected = pt_model(torch.from_numpy(wave)).numpy()
+        actual = sess.run(["f0_hz"], {"waveform": wave})[0]
+        assert actual.shape == expected.shape
+        np.testing.assert_array_equal(actual > 0, expected > 0)
+        np.testing.assert_allclose(actual, expected, rtol=1e-4, atol=5e-2)
+
+
+def test_astraf0_onnx_estimation_handles_short_audio_and_440hz() -> None:
+    """Verify bundled AstraF0 handles ultra-short audio chunks and estimates 440 Hz pitch within range."""
+    from vcclient.voice_changer.module_manager import get_module_filepath
+
+    astraf0_path = get_module_filepath("astraf0.onnx")
+    if not astraf0_path.exists():
+        pytest.skip("astraf0.onnx is not present")
+
+    estimator = AstraF0OnnxPitchEstimator(pitch_estimator_type="astraf0", file=astraf0_path, device=0)
+    sr = 16000
+    for duration in (0.05, 0.12, 0.5):
+        t = np.linspace(0, duration, int(sr * duration), endpoint=False)
+        audio = (0.5 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
+        pitch_coarse, pitch = estimator.estimate(
+            audio=audio,
+            prev_pitch=None,
+            up_key=0,
+            sample_rate=sr,
+            window_length=160,
+            silence_front_sec=0.0,
+        )
+        expected_frames = len(audio) // 160
+        assert pitch_coarse.shape == (1, expected_frames)
+        assert pitch.shape == (1, expected_frames)
+        if duration == 0.5:
+            valid_f0 = pitch[0, pitch[0] > 0]
+            assert valid_f0.size > 0
+            assert 425.0 < float(np.median(valid_f0)) < 455.0
 
 
 @pytest.mark.parametrize(
