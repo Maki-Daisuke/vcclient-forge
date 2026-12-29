@@ -61,12 +61,12 @@ Measured through `RVCPipeline(..., boost_mode=False|True)` (`10` warmups + `60` 
 
 ### `CUDA` Selective FP16 & CUDA Graph Measurements (RTX 4090 `P0` / `P2`)
 
-With `backend/vcclient/device/fp16_patch.py` (`FP16_PATCH_VERSION = "v2"`, introduced in `BOOST_RECIPE_VERSION = "v10"`, currently `"v20"`), canonical `.onnx` assets remain FP32 while derived Boost caches convert:
+With `backend/vcclient/device/fp16_patch.py` (`FP16_PATCH_VERSION = "v2"`, introduced in `BOOST_RECIPE_VERSION = "v10"`, currently `"v21"`), canonical `.onnx` assets remain FP32 while derived Boost caches convert:
 
 - **Embedders (`ContentVec`, `rinna_hubert_base`)**: Transformer layers to `FLOAT16`, keeping `feature_extractor` and `InstanceNormalization` in `FLOAT32`.
 - **`RMVPE`**: ResU-Net subgraph to `FLOAT16` (reusing `_convert_rmvpe_resunet_to_fp16`), keeping `STFT` / Mel extraction, integer `Shape`/`Pad` math, and `BiGRU`/decode in `FLOAT32`/`INT64`.
 - **`FCPE`**: Across all five GPU EPs (`cuda`, `tensorrt_rtx`, `openvino` GPU, `directml`, and `mlx`), folds PyTorch's exported `/model/If` squeeze guard (`fold_fcpe_squeeze_if`) and converts the Conformer backbone (`/model/input_stack/`, `/model/net/`, `/model/output_proj/`) to `FLOAT16` (`convert_fcpe_to_selective_fp16`), keeping `STFT` / Mel extraction and pitch decode in `FLOAT32`.
-- **`AstraF0`**: Converts the `/network/` layers (`181` nodes) to `FLOAT16` via `convert_astraf0_to_selective_fp16()`, keeping `/mel/` STFT and 360-bin pitch decode in `FLOAT32`. Verified against PyTorch on RTX 4090 with `100.00%` voicing agreement and `0.010–0.030 cent` JVS median pitch error (`jvs002` / `jvs003`).
+- **`AstraF0`**: Converts the `/network/` layers (`160` nodes raw, `162` nodes after 2D `ConvTranspose` promotion) to `FLOAT16` via `convert_astraf0_to_selective_fp16()`, keeping `/mel/` STFT, `/norm/` (`RMSNorm`, preserving FP32 `eps` and avoiding an OpenVINO GPU `2026.5.1` static-shape fusion defect on `Add(FP16) -> Cast(FP32) -> Sqrt -> Div`), and 360-bin pitch decode in `FLOAT32`.
 - **`RVC`**: Eligible `Conv`/`ConvTranspose`/`MatMul`/activation ops to `FLOAT16` **after** `patch_rvc_model_for_progressive_trim` (so original FP32 weight names remain intact during trimming), keeping norms, `Softmax`, `Exp`, `m_source` (`CumSum`/`Sin`/`Resize`), speaker-conditioning `1x1` convs (`cond_layer`, `dec/cond` — avoids `+20% to +38%` RMS inflation on OpenVINO GPU), RNG ops, and graph I/O in `FLOAT32`.
 
 Measured through production `RVCPipeline(..., boost_mode=True)` on RTX 4090 (`onnxruntime-gpu 1.32.0`, `P0` locked clocks, `jvs003.wav`, `p50 / p95 ms`; the `F0 + FCPE` row below predates `v10` FCPE Conformer-backbone FP16):
@@ -306,7 +306,7 @@ When `boost_mode=False`, `TensorRT-RTX` continues to benefit from:
 
 Cached derived Boost graphs live under `<tempdir>/vcclient/boost_onnx_cache/` (`BoostOnnxCacheDir`):
 
-- Content-addressed SHA-256 keys (24 hex chars) include `kind` (`"fused"`), `BOOST_RECIPE_VERSION` (`"v20"`), `ort.__version__`, provider/device type, source model fingerprints (size + mtime + path), `embedder_out`, `emb_channels`, `convert_size`, `hop_frames`, `extra_frame_sec`, `trim_plan` (`enc_frames`, `flow_frames`, `dec_frames`), rounded `formant_shift`, `ov_patch`, `cuda_cg`, `webgpu_cg`, `bake_p_len`, `rewrite_stft`, `promote_ct2d`, `rvc_enc_flow_im2col`, `rvc_dec_im2col`, `rmvpe_im2col`, `unroll_bigru`, `fp16`, `cpu_emb_q8`, `index_key`, `index_q`, and `index_ext_in`.
+- Content-addressed SHA-256 keys (24 hex chars) include `kind` (`"fused"`), `BOOST_RECIPE_VERSION` (`"v21"`), `ort.__version__`, provider/device type, source model fingerprints (size + mtime + path), `embedder_out`, `emb_channels`, `convert_size`, `hop_frames`, `extra_frame_sec`, `trim_plan` (`enc_frames`, `flow_frames`, `dec_frames`), rounded `formant_shift`, `ov_patch`, `cuda_cg`, `webgpu_cg`, `bake_p_len`, `rewrite_stft`, `promote_ct2d`, `rvc_enc_flow_im2col`, `rvc_dec_im2col`, `rmvpe_im2col`, `unroll_bigru`, `fp16`, `cpu_emb_q8`, `index_key`, `index_q`, and `index_ext_in`.
 - Writes go to a temporary `.tmp` file, pass `onnx.checker.check_model(str(tmp_path))`, and commit via `os.replace()`.
 - Strict LRU eviction keeps at most `BOOST_CACHE_MAX_ENTRIES = 2` derived `.onnx` files and `BOOST_INDEX_CACHE_MAX_ENTRIES = 2` shared `index_sq8_<hash>.bin` (+ `.meta.json`) files; tiny `.idxref` sidecars track `.onnx -> .bin` references so LRU eviction never deletes a `.bin` referenced by any surviving `.onnx`.
 - Static `[out_samples]` dimensions on `audio_out` allow cache hits to read `out_samples` directly from session metadata without re-probing.

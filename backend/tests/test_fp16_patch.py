@@ -13,6 +13,7 @@ from onnx import TensorProto, helper, numpy_helper
 from tests.conftest import MinimalRvcOnnxModels
 from tests.test_rvc_progressive_trim import _build_structured_rvc_onnx
 from vcclient.device.fp16_patch import (
+    convert_astraf0_to_selective_fp16,
     convert_embedder_to_selective_fp16,
     convert_fcpe_to_selective_fp16,
     convert_rvc_to_selective_fp16,
@@ -339,3 +340,85 @@ def test_convert_fcpe_selective_fp16_converts_backbone_only_and_preserves_decode
     ref = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, feed)[0]
     actual = ort.InferenceSession(converted.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, feed)[0]
     np.testing.assert_allclose(actual, ref, atol=1e-2, rtol=1e-2)
+
+
+def test_convert_astraf0_selective_fp16_keeps_rmsnorm_fp32() -> None:
+    """Keep AstraF0 `/norm/` RMSNorm nodes in FP32 to preserve FP32 eps and avoid OpenVINO GPU miscompilation."""
+    from vcclient.device import get_device_catalog
+
+    rng = np.random.default_rng(23)
+    w_mel = rng.standard_normal((8, 8, 1), dtype=np.float32) * 0.1
+    norm_weight = rng.uniform(0.5, 1.5, (8,)).astype(np.float32)
+    w_ffn = rng.standard_normal((8, 8), dtype=np.float32) * 0.15
+    w_out = rng.standard_normal((8, 4), dtype=np.float32) * 0.15
+    eps = np.array([float(np.finfo(np.float32).eps)], dtype=np.float32)
+
+    nodes = [
+        helper.make_node("Conv", ["x", "w_mel"], ["mel"], name="/mel/Conv", kernel_shape=[1]),
+        helper.make_node("Transpose", ["mel"], ["h0"], name="/network/stem/Transpose", perm=[0, 2, 1]),
+        helper.make_node("Pow", ["h0", "two"], ["n_pow"], name="/network/encoder/encoder.0/norm/Pow"),
+        helper.make_node(
+            "ReduceMean",
+            ["n_pow", "ax_last"],
+            ["n_mean"],
+            name="/network/encoder/encoder.0/norm/ReduceMean",
+            keepdims=1,
+        ),
+        helper.make_node("Add", ["n_mean", "eps"], ["n_add"], name="/network/encoder/encoder.0/norm/Add"),
+        helper.make_node("Sqrt", ["n_add"], ["n_sqrt"], name="/network/encoder/encoder.0/norm/Sqrt"),
+        helper.make_node("Div", ["one", "n_sqrt"], ["n_inv"], name="/network/encoder/encoder.0/norm/Div"),
+        helper.make_node("Mul", ["h0", "n_inv"], ["n_mul"], name="/network/encoder/encoder.0/norm/Mul"),
+        helper.make_node("Mul", ["n_mul", "norm_weight"], ["n_out"], name="/network/encoder/encoder.0/norm/Mul_1"),
+        helper.make_node("MatMul", ["n_out", "w_ffn"], ["ffn_out"], name="/network/encoder/encoder.0/ffn/MatMul"),
+        helper.make_node("MatMul", ["ffn_out", "w_out"], ["logits"], name="/output/MatMul"),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        "astraf0_rmsnorm_fp32_test",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 8, 12])],
+        [helper.make_tensor_value_info("logits", TensorProto.FLOAT, [1, 12, 4])],
+        initializer=[
+            numpy_helper.from_array(w_mel, name="w_mel"),
+            numpy_helper.from_array(np.array([2.0], dtype=np.float32), name="two"),
+            numpy_helper.from_array(np.array([-1], dtype=np.int64), name="ax_last"),
+            numpy_helper.from_array(eps, name="eps"),
+            numpy_helper.from_array(np.array([1.0], dtype=np.float32), name="one"),
+            numpy_helper.from_array(norm_weight, name="norm_weight"),
+            numpy_helper.from_array(w_ffn, name="w_ffn"),
+            numpy_helper.from_array(w_out, name="w_out"),
+        ],
+    )
+    model = helper.make_model(graph, ir_version=9, opset_imports=[helper.make_opsetid("", 18)])
+    onnx.checker.check_model(model)
+
+    converted, count = convert_astraf0_to_selective_fp16(model)
+    assert count > 0
+    onnx.checker.check_model(converted)
+
+    init_dtypes = _init_dtype_map(converted)
+    for fp32_name in ("w_mel", "eps", "one", "norm_weight", "w_out"):
+        assert init_dtypes[fp32_name] == TensorProto.FLOAT
+        assert f"{fp32_name}__fp16" not in init_dtypes
+    assert init_dtypes["w_ffn__fp16"] == TensorProto.FLOAT16
+
+    cast_outputs = {
+        n.output[0]: int(next(a.i for a in n.attribute if a.name == "to"))
+        for n in converted.graph.node
+        if n.op_type == "Cast"
+    }
+    for n in converted.graph.node:
+        if "/norm/" in n.name:
+            for inp in n.input:
+                assert cast_outputs.get(inp) != TensorProto.FLOAT16, f"{n.name} received FP16 cast input {inp}"
+
+    feed = {"x": rng.uniform(-0.02, 0.02, (1, 8, 12)).astype(np.float32)}
+    ref = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, feed)[0]
+    converted_bytes = converted.SerializeToString()
+    actual_cpu = ort.InferenceSession(converted_bytes, providers=["CPUExecutionProvider"]).run(None, feed)[0]
+    np.testing.assert_allclose(actual_cpu, ref, atol=1e-2, rtol=1e-2)
+
+    ov_gpu = next((d for d in get_device_catalog() if d.provider == "openvino" and d.device_type == "GPU"), None)
+    if ov_gpu is not None:
+        sess_ov, _, _ = ov_gpu.create_session(converted_bytes)
+        actual_ov = sess_ov.run(None, feed)[0]
+        np.testing.assert_allclose(actual_ov, ref, atol=2e-2, rtol=2e-2)
