@@ -114,6 +114,7 @@ def test_webgpu_provider_resolution_and_session_options(monkeypatch: pytest.Monk
             "powerPreference": "high-performance",
             "validationMode": "disabled",
             "enableFeatures": "subgroupMatrix",
+            "maxNumPendingDispatches": "64",
         },
     )
 
@@ -193,6 +194,7 @@ def test_device_config_create_session_uses_configured_webgpu_options(monkeypatch
                 "powerPreference": "high-performance",
                 "validationMode": "disabled",
                 "enableFeatures": "subgroupMatrix",
+                "maxNumPendingDispatches": "64",
             },
         )
         # Must pass sess_options without overriding providers/provider_options kwargs.

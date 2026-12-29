@@ -19,7 +19,9 @@ formant warping, Mel quantization, and progressively trimmed RVC into one static
   (`rewrite_rmvpe_intermediate_conv3x3_to_im2col_matmul`), and RVC `/enc_p/` and `/flow/` 1D `Conv`
   lowering (excluding `cond_layer`) to `Im2Col + MatMul`
   (`rewrite_rvc_enc_flow_conv1d_to_im2col_matmul`) with double-buffered host `IOBinding`.
-- `webgpu`: static `ORT_ENABLE_BASIC` pre-optimization before selective FP16, baked `rvc_p_len`,
+- `webgpu`: static `ORT_ENABLE_BASIC` pre-optimization before selective FP16 (keeping `AstraF0`
+  in pure FP32 to avoid `Cast` ping-pong around `Gemm`/`RMSNorm`), embedder and RVC `enc_p` QKV
+  projection fusion (`fuse_embedder_qkv_gemms`, `fuse_rvc_enc_p_qkv_convs`), baked `rvc_p_len`,
   `STFT -> Conv1D` rewrite for F0 models, compact static `RMVPE` `BiGRU` parallel unrolling
   (`rewrite_static_bigru_to_unrolled`), in-graph GPU PRNG (`rewrite_webgpu_cpu_fallback_nodes`),
   `enableInt64=1`, and `enableGraphCapture=1` with dual `gpu_graph_id` ping-pong on `"webgpu"`
@@ -69,7 +71,7 @@ from .tensorrt_rtx_patch import _convert_rmvpe_resunet_to_fp16
 
 BoostOnnxCacheDir = Path(tempfile.gettempdir()) / "vcclient" / "boost_onnx_cache"
 BOOST_CACHE_MAX_ENTRIES = 2
-BOOST_RECIPE_VERSION = "v18"
+BOOST_RECIPE_VERSION = "v19"
 
 _RMVPE_HOP_SAMPLES = 160
 _RMVPE_BLOCK_FRAMES = 32
@@ -2113,6 +2115,273 @@ def rewrite_webgpu_cpu_fallback_nodes(model: onnx.ModelProto) -> int:
     return n_rng
 
 
+def fuse_embedder_qkv_gemms(graph: onnx.GraphProto) -> int:
+    """Fuse per-layer attention Q/K/V `Gemm` projections into one `Gemm` + `Split`."""
+    nodes = list(graph.node)
+    init_map = {init.name: init for init in graph.initializer}
+    node_idx = {node.name: idx for idx, node in enumerate(nodes) if node.name}
+    prod_by_out = {out: node for node in nodes for out in node.output if out}
+
+    by_layer: dict[str, dict[str, onnx.NodeProto]] = {}
+    for node in nodes:
+        if node.op_type != "Gemm" or "/attention/" not in node.name:
+            continue
+        for proj in ("q_proj", "k_proj", "v_proj"):
+            if f"/{proj}/" in node.name:
+                layer_key = node.name.split("/attention/", 1)[0]
+                by_layer.setdefault(layer_key, {})[proj] = node
+                break
+
+    def _canonical_input_key(tensor_name: str) -> tuple[str, tuple[int, ...] | None] | None:
+        prod = prod_by_out.get(tensor_name)
+        if prod is not None and prod.op_type == "Reshape" and len(prod.input) == 2:
+            shape_init = init_map.get(prod.input[1])
+            if shape_init is not None:
+                shape_vals = tuple(int(v) for v in numpy_helper.to_array(shape_init).reshape(-1))
+                return (prod.input[0], shape_vals)
+        return (tensor_name, None)
+
+    def _gemm_attrs(node: onnx.NodeProto) -> dict[str, float | int]:
+        attrs = {a.name: helper.get_attribute_value(a) for a in node.attribute}
+        return {
+            "alpha": float(attrs.get("alpha", 1.0)),
+            "beta": float(attrs.get("beta", 1.0)),
+            "transA": int(attrs.get("transA", 0)),
+            "transB": int(attrs.get("transB", 0)),
+        }
+
+    skip_names: set[str] = set()
+    repl_at: dict[int, list[onnx.NodeProto]] = {}
+    new_inits: list[onnx.TensorProto] = []
+    fused = 0
+
+    for group in by_layer.values():
+        if set(group.keys()) != {"q_proj", "k_proj", "v_proj"}:
+            continue
+        nq, nk, nv = group["q_proj"], group["k_proj"], group["v_proj"]
+        if any(
+            not n.name or n.name not in node_idx or len(n.input) != 3 or len(n.output) != 1 or not all(n.input)
+            for n in (nq, nk, nv)
+        ):
+            continue
+        if not nq.output[0] or not nk.output[0] or not nv.output[0]:
+            continue
+
+        direct_same = nq.input[0] == nk.input[0] == nv.input[0]
+        if not direct_same:
+            kq, kk, kv = (
+                _canonical_input_key(nq.input[0]),
+                _canonical_input_key(nk.input[0]),
+                _canonical_input_key(nv.input[0]),
+            )
+            if kq is None or kq[1] is None or not (kq == kk == kv):
+                continue
+
+        attrs_q = _gemm_attrs(nq)
+        if attrs_q["transA"] != 0 or attrs_q != _gemm_attrs(nk) or attrs_q != _gemm_attrs(nv):
+            continue
+        if any(n.input[1] not in init_map or n.input[2] not in init_map for n in (nq, nk, nv)):
+            continue
+
+        weights = [numpy_helper.to_array(init_map[n.input[1]]) for n in (nq, nk, nv)]
+        biases = [numpy_helper.to_array(init_map[n.input[2]]) for n in (nq, nk, nv)]
+        if any(w.ndim != 2 for w in weights) or any(b.ndim != 1 for b in biases):
+            continue
+        if not (weights[0].dtype == weights[1].dtype == weights[2].dtype):
+            continue
+        if not (weights[0].shape == weights[1].shape == weights[2].shape):
+            continue
+        if not (biases[0].dtype == biases[1].dtype == biases[2].dtype):
+            continue
+        if not (biases[0].shape == biases[1].shape == biases[2].shape):
+            continue
+
+        dim = int(biases[0].shape[0])
+        cat_axis = 0 if attrs_q["transB"] else 1
+        w_qkv = np.ascontiguousarray(np.concatenate(weights, axis=cat_axis))
+        b_qkv = np.ascontiguousarray(np.concatenate(biases, axis=0))
+        pfx = f"__emb_qkv_{fused}"
+        new_inits.extend(
+            [
+                numpy_helper.from_array(w_qkv, f"{pfx}_w"),
+                numpy_helper.from_array(b_qkv, f"{pfx}_b"),
+                numpy_helper.from_array(np.array([dim, dim, dim], dtype=np.int64), f"{pfx}_sp"),
+            ]
+        )
+        if direct_same:
+            insert_idx = min(node_idx[nq.name], node_idx[nk.name], node_idx[nv.name])
+            chosen_input = nq.input[0]
+        else:
+            # All three inputs are duplicate Reshapes of the same upstream tensor.
+            # Pick the earliest Reshape output and insert immediately after it (never before it)
+            # so every downstream consumer stays topologically ordered.
+            reshape_nodes = [prod_by_out[n.input[0]] for n in (nq, nk, nv)]
+            chosen_reshape = min(reshape_nodes, key=lambda r: node_idx[r.name])
+            chosen_input = chosen_reshape.output[0]
+            insert_idx = max(
+                node_idx[chosen_reshape.name] + 1, min(node_idx[nq.name], node_idx[nk.name], node_idx[nv.name])
+            )
+        skip_names.update((nq.name, nk.name, nv.name))
+        repl_at.setdefault(insert_idx, []).extend(
+            [
+                helper.make_node(
+                    "Gemm",
+                    [chosen_input, f"{pfx}_w", f"{pfx}_b"],
+                    [f"{pfx}_out"],
+                    name=f"{pfx}_gemm",
+                    alpha=float(attrs_q["alpha"]),
+                    beta=float(attrs_q["beta"]),
+                    transA=int(attrs_q["transA"]),
+                    transB=int(attrs_q["transB"]),
+                ),
+                helper.make_node(
+                    "Split",
+                    [f"{pfx}_out", f"{pfx}_sp"],
+                    [nq.output[0], nk.output[0], nv.output[0]],
+                    axis=1,
+                    name=f"{pfx}_split",
+                ),
+            ]
+        )
+        fused += 1
+
+    if fused > 0:
+        out_nodes: list[onnx.NodeProto] = []
+        for idx, node in enumerate(nodes):
+            if idx in repl_at:
+                out_nodes.extend(repl_at[idx])
+            if node.name in skip_names:
+                continue
+            out_nodes.append(node)
+        graph.initializer.extend(new_inits)
+        del graph.node[:]
+        graph.node.extend(out_nodes)
+        del graph.value_info[:]
+        prune_dead_nodes(graph)
+    return fused
+
+
+def fuse_rvc_enc_p_qkv_convs(graph: onnx.GraphProto) -> int:
+    """Fuse RVC `enc_p` attention Q/K/V 1x1 `Conv` projections into one `Conv` + `Split`."""
+    nodes = list(graph.node)
+    init_map = {init.name: init for init in graph.initializer}
+    node_idx = {node.name: idx for idx, node in enumerate(nodes) if node.name}
+
+    by_layer: dict[str, dict[str, onnx.NodeProto]] = {}
+    for node in nodes:
+        if node.op_type != "Conv" or "enc_p/encoder/attn_layers." not in node.name:
+            continue
+        for proj in ("conv_q", "conv_k", "conv_v"):
+            token = f"/{proj}/"
+            if token in node.name:
+                layer_key = node.name.split(token, 1)[0]
+                by_layer.setdefault(layer_key, {})[proj] = node
+                break
+
+    def _conv_attrs(node: onnx.NodeProto) -> dict[str, Any]:
+        attrs = {a.name: helper.get_attribute_value(a) for a in node.attribute}
+        return {
+            "dilations": list(attrs.get("dilations", [1])),
+            "group": int(attrs.get("group", 1)),
+            "kernel_shape": list(attrs.get("kernel_shape", [1])),
+            "pads": list(attrs.get("pads", [0, 0])),
+            "strides": list(attrs.get("strides", [1])),
+        }
+
+    skip_names: set[str] = set()
+    repl_at: dict[int, list[onnx.NodeProto]] = {}
+    new_inits: list[onnx.TensorProto] = []
+    fused = 0
+
+    for group in by_layer.values():
+        if set(group.keys()) != {"conv_q", "conv_k", "conv_v"}:
+            continue
+        nq, nk, nv = group["conv_q"], group["conv_k"], group["conv_v"]
+        if any(
+            not n.name or n.name not in node_idx or len(n.input) != 3 or len(n.output) != 1 or not all(n.input)
+            for n in (nq, nk, nv)
+        ):
+            continue
+        if not nq.output[0] or not nk.output[0] or not nv.output[0]:
+            continue
+        if not (nq.input[0] == nk.input[0] == nv.input[0]):
+            continue
+
+        attrs_q = _conv_attrs(nq)
+        if (
+            attrs_q["group"] != 1
+            or attrs_q["kernel_shape"] != [1]
+            or attrs_q != _conv_attrs(nk)
+            or attrs_q != _conv_attrs(nv)
+        ):
+            continue
+        if any(n.input[1] not in init_map or n.input[2] not in init_map for n in (nq, nk, nv)):
+            continue
+
+        weights = [numpy_helper.to_array(init_map[n.input[1]]) for n in (nq, nk, nv)]
+        biases = [numpy_helper.to_array(init_map[n.input[2]]) for n in (nq, nk, nv)]
+        if any(w.ndim != 3 or w.shape[2] != 1 for w in weights) or any(b.ndim != 1 for b in biases):
+            continue
+        if not (weights[0].dtype == weights[1].dtype == weights[2].dtype):
+            continue
+        if not (weights[0].shape == weights[1].shape == weights[2].shape):
+            continue
+        if not (biases[0].dtype == biases[1].dtype == biases[2].dtype):
+            continue
+        if not (biases[0].shape == biases[1].shape == biases[2].shape):
+            continue
+
+        c_out = int(weights[0].shape[0])
+        if int(biases[0].shape[0]) != c_out:
+            continue
+        w_qkv = np.ascontiguousarray(np.concatenate(weights, axis=0))
+        b_qkv = np.ascontiguousarray(np.concatenate(biases, axis=0))
+        pfx = f"__rvc_qkv_{fused}"
+        new_inits.extend(
+            [
+                numpy_helper.from_array(w_qkv, f"{pfx}_w"),
+                numpy_helper.from_array(b_qkv, f"{pfx}_b"),
+                numpy_helper.from_array(np.array([c_out, c_out, c_out], dtype=np.int64), f"{pfx}_sp"),
+            ]
+        )
+        first_idx = min(node_idx[nq.name], node_idx[nk.name], node_idx[nv.name])
+        skip_names.update((nq.name, nk.name, nv.name))
+        repl_at.setdefault(first_idx, []).extend(
+            [
+                helper.make_node(
+                    "Conv",
+                    [nq.input[0], f"{pfx}_w", f"{pfx}_b"],
+                    [f"{pfx}_out"],
+                    name=f"{pfx}_conv",
+                    **attrs_q,
+                ),
+                helper.make_node(
+                    "Split",
+                    [f"{pfx}_out", f"{pfx}_sp"],
+                    [nq.output[0], nk.output[0], nv.output[0]],
+                    axis=1,
+                    name=f"{pfx}_split",
+                ),
+            ]
+        )
+        fused += 1
+
+    if fused > 0:
+        out_nodes: list[onnx.NodeProto] = []
+        for idx, node in enumerate(nodes):
+            if idx in repl_at:
+                out_nodes.extend(repl_at[idx])
+            if node.name in skip_names:
+                continue
+            out_nodes.append(node)
+        graph.initializer.extend(new_inits)
+        del graph.node[:]
+        graph.node.extend(out_nodes)
+        del graph.value_info[:]
+        prune_dead_nodes(graph)
+    return fused
+
+
 def _load_trimmed_rvc_model(
     rvc_path: Path,
     trim_plan: RvcTrimPlan,
@@ -2211,6 +2480,11 @@ def _build_boost_fused_file(
         if n_rvc_fp16 > 0:
             logger.info("Converted %d RVC fused node(s) to selective FP16.", n_rvc_fp16)
 
+    if apply_webgpu_graph_patch:
+        n_rvc_qkv = fuse_rvc_enc_p_qkv_convs(rvc_model.graph)
+        if n_rvc_qkv > 0:
+            logger.info("Fused %d RVC enc_p QKV 1x1 Conv group(s) for WebGPU.", n_rvc_qkv)
+
     emb_out_frames = _probe_embedder_out_frames(embedder_path, embedder_output_name, convert_size)
     up_frames = emb_out_frames * 2
     apply_formant = is_f0 and abs(formant_shift) >= 1e-6
@@ -2235,6 +2509,11 @@ def _build_boost_fused_file(
         emb_model, n_emb_fp16 = convert_embedder_to_selective_fp16(emb_model)
         if n_emb_fp16 > 0:
             logger.info("Converted %d embedder fused node(s) to selective FP16.", n_emb_fp16)
+
+    if apply_webgpu_graph_patch:
+        n_emb_qkv = fuse_embedder_qkv_gemms(emb_model.graph)
+        if n_emb_qkv > 0:
+            logger.info("Fused %d embedder QKV Gemm group(s) for WebGPU.", n_emb_qkv)
 
     max_opset = max(17, _model_default_opset(emb_model), _model_default_opset(rvc_model))
     max_ir = max(8, int(emb_model.ir_version), int(rvc_model.ir_version))
@@ -2392,7 +2671,7 @@ def _build_boost_fused_file(
                     pitch_model,
                     [helper.make_tensor_value_info(astraf0_in_orig, TensorProto.FLOAT, [1, f0_in_samples])],
                 )
-            if apply_fp16_patch:
+            if apply_fp16_patch and not apply_webgpu_graph_patch:
                 pitch_model, n_astra_fp16 = convert_astraf0_to_selective_fp16(pitch_model)
                 if n_astra_fp16 > 0:
                     logger.info("Converted %d AstraF0 backbone fused node(s) to selective FP16.", n_astra_fp16)
@@ -3648,6 +3927,8 @@ __all__ = [
     "compute_formant_warp_spec",
     "compute_rmvpe_window_spec",
     "fold_fcpe_squeeze_if",
+    "fuse_embedder_qkv_gemms",
+    "fuse_rvc_enc_p_qkv_convs",
     "is_standard_boostable_rvc_graph",
     "optimize_static_onnx_basic",
     "prefix_graph",

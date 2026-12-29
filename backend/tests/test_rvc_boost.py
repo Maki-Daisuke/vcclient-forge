@@ -1972,6 +1972,227 @@ def test_rewrite_static_bigru_to_unrolled_skips_unsupported_graphs(case: str) ->
 
 
 @pytest.mark.parametrize(
+    ("dtype", "trans_b", "shared_reshape"),
+    [
+        (np.float32, 0, False),
+        (np.float32, 1, True),
+        (np.float16, 0, True),
+    ],
+)
+def test_fuse_embedder_qkv_gemms_matches_ort_and_prunes_duplicates(
+    dtype: type[np.floating],
+    trans_b: int,
+    shared_reshape: bool,
+) -> None:
+    from onnx import numpy_helper
+
+    rng = np.random.default_rng(17)
+    seq_len, dim = 6, 8
+    elem_type = TensorProto.FLOAT16 if dtype is np.float16 else TensorProto.FLOAT
+    w_shape = (dim, dim)
+    inits: list[onnx.TensorProto] = []
+    nodes: list[onnx.NodeProto] = []
+
+    if shared_reshape:
+        inits.append(numpy_helper.from_array(np.array([seq_len, dim], dtype=np.int64), name="rs_shape"))
+        inp_names = []
+        for idx, proj in enumerate(("q_proj", "k_proj", "v_proj")):
+            r_out = f"x_2d_{idx}"
+            nodes.append(helper.make_node("Reshape", ["x_3d", "rs_shape"], [r_out], name=f"rs_{proj}"))
+            inp_names.append(r_out)
+        graph_in = helper.make_tensor_value_info("x_3d", elem_type, [1, seq_len, dim])
+        feed = {"x_3d": (rng.standard_normal((1, seq_len, dim)) * 0.2).astype(dtype)}
+    else:
+        inp_names = ["x_2d", "x_2d", "x_2d"]
+        graph_in = helper.make_tensor_value_info("x_2d", elem_type, [seq_len, dim])
+        feed = {"x_2d": (rng.standard_normal((seq_len, dim)) * 0.2).astype(dtype)}
+
+    outputs = []
+    for proj, inp_name in zip(("q_proj", "k_proj", "v_proj"), inp_names, strict=True):
+        w = (rng.standard_normal(w_shape) * 0.1).astype(dtype)
+        b = (rng.standard_normal((dim,)) * 0.05).astype(dtype)
+        w_name, b_name, out_name = f"w_{proj}", f"b_{proj}", f"out_{proj}"
+        inits.extend([numpy_helper.from_array(w, name=w_name), numpy_helper.from_array(b, name=b_name)])
+        nodes.append(
+            helper.make_node(
+                "Gemm",
+                [inp_name, w_name, b_name],
+                [out_name],
+                name=f"/hubert/encoder/layers.0/attention/{proj}/MatMul/MatMulAddFusion",
+                alpha=1.0,
+                beta=1.0,
+                transA=0,
+                transB=trans_b,
+            )
+        )
+        outputs.append(helper.make_tensor_value_info(out_name, elem_type, [seq_len, dim]))
+
+    graph = helper.make_graph(nodes, "emb_qkv_test", [graph_in], outputs, initializer=inits)
+    model = helper.make_model(graph, ir_version=8, opset_imports=[helper.make_opsetid("", 17)])
+    onnx.checker.check_model(model)
+    ref_bytes = model.SerializeToString()
+
+    fused = rvc_boost.fuse_embedder_qkv_gemms(model.graph)
+    assert fused == 1
+    onnx.checker.check_model(model)
+    assert sum(1 for n in model.graph.node if n.op_type == "Gemm") == 1
+    assert sum(1 for n in model.graph.node if n.op_type == "Split") == 1
+    if shared_reshape:
+        assert sum(1 for n in model.graph.node if n.op_type == "Reshape") == 1
+    init_names = {init.name for init in model.graph.initializer}
+    assert not any(name.startswith(("w_", "b_")) for name in init_names)
+
+    ref_outs = ort.InferenceSession(ref_bytes, providers=["CPUExecutionProvider"]).run(None, feed)
+    new_outs = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, feed)
+    tol = 1e-3 if dtype is np.float16 else 1e-5
+    for ref_arr, new_arr in zip(ref_outs, new_outs, strict=True):
+        np.testing.assert_allclose(new_arr, ref_arr, atol=tol, rtol=tol)
+
+
+@pytest.mark.parametrize("case", ["mismatch_input", "mismatch_transb"])
+def test_fuse_embedder_qkv_gemms_skips_incompatible_groups(case: str) -> None:
+    from onnx import numpy_helper
+
+    rng = np.random.default_rng(19)
+    dim = 4
+    inits: list[onnx.TensorProto] = []
+    nodes: list[onnx.NodeProto] = []
+    inputs = [helper.make_tensor_value_info("x0", TensorProto.FLOAT, [3, dim])]
+    if case == "mismatch_input":
+        inputs.append(helper.make_tensor_value_info("x1", TensorProto.FLOAT, [3, dim]))
+    outputs = []
+    for proj in ("q_proj", "k_proj", "v_proj"):
+        w_name, b_name, out_name = f"w_{proj}", f"b_{proj}", f"out_{proj}"
+        inits.extend(
+            [
+                numpy_helper.from_array((rng.standard_normal((dim, dim)) * 0.1).astype(np.float32), name=w_name),
+                numpy_helper.from_array((rng.standard_normal((dim,)) * 0.05).astype(np.float32), name=b_name),
+            ]
+        )
+        inp = "x1" if (case == "mismatch_input" and proj == "v_proj") else "x0"
+        trans_b = 1 if (case == "mismatch_transb" and proj == "k_proj") else 0
+        nodes.append(
+            helper.make_node(
+                "Gemm",
+                [inp, w_name, b_name],
+                [out_name],
+                name=f"/hubert/encoder/layers.0/attention/{proj}/MatMul/MatMulAddFusion",
+                transB=trans_b,
+            )
+        )
+        outputs.append(helper.make_tensor_value_info(out_name, TensorProto.FLOAT, [3, dim]))
+
+    graph = helper.make_graph(nodes, "emb_qkv_skip", inputs, outputs, initializer=inits)
+    model = helper.make_model(graph, ir_version=8, opset_imports=[helper.make_opsetid("", 17)])
+    assert rvc_boost.fuse_embedder_qkv_gemms(model.graph) == 0
+    assert sum(1 for n in model.graph.node if n.op_type == "Gemm") == 3
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float16])
+def test_fuse_rvc_enc_p_qkv_convs_matches_ort_and_prunes_weights(dtype: type[np.floating]) -> None:
+    from onnx import numpy_helper
+
+    rng = np.random.default_rng(23)
+    c_in, c_out, length = 8, 6, 10
+    elem_type = TensorProto.FLOAT16 if dtype is np.float16 else TensorProto.FLOAT
+    inits: list[onnx.TensorProto] = []
+    nodes: list[onnx.NodeProto] = []
+    outputs = []
+    for proj in ("conv_q", "conv_k", "conv_v"):
+        w_name, b_name, out_name = f"w_{proj}", f"b_{proj}", f"out_{proj}"
+        inits.extend(
+            [
+                numpy_helper.from_array((rng.standard_normal((c_out, c_in, 1)) * 0.1).astype(dtype), name=w_name),
+                numpy_helper.from_array((rng.standard_normal((c_out,)) * 0.05).astype(dtype), name=b_name),
+            ]
+        )
+        nodes.append(
+            helper.make_node(
+                "Conv",
+                ["x", w_name, b_name],
+                [out_name],
+                name=f"/enc_p/encoder/attn_layers.0/{proj}/Conv",
+                kernel_shape=[1],
+                strides=[1],
+                pads=[0, 0],
+                dilations=[1],
+                group=1,
+            )
+        )
+        outputs.append(helper.make_tensor_value_info(out_name, elem_type, [1, c_out, length]))
+
+    graph = helper.make_graph(
+        nodes,
+        "enc_p_qkv_test",
+        [helper.make_tensor_value_info("x", elem_type, [1, c_in, length])],
+        outputs,
+        initializer=inits,
+    )
+    model = helper.make_model(graph, ir_version=8, opset_imports=[helper.make_opsetid("", 17)])
+    onnx.checker.check_model(model)
+    ref_bytes = model.SerializeToString()
+
+    fused = rvc_boost.fuse_rvc_enc_p_qkv_convs(model.graph)
+    assert fused == 1
+    onnx.checker.check_model(model)
+    assert sum(1 for n in model.graph.node if n.op_type == "Conv") == 1
+    assert sum(1 for n in model.graph.node if n.op_type == "Split") == 1
+    init_names = {init.name for init in model.graph.initializer}
+    assert not any(name.startswith(("w_", "b_")) for name in init_names)
+
+    if dtype is np.float32:
+        feed = {"x": (rng.standard_normal((1, c_in, length)) * 0.2).astype(np.float32)}
+        ref_outs = ort.InferenceSession(ref_bytes, providers=["CPUExecutionProvider"]).run(None, feed)
+        new_outs = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, feed)
+        for ref_arr, new_arr in zip(ref_outs, new_outs, strict=True):
+            np.testing.assert_allclose(new_arr, ref_arr, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("case", ["kernel3", "mismatch_input"])
+def test_fuse_rvc_enc_p_qkv_convs_skips_incompatible_groups(case: str) -> None:
+    from onnx import numpy_helper
+
+    rng = np.random.default_rng(29)
+    c_in, c_out, length = 4, 4, 6
+    k = 3 if case == "kernel3" else 1
+    pad = 1 if case == "kernel3" else 0
+    inits: list[onnx.TensorProto] = []
+    nodes: list[onnx.NodeProto] = []
+    inputs = [helper.make_tensor_value_info("x0", TensorProto.FLOAT, [1, c_in, length])]
+    if case == "mismatch_input":
+        inputs.append(helper.make_tensor_value_info("x1", TensorProto.FLOAT, [1, c_in, length]))
+    outputs = []
+    for proj in ("conv_q", "conv_k", "conv_v"):
+        w_name, b_name, out_name = f"w_{proj}", f"b_{proj}", f"out_{proj}"
+        inits.extend(
+            [
+                numpy_helper.from_array((rng.standard_normal((c_out, c_in, k)) * 0.1).astype(np.float32), name=w_name),
+                numpy_helper.from_array((rng.standard_normal((c_out,)) * 0.05).astype(np.float32), name=b_name),
+            ]
+        )
+        inp = "x1" if (case == "mismatch_input" and proj == "conv_v") else "x0"
+        nodes.append(
+            helper.make_node(
+                "Conv",
+                [inp, w_name, b_name],
+                [out_name],
+                name=f"/enc_p/encoder/attn_layers.0/{proj}/Conv",
+                kernel_shape=[k],
+                strides=[1],
+                pads=[pad, pad],
+                dilations=[1],
+                group=1,
+            )
+        )
+        outputs.append(helper.make_tensor_value_info(out_name, TensorProto.FLOAT, [1, c_out, length]))
+
+    graph = helper.make_graph(nodes, "enc_p_qkv_skip", inputs, outputs, initializer=inits)
+    model = helper.make_model(graph, ir_version=8, opset_imports=[helper.make_opsetid("", 17)])
+    assert rvc_boost.fuse_rvc_enc_p_qkv_convs(model.graph) == 0
+    assert sum(1 for n in model.graph.node if n.op_type == "Conv") == 3
+
+
+@pytest.mark.parametrize(
     ("provider", "device_type", "ep_name", "is_f0", "pitch_estimator_type", "expected_rewrite_stft"),
     [
         ("openvino", "GPU", "OpenVINOExecutionProvider", False, None, False),
