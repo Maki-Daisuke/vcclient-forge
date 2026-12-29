@@ -30,7 +30,8 @@ All rows in Section 3 target the same end-to-end `VoiceChanger.convert_chunk()` 
 - **I/O Sample Rate**: `48 kHz` input and `48 kHz` output (monitor disabled)
 - **Voice Controls**: `index_ratio = 0%` (no `.index`), `formant_shift = 0.0`, `pitch_shift = 0`, `input_pitch_shift = 0`
 - **Preprocessing**: `RNNoise = OFF`, `Noise Gate = OFF` (`-100 dB`), `HPF / LPF = OFF`
-- **Pacing & Isolation**: Real-time `80 ms` paced interval; `10` warmup chunks followed by `60` measured chunks per `(device, Boost, pitch)` arm, each executed in a fresh subprocess
+- **Pacing & Isolation**: Real-time `80 ms` paced interval—chunk `i` is scheduled at `start + i * 80 ms`, sleeping for the remaining idle gap whenever a chunk finishes early to mirror real-time audio chunk arrival (`10` warmup chunks followed by `60` measured chunks per `(device, Boost, pitch)` arm, each executed in a fresh subprocess).
+  - **Why paced (and when to use `--unpaced`)**: Real-time voice conversion runs as periodic bursts rather than continuous batch inference. The inter-chunk idle gap exposes CPU/GPU wakeups, command-queue draining, thread-pool spin behavior (e.g., ORT `allow_spinning`, WebGPU `maxNumPendingDispatches`), and cumulative deadline misses (`missed_deadline`) that back-to-back loops hide. Trade-off: on hosts where minimum clocks cannot be locked (e.g., macOS Apple Silicon or laptop iGPUs), lighter workloads leave longer idle gaps per `80 ms` cycle and allow deeper CPU/GPU DVFS downclocking, which can mask or invert true compute-cost differences. Use `--unpaced` (back-to-back without sleep) when comparing raw compute cost at sustained active clocks, and keep `80 ms` paced runs for deadline validation in Section 3.
 - **Clock Policy**: Because `80 ms` paced bursts leave fast NVIDIA GPUs idle between chunks and cause the driver to drop into `P5`/`P8` low-power states (downclocking both core and VRAM), NVIDIA GPU hosts lock GPU core clocks (`nvidia-smi -lgc`) and—where supported by discrete VRAM—memory clocks (`nvidia-smi -lmc`) prior to measurement (see [`docs/en/tips.md`](../docs/en/tips.md#prevent-nvidia-gpu-and-vram-downclocking)), with exact locked clock settings recorded in Section 4. Non-NVIDIA hosts use default OS/driver power management unless noted in Section 4.
 - **Metric**: Reported values are **`p50 / p95 ms`** per chunk (`p95 < 80 ms` is the hard chunk-deadline threshold before buffer underruns accumulate, excluding audio device I/O buffering).
 
@@ -45,6 +46,10 @@ uv run --project backend --no-sync python misc/benchmark_devices_80ms.py --list-
 # Run all detected devices (Boost OFF/ON x RMVPE/FCPE; pass positional args such as `rmvpe fcpe astraf0` to customize) and print a Markdown table
 uv run --project backend --no-sync python misc/benchmark_devices_80ms.py \
   --machine-label "Host CPU + GPU (OS)"
+
+# Back-to-back throughput without inter-chunk sleep (see Section 1 for paced vs. --unpaced trade-offs)
+uv run --project backend --no-sync python misc/benchmark_devices_80ms.py \
+  --unpaced rmvpe fcpe astraf0 --devices mlx:0
 ```
 
 Asset handling:

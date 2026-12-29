@@ -10,11 +10,12 @@ Default conditions:
   - Index: OFF (0%), Formant shift: 0, Pitch / Input pitch shift: 0
   - RNNoise: OFF, Noise Gate: OFF (-100 dB), HPF/LPF: OFF
   - Input / Output sample rate: 48 kHz (monitor disabled)
-  - Paced real-time interval (80 ms per chunk)
+  - Paced real-time interval (80 ms per chunk; pass `--unpaced` for back-to-back peak throughput)
 
 Examples:
   uv run --project backend --no-sync python misc/benchmark_devices_80ms.py --list-devices
   uv run --project backend --no-sync python misc/benchmark_devices_80ms.py
+  uv run --project backend --no-sync python misc/benchmark_devices_80ms.py --unpaced --devices mlx:0
   uv run --project backend --no-sync python misc/benchmark_devices_80ms.py fcpe --devices cuda:0 cpu
   uv run --project backend --no-sync python misc/benchmark_devices_80ms.py --machine-label "Ryzen 9 7950X + RTX 4090 (Win11)"
 """
@@ -438,6 +439,7 @@ def _run_arm_in_process(
     extra_ms: int,
     sample_rate: int,
     warmup: int,
+    paced: bool = True,
 ) -> dict[str, Any]:
     chunk_sec = chunk_ms / 1000.0
     extra_sec = extra_ms / 1000.0
@@ -510,9 +512,10 @@ def _run_arm_in_process(
         start = time.perf_counter()
         for i, x in enumerate(chunks[warmup:]):
             due = start + i * chunk_sec
-            wait = due - time.perf_counter()
-            if wait > 0:
-                time.sleep(wait)
+            if paced:
+                wait = due - time.perf_counter()
+                if wait > 0:
+                    time.sleep(wait)
             before = time.perf_counter()
             y, _ = vc.convert_chunk(x.copy())
             end = time.perf_counter()
@@ -522,7 +525,8 @@ def _run_arm_in_process(
                     f"len={len(y)}, expected={chunk_samples}, max_abs={float(np.max(np.abs(y))) if len(y) else 0.0}"
                 )
             times.append((end - before) * 1000.0)
-            responses.append((end - due) * 1000.0)
+            if paced:
+                responses.append((end - due) * 1000.0)
 
         p50, p95, p99 = (float(v) for v in np.percentile(times, [50, 95, 99]))
         return {
@@ -532,6 +536,7 @@ def _run_arm_in_process(
             "ep_label": _format_ep_label(device),
             "boost": boost,
             "pitch": pitch,
+            "paced": paced,
             "p50_ms": round(p50, 2),
             "p95_ms": round(p95, 2),
             "p99_ms": round(p99, 2),
@@ -539,9 +544,9 @@ def _run_arm_in_process(
             "min_ms": round(float(np.min(times)), 2),
             "max_ms": round(float(np.max(times)), 2),
             "over_chunk": sum(t > chunk_ms for t in times),
-            "missed_deadline": sum(r > chunk_ms for r in responses),
+            "missed_deadline": sum(r > chunk_ms for r in responses) if paced else None,
             "times_ms": [round(t, 3) for t in times],
-            "response_ms": [round(r, 3) for r in responses],
+            "response_ms": [round(r, 3) for r in responses] if paced else [],
         }
     finally:
         if pipe is not None:
@@ -585,6 +590,8 @@ def _run_arm_subprocess(
             "--count",
             str(args.count),
         ]
+        if args.unpaced:
+            cmd.append("--unpaced")
         if resolved_audio:
             cmd.extend(["--audio", *(str(p) for p in resolved_audio)])
         else:
@@ -684,7 +691,12 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--extra-ms", type=int, default=310, help="Extra frame duration in ms (default: 310).")
     parser.add_argument("--sample-rate", type=int, default=48000, help="I/O sample rate in Hz (default: 48000).")
     parser.add_argument("--warmup", type=int, default=10, help="Warmup chunks per arm (default: 10).")
-    parser.add_argument("--count", type=int, default=60, help="Timed paced chunks per arm (default: 60).")
+    parser.add_argument("--count", type=int, default=60, help="Timed chunks per arm (default: 60).")
+    parser.add_argument(
+        "--unpaced",
+        action="store_true",
+        help="Run chunks back-to-back without inter-chunk sleep to measure peak throughput without idle DVFS downclocking.",
+    )
     parser.add_argument("--machine-label", help="Override the Machine / OS label in the Markdown table.")
     parser.add_argument("--output", type=Path, help="Output JSON path (default: tmp_dir/benchmarks/...).")
     parser.add_argument("--in-process", action="store_true", help="Run all arms in the current process.")
@@ -729,6 +741,7 @@ def _worker_main(args: argparse.Namespace) -> int:
             extra_ms=args.extra_ms,
             sample_rate=args.sample_rate,
             warmup=args.warmup,
+            paced=not args.unpaced,
         )
         result["audio_source"] = audio_source
         args.worker_out.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
@@ -781,8 +794,9 @@ def main() -> int:
     ort_versions = _installed_ort_versions()
     nvidia_clocks = _probe_nvidia_clocks()
     host_slug = "".join(ch if ch.isalnum() or ch in "-_" else "_" for ch in platform.node().lower()).strip("_")
+    pacing_tag = "unpaced_" if args.unpaced else ""
     out_path = args.output or (
-        ROOT / "tmp_dir" / "benchmarks" / f"devices_{args.chunk_ms}ms_{host_slug or 'host'}.json"
+        ROOT / "tmp_dir" / "benchmarks" / f"devices_{args.chunk_ms}ms_{pacing_tag}{host_slug or 'host'}.json"
     )
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -791,6 +805,7 @@ def main() -> int:
     print(
         f"Config:  chunk={args.chunk_ms} ms, extra={args.extra_ms} ms, sr={args.sample_rate} Hz, "
         f"index=0%, formant=0, pitch=0/0, rnnoise=OFF, noise_gate=OFF, audio={audio_source}, "
+        f"pacing={'unpaced' if args.unpaced else f'{args.chunk_ms}ms'}, "
         f"warmup={args.warmup}, count={args.count}, isolation={'in-process' if args.in_process else 'subprocess'}"
     )
     print(f"ORT:     {ort_versions}")
@@ -821,7 +836,7 @@ def main() -> int:
             "audio_source": audio_source,
             "warmup": args.warmup,
             "count": args.count,
-            "paced": True,
+            "paced": not args.unpaced,
         },
         "results": results,
     }
@@ -863,6 +878,7 @@ def main() -> int:
                             extra_ms=args.extra_ms,
                             sample_rate=args.sample_rate,
                             warmup=args.warmup,
+                            paced=not args.unpaced,
                         )
                         entry["audio_source"] = audio_source
                     except Exception as exc:
@@ -888,11 +904,18 @@ def main() -> int:
                     entry.setdefault("ep_label", _format_ep_label(dev))
 
                 if entry.get("status") == "ok":
-                    print(
-                        f"OK   {label}: p50={entry['p50_ms']:.2f} ms, p95={entry['p95_ms']:.2f} ms, "
-                        f"p99={entry['p99_ms']:.2f} ms, over={entry['over_chunk']}, missed={entry['missed_deadline']}",
-                        flush=True,
-                    )
+                    if args.unpaced:
+                        print(
+                            f"OK   {label}: p50={entry['p50_ms']:.2f} ms, p95={entry['p95_ms']:.2f} ms, "
+                            f"p99={entry['p99_ms']:.2f} ms, over={entry['over_chunk']} (unpaced)",
+                            flush=True,
+                        )
+                    else:
+                        print(
+                            f"OK   {label}: p50={entry['p50_ms']:.2f} ms, p95={entry['p95_ms']:.2f} ms, "
+                            f"p99={entry['p99_ms']:.2f} ms, over={entry['over_chunk']}, missed={entry['missed_deadline']}",
+                            flush=True,
+                        )
                 else:
                     print(f"ERR  {label}: {entry.get('error', 'unknown error')}", flush=True)
 
