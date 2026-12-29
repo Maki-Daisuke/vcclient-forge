@@ -19,7 +19,7 @@ Extract the release archive for your platform to any folder. Two launch options 
 
 ### First-Launch Module Download
 
-On the first start, Forge automatically downloads the shared RVC modules it needs into the `modules/` folder (ContentVec, Japanese HuBERT, RMVPE, and FCPE) and verifies each file with SHA-256. Downloads run in parallel and can take several minutes depending on your connection. If a primary download URL fails, Forge automatically falls back to a mirror URL.
+On the first start, Forge automatically downloads the shared RVC modules it needs into the `modules/` folder (ContentVec, Japanese HuBERT, RMVPE, and FCPE) and verifies each file with SHA-256, while AstraF0 is bundled directly with Forge. Downloads run in parallel and can take several minutes depending on your connection. If a primary download URL fails, Forge automatically falls back to a mirror URL.
 
 ## 2. Add a Voice Model
 

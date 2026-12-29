@@ -67,7 +67,7 @@ Achieving a sub-2GB NVIDIA portable distribution is built on five architectural 
 
 ### 1. Pure-ONNX Inference Pipeline & Native C DSP (Torch-Free)
 
-All runtime neural inference components—RVC voice conversion, RMVPE/FCPE pitch estimation, and ContentVec / Japanese HuBERT feature extraction—run on **ONNX Runtime and NumPy**, while sinc resampling (`samplerate`) and RNNoise input noise suppression run directly against native C libraries. Not a single runtime inference tensor passes through PyTorch.
+All runtime neural inference components—RVC voice conversion, RMVPE/FCPE/AstraF0 pitch estimation (with `astraf0.onnx` bundled at ~4.46 MiB), and ContentVec / Japanese HuBERT feature extraction—run on **ONNX Runtime and NumPy**, while sinc resampling (`samplerate`) and RNNoise input noise suppression run directly against native C libraries. Not a single runtime inference tensor passes through PyTorch.
 
 ### 2. CPU-Only PyTorch for In-Place Model Export
 

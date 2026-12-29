@@ -59,11 +59,11 @@ npm run build -- --edition nvidia     # NVIDIA Turing or newer (CUDA 13.x / cuDN
 
 * `npm run build` builds all supported components (`standard` by default): synchronizes locked frontend and desktop frontend npm dependencies when missing or outdated, downloads Go modules as needed, synchronizes Python backend dependencies, builds the Svelte UI in `frontend/dist`, and builds the Wails v3 desktop executable in `desktop/bin/`.
 * `npm run setup:dev` installs the locked root, Svelte frontend, and desktop frontend npm dependencies, downloads Go modules, and synchronizes backend dependencies for the selected edition. It does not install system prerequisites such as Node.js, uv, Go, Wails, or Linux system libraries.
-* `npm run build -- --edition <edition>` selects the hardware edition (`standard` or `nvidia`). `npm run build:frontend`, `npm run build:desktop`, and `npm run build:backend -- --edition <edition>` synchronize dependencies and build individual components.
-* `npm run clean` removes generated build artifacts, virtual environments (`backend/.venv`, `.venv`), `node_modules` directories (`node_modules`, `frontend/node_modules`, `desktop/frontend/node_modules`), downloaded `modules/`, and caches while preserving `model_dir/`.
+* `npm run build -- --edition <edition>` selects the hardware edition (`standard` or `nvidia`). `npm run build:frontend`, `npm run build:desktop`, and `npm run build:backend -- --edition <edition>` synchronize dependencies and build individual components. `npm run build:backend` (also invoked by `npm run setup:dev` and `npm run build`) exports the bundled `backend/vcclient/assets/astraf0.onnx` pitch-estimator asset via `scripts/export_astraf0.py` after synchronizing Python dependencies.
+* `npm run clean` removes generated build artifacts, virtual environments (`backend/.venv`, `.venv`), `node_modules` directories (`node_modules`, `frontend/node_modules`, `desktop/frontend/node_modules`), generated assets (`backend/vcclient/assets`), downloaded `modules/`, and caches while preserving `model_dir/`.
 * Python 3.14 is automatically downloaded, isolated, and pinned via `.python-version`.
 * The lockfile (`backend/uv.lock`) records dependency versions for supported platforms and editions.
-* Advanced: You can also synchronize the Python backend directly using `uv sync --project backend --extra <edition>`.
+* Advanced: You can also synchronize the Python backend directly using `uv sync --project backend --extra <edition>`, then run `uv run --project backend --no-sync python scripts/export_astraf0.py` (or use `npm run build:backend -- --edition <edition>`) to generate `backend/vcclient/assets/astraf0.onnx` before using AstraF0 from source.
 
 ---
 
@@ -100,7 +100,7 @@ and audio features, start the backend in another terminal. If its dependencies
 have not been installed, synchronize the edition for your hardware first:
 
 ```bash
-uv sync --project backend --extra standard  # Or nvidia
+npm run build:backend -- --edition standard  # Or nvidia; syncs deps and exports astraf0.onnx
 npm start
 ```
 

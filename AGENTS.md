@@ -61,8 +61,8 @@ When exploring the codebase, searching text, or inspecting files via terminal co
 
 ### 1. Pure-ONNX Inference Engine
 
-- **Runtime Inference Uses ONNX Runtime (No PyTorch)**: Feature extraction (`ContentVec` / `Japanese HuBERT`), pitch estimation (`RMVPE` / `FCPE`), and neural synthesis (`RVC`) run on ONNX Runtime and NumPy, while optional RNNoise input noise suppression loads `pyrnnoise`'s native C shared library directly via `ctypes`.
-- **No PyTorch in Inference Hot Paths**: PyTorch (`torch`) is strictly a CPU-only utility used during offline model import to export legacy `.pth` models to `.onnx` (`export_pth_to_onnx`). Never introduce `torch` or `torch.Tensor` into `voice_changer.py`, `rvc_pipeline.py`, or any audio streaming path.
+- **Runtime Inference Uses ONNX Runtime (No PyTorch)**: Feature extraction (`ContentVec` / `Japanese HuBERT`), pitch estimation (`RMVPE` / `FCPE` / `AstraF0`), and neural synthesis (`RVC`) run on ONNX Runtime and NumPy, while optional RNNoise input noise suppression loads `pyrnnoise`'s native C shared library directly via `ctypes`.
+- **No PyTorch in Inference Hot Paths**: PyTorch (`torch`) is strictly a CPU-only utility used during offline model import to export legacy `.pth` models to `.onnx` (`export_pth_to_onnx`) and build-time AstraF0 ONNX export (`scripts/export_astraf0.py`). Never introduce `torch` or `torch.Tensor` into `voice_changer.py`, `rvc_pipeline.py`, or any audio streaming path.
 
 ### 2. Audio Processing Hot Path
 
