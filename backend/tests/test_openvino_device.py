@@ -409,7 +409,7 @@ def test_openvino_cpu_is_manual_and_distinct_from_cpu_ep(monkeypatch):
     from unittest.mock import MagicMock
 
     from vcclient.device.device_selector import _initial_device_candidates
-    from vcclient.device.providers import openvino
+    from vcclient.device.providers import openvino, openvino_cpu
 
     ep = SimpleNamespace(
         ep_name="OpenVINOExecutionProvider",
@@ -417,10 +417,14 @@ def test_openvino_cpu_is_manual_and_distinct_from_cpu_ep(monkeypatch):
         ep_metadata={"ov_device": "CPU", "FULL_DEVICE_NAME": "Intel CPU"},
     )
     monkeypatch.setattr(ort, "get_ep_devices", lambda: [ep])
+    monkeypatch.setattr(openvino_cpu, "supports_int8_qdq", lambda: True)
     (dev,) = openvino.detect_openvino_devices()
+    assert dev.name == "[OpenVINO] CPU (QDQ) Intel CPU"
     assert dev.is_cpu() and dev.is_openvino_cpu()
     assert dev.canonical_id == "openvino:cpu:0"
     assert not _initial_device_candidates([dev])
+    monkeypatch.setattr(openvino_cpu, "supports_int8_qdq", lambda: False)
+    assert openvino.detect_openvino_devices()[0].name == "[OpenVINO] CPU Intel CPU"
     providers, options = dev._resolve_provider()
     assert providers == ["OpenVINOExecutionProvider"]
     config = json.loads(options[0]["load_config"])["CPU"]
@@ -450,6 +454,7 @@ def test_openvino_cpu_qdq_requires_matching_model_and_reuses_cache(tmp_path, mon
     onnx.save(model, src)
     digest = hashlib.sha256(src.read_bytes()).hexdigest()
     monkeypatch.setattr(ov, "BOUNDS", {digest: [(-1.0, 1.0, -1.0, 1.0)]})
+    monkeypatch.setattr(ov, "supports_int8_qdq", lambda: True)
     cached = ov.prepare_module(src, "embedder", output="unit12")
     graph = onnx.load(cached).graph
     assert sum(n.op_type == "QuantizeLinear" for n in graph.node) == 2
@@ -457,11 +462,78 @@ def test_openvino_cpu_qdq_requires_matching_model_and_reuses_cache(tmp_path, mon
     assert hashlib.sha256(src.read_bytes()).hexdigest() == digest
     monkeypatch.setattr(ov, "_quantize", lambda *_: pytest.fail("repeated quantization"))
     assert ov.prepare_module(src, "embedder", output="unit12") == cached
+    monkeypatch.setattr(ov, "supports_int8_qdq", lambda: False)
+    fp32_cached = ov.prepare_module(src, "embedder", output="unit12")
+    assert fp32_cached != cached
+    assert not any(n.op_type == "QuantizeLinear" for n in onnx.load(fp32_cached).graph.node)
     model.doc_string = "changed"
     onnx.save(model, src)
     other = ov.prepare_module(src, "embedder", output="unit12")
     assert other != cached
     assert not any(n.op_type == "QuantizeLinear" for n in onnx.load(other).graph.node)
+
+
+def test_openvino_cpu_supports_int8_qdq_probe(monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    from vcclient.device.providers import openvino_cpu as ov
+
+    cpu_ep = SimpleNamespace(ep_name="OpenVINOExecutionProvider", device=SimpleNamespace(type="CPU"))
+    captured: dict[str, Any] = {}
+
+    class FakeSessionOptions:
+        def __init__(self):
+            self.graph_optimization_level = None
+            self.intra_op_num_threads = 0
+            self.log_severity_level = 0
+            self.entries: dict[str, str] = {}
+
+        def add_session_config_entry(self, key: str, value: str):
+            self.entries[key] = value
+
+        def add_provider_for_devices(self, devs, opts):
+            captured["devs"] = devs
+            captured["opts"] = opts
+
+    def make_session(value: float | Exception):
+        class FakeSession:
+            def __init__(self, payload, sess_options):
+                if isinstance(value, Exception):
+                    raise value
+                captured["options"] = sess_options
+
+            def run(self, outputs, feeds):
+                return [np.array([[value]], dtype=np.float32)]
+
+        return FakeSession
+
+    try:
+        monkeypatch.setattr(ort, "SessionOptions", FakeSessionOptions)
+        monkeypatch.setattr(ov, "find_openvino_ep_device", lambda preferred_ov_device=None: cpu_ep)
+
+        ov.supports_int8_qdq.cache_clear()
+        monkeypatch.setattr(ort, "InferenceSession", make_session(64770.0))
+        assert ov.supports_int8_qdq() is True
+        cfg = json.loads(captured["opts"]["load_config"])
+        assert set(cfg.keys()) == {"CPU"}
+        assert "CACHE_DIR" not in cfg["CPU"]
+        assert captured["options"].entries["session.disable_cpu_ep_fallback"] == "1"
+
+        ov.supports_int8_qdq.cache_clear()
+        monkeypatch.setattr(ort, "InferenceSession", make_session(32767.0))
+        assert ov.supports_int8_qdq() is False
+
+        ov.supports_int8_qdq.cache_clear()
+        monkeypatch.setattr(ov, "find_openvino_ep_device", lambda preferred_ov_device=None: None)
+        assert ov.supports_int8_qdq() is False
+
+        ov.supports_int8_qdq.cache_clear()
+        monkeypatch.setattr(ov, "find_openvino_ep_device", lambda preferred_ov_device=None: cpu_ep)
+        monkeypatch.setattr(ort, "InferenceSession", make_session(RuntimeError("boom")))
+        assert ov.supports_int8_qdq() is False
+    finally:
+        ov.supports_int8_qdq.cache_clear()
 
 
 def test_openvino_cpu_conv_per_channel_bias(monkeypatch):

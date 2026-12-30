@@ -8,11 +8,11 @@ timestamp: 2026-12-24T00:00:00Z
 
 # OpenVINO CPU graph experiments
 
-**Implemented** — Select `[OpenVINO] CPU (QDQ)` manually when the plugin exposes an exact CPU target. Existing CPU EP settings and automatic selection are unchanged. Results below describe the experiments that informed this implementation.
+**Implemented** — Select `[OpenVINO] CPU (QDQ)` manually when the plugin exposes an exact CPU target and the runtime exact-INT8 probe (`supports_int8_qdq()`) passes (VNNI-capable CPUs); non-VNNI AVX2 CPUs stay FP32 and appear as `[OpenVINO] CPU` to avoid `VPMADDUBSW` 16-bit saturation overflow. Existing CPU EP settings and automatic selection are unchanged. Results below describe the experiments that informed this implementation.
 
 Standard runs ContentVec and pitch in parallel, retaining live formant adjustment and optional retrieval. Boost fuses the same prepared modules with fixed formant and optional in-graph SQ8 retrieval. Both use native STFT and FP32 synthesis with eligible 1D transposed convolutions promoted to 2D.
 
-[Module preparation](../backend/vcclient/device/providers/openvino_cpu.py) matches SHA-256 against [offline calibration](../backend/vcclient/device/providers/openvino_bounds.py). ContentVec transformer projections, RMVPE decoder convolutions and FCPE Conformer convolutions use static U8/S8 QDQ. Rinna and unrecognized module versions keep FP32. Derived graphs are cached under the OpenVINO cache. Originals stay unchanged.
+[Module preparation](../backend/vcclient/device/providers/openvino_cpu.py) matches SHA-256 against [offline calibration](../backend/vcclient/device/providers/openvino_bounds.py). When `supports_int8_qdq()` passes (a 1-node `u8 × s8` probe confirming `255 * 127 * 2 = 64770` rather than saturated `32767`), ContentVec transformer projections, RMVPE decoder convolutions and FCPE Conformer convolutions use static U8/S8 QDQ; otherwise they keep FP32 while retaining output pruning and static input shapes. Rinna and unrecognized module versions keep FP32. Derived graphs are cached under the OpenVINO cache. Originals stay unchanged.
 
 Regenerate bounds with `uv run --project backend python misc/calibrate_openvino_cpu.py` using local JVS001. All settings reuse the 150 ms / 400 ms calibration. No recording is required or bundled for inference. Listening tests covered one voice without retrieval. Other speakers, settings and index matches can differ.
 

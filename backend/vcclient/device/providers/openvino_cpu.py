@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 from pathlib import Path
 
@@ -13,10 +14,58 @@ from vcclient.logger import logger
 
 from ..data_types import DeviceConfig
 from ..rvc_boost import prune_dead_nodes, resolve_or_build_cached_onnx, rewrite_1d_conv_transpose_to_2d
-from .openvino import OpenVinoCacheDir
+from .openvino import OpenVinoCacheDir, _build_openvino_load_config, find_openvino_ep_device
 from .openvino_bounds import BOUNDS
 
 _RECIPE = 2
+
+
+@functools.cache
+def supports_int8_qdq() -> bool:
+    """Probe whether OpenVINO CPU's u8xs8 QDQ MatMul avoids 16-bit VPMADDUBSW saturation."""
+    cpu_dev = find_openvino_ep_device(preferred_ov_device="CPU")
+    if cpu_dev is None or not hasattr(ort.SessionOptions, "add_provider_for_devices"):
+        return False
+    try:
+        x = onnx.helper.make_tensor_value_info("x", onnx.TensorProto.FLOAT, [1, 2])
+        y = onnx.helper.make_tensor_value_info("y", onnx.TensorProto.FLOAT, [1, 1])
+        inits = [
+            onnx.numpy_helper.from_array(np.array(1.0, np.float32), "s"),
+            onnx.numpy_helper.from_array(np.array(0, np.uint8), "zu"),
+            onnx.numpy_helper.from_array(np.array([[127], [127]], np.int8), "wq"),
+            onnx.numpy_helper.from_array(np.array([1.0], np.float32), "ws"),
+            onnx.numpy_helper.from_array(np.array([0], np.int8), "zs"),
+        ]
+        nodes = [
+            onnx.helper.make_node("QuantizeLinear", ["x", "s", "zu"], ["xq"]),
+            onnx.helper.make_node("DequantizeLinear", ["xq", "s", "zu"], ["xd"]),
+            onnx.helper.make_node("DequantizeLinear", ["wq", "ws", "zs"], ["wd"], axis=1),
+            onnx.helper.make_node("MatMul", ["xd", "wd"], ["y"]),
+        ]
+        model = onnx.helper.make_model(
+            onnx.helper.make_graph(nodes, "qdq_probe", [x], [y], inits),
+            opset_imports=[onnx.helper.make_opsetid("", 17)],
+            ir_version=9,
+        )
+        so = ort.SessionOptions()
+        so.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+        so.intra_op_num_threads = 1
+        so.log_severity_level = 3
+        so.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+        so.add_provider_for_devices(
+            [cpu_dev],
+            {"load_config": _build_openvino_load_config("CPU", cache_dir=None)},
+        )
+        sess = ort.InferenceSession(model.SerializeToString(), sess_options=so)
+        val = float(np.asarray(sess.run(None, {"x": np.array([[255.0, 255.0]], np.float32)})[0]).flat[0])
+        supported = abs(val - 64770.0) < 1.0
+        logger.info("OpenVINO CPU exact INT8 QDQ probe: value=%.1f -> supported=%s", val, supported)
+        return supported
+    except Exception as exc:
+        logger.debug("OpenVINO CPU INT8 QDQ probe failed, disabling QDQ: %s", exc)
+        return False
+
+
 _TARGETS = {
     "embedder": ("MatMul", "/hubert/encoder/layers."),
     "rmvpe": ("Conv", "/rmvpe/model/unet/decoder/"),
@@ -104,6 +153,7 @@ def _quantize(model: onnx.ModelProto, stage: str, digest: str) -> onnx.ModelProt
 def prepare_module(path: Path, stage: str, *, output: str | None = None, samples: int | None = None) -> Path:
     with path.open("rb") as src:
         digest = hashlib.file_digest(src, "sha256").hexdigest()
+    use_qdq = digest in BOUNDS and supports_int8_qdq()
     key = dict(
         kind=stage,
         recipe=_RECIPE,
@@ -111,15 +161,19 @@ def prepare_module(path: Path, stage: str, *, output: str | None = None, samples
         sha256=digest,
         output=output,
         samples=samples,
-        bounds=BOUNDS.get(digest),
+        bounds=BOUNDS[digest] if use_qdq else None,
     )
 
     def build(dest: Path) -> None:
         model = onnx.load(path)
         if samples is not None:
             model.graph.input[0].type.tensor_type.shape.dim[1].dim_value = samples
-        if digest in BOUNDS:
+        if use_qdq:
             model = _quantize(model, stage, digest)
+        elif digest in BOUNDS:
+            logger.info(
+                "Skipping OpenVINO CPU QDQ for %s (exact INT8 accumulation unavailable), keeping FP32", path.name
+            )
         else:
             logger.info("No OpenVINO CPU calibration for %s, keeping FP32", path.name)
         if output:

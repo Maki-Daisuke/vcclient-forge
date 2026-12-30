@@ -254,14 +254,17 @@ def detect_openvino_devices() -> list[DeviceConfig]:
 
     cpu = find_openvino_ep_device(preferred_ov_device="CPU")
     if cpu is not None:
+        from .openvino_cpu import supports_int8_qdq
+
         name = (getattr(cpu, "ep_metadata", None) or {}).get("FULL_DEVICE_NAME", "")
+        label = "[OpenVINO] CPU (QDQ)" if supports_int8_qdq() else "[OpenVINO] CPU"
         devices.append(
             DeviceConfig(
                 id=0,
                 canonical_id="openvino:cpu:0",
                 provider="openvino",
                 device_type="CPU",
-                name=f"[OpenVINO] CPU (QDQ) {name}".rstrip(),
+                name=f"{label} {name}".rstrip(),
                 metadata={"ov_device": "CPU"},
             )
         )
