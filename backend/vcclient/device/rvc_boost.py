@@ -14,16 +14,24 @@ formant warping, Mel quantization, and progressively trimmed RVC into one static
   `openvino` GPU `RMVPE`) with double-buffered host `IOBinding`.
 - `cpu`: per-channel `QUInt8` embedder `MatMul` dynamic quantization via `CpuOnnxCacheDir`, FCPE STFT-to-Conv1D, and
   double-buffered host `IOBinding`; ORT stops spinning workers after each inference.
-- `mlx`: selective FP16, baked `rvc_p_len`, `STFT -> Conv1D` rewrite for F0 models, static `RMVPE`
+- `mlx`: selective FP16, baked `rvc_p_len`, `STFT -> Conv1D` rewrite for F0 models, 1D->2D
+  `ConvTranspose` promotion (`rewrite_1d_conv_transpose_to_2d`), static `RMVPE`
   `/rmvpe/model/unet/intermediate/` 3x3 `Conv` lowering to `Im2Col + MatMul`
-  (`rewrite_rmvpe_intermediate_conv3x3_to_im2col_matmul`), and RVC `/enc_p/` and `/flow/` 1D `Conv`
+  (`rewrite_rmvpe_intermediate_conv3x3_to_im2col_matmul`), RVC `/enc_p/` and `/flow/` 1D `Conv`
   lowering (excluding `cond_layer`) to `Im2Col + MatMul`
-  (`rewrite_rvc_enc_flow_conv1d_to_im2col_matmul`) with double-buffered host `IOBinding`.
-- `webgpu`: static `ORT_ENABLE_BASIC` pre-optimization before selective FP16, baked `rvc_p_len`,
+  (`rewrite_rvc_enc_flow_conv1d_to_im2col_matmul`), and high-channel RVC decoder resblock 1D `Conv`
+  lowering in NCL layout (`rewrite_rvc_dec_resblock_conv1d_to_im2col_matmul` when `dec_frames <= 32`)
+  with double-buffered host `IOBinding`.
+- `webgpu`: static `ORT_ENABLE_BASIC` pre-optimization before selective FP16 (keeping `AstraF0`
+  in pure FP32 to avoid `Cast` ping-pong around `Gemm`/`RMSNorm`), embedder and RVC `enc_p` QKV
+  projection fusion (`fuse_embedder_qkv_gemms`, `fuse_rvc_enc_p_qkv_convs`), baked `rvc_p_len`,
   `STFT -> Conv1D` rewrite for F0 models, compact static `RMVPE` `BiGRU` parallel unrolling
   (`rewrite_static_bigru_to_unrolled`), in-graph GPU PRNG (`rewrite_webgpu_cpu_fallback_nodes`),
+  contiguous 4D `Conv`/`ConvTranspose` island promotion (`promote_1d_conv_islands_to_2d`),
   `enableInt64=1`, and `enableGraphCapture=1` with dual `gpu_graph_id` ping-pong on `"webgpu"`
   `OrtValue`s (single-H2D / single-D2H steady state).
+- All Boost EPs: static embedder `pos_conv_embed` dead-tap kernel trimming
+  (`trim_static_pos_conv_embed`).
 - CPU fallback: double-buffered host `IOBinding`.
 """
 
@@ -57,6 +65,7 @@ from .boost_index import (
 )
 from .data_types import DeviceConfig
 from .fp16_patch import (
+    convert_astraf0_to_selective_fp16,
     convert_embedder_to_selective_fp16,
     convert_fcpe_to_selective_fp16,
     convert_rvc_to_selective_fp16,
@@ -68,13 +77,16 @@ from .tensorrt_rtx_patch import _convert_rmvpe_resunet_to_fp16
 
 BoostOnnxCacheDir = Path(tempfile.gettempdir()) / "vcclient" / "boost_onnx_cache"
 BOOST_CACHE_MAX_ENTRIES = 2
-BOOST_RECIPE_VERSION = "v16"
+BOOST_RECIPE_VERSION = "v22"
 
 _RMVPE_HOP_SAMPLES = 160
 _RMVPE_BLOCK_FRAMES = 32
 _RMVPE_BLOCK_SAMPLES = _RMVPE_HOP_SAMPLES * _RMVPE_BLOCK_FRAMES
 _RMVPE_THRESHOLD_VALUE = 0.3
 _FCPE_MIN_SAMPLES = 3200
+_ASTRAF0_MIN_SAMPLES = 1600
+_MLX_DEC_IM2COL_MIN_CHANNELS = 256
+_MLX_DEC_IM2COL_MAX_FRAMES = 32
 _F0_MIN = 50.0
 _F0_MAX = 1100.0
 _F0_MEL_MIN = 1127.0 * math.log(1.0 + _F0_MIN / 700.0)
@@ -417,6 +429,9 @@ def _probe_pitch_out_frames(
             },
         )[0]
         return (out_name, int(np.asarray(out).reshape(-1).shape[0]), th_rank)
+    if pitch_estimator_type == "astraf0":
+        out = sess.run([out_name], {"waveform": np.zeros((1, input_samples), dtype=np.float32)})[0]
+        return (out_name, int(np.asarray(out).reshape(-1).shape[0]), 0)
     out = sess.run([out_name], {"audio": np.zeros((1, input_samples, 1), dtype=np.float32)})[0]
     return (out_name, int(np.asarray(out).reshape(-1).shape[0]), 0)
 
@@ -632,6 +647,40 @@ def _append_f0_formant_warp_nodes(
             helper.make_node("Mul", [ph, f"{prefix}_frac"], [wh], name=f"{prefix}_mul_high"),
             helper.make_node("Add", [wl, wh], [lerp], name=f"{prefix}_lerp"),
             helper.make_node("Where", [both_v, lerp, near], [output_name], name=f"{prefix}_select"),
+        ]
+    )
+
+
+def _append_sanitize_f0_hz_nodes(
+    nodes: list[onnx.NodeProto],
+    inits: list[onnx.TensorProto],
+    *,
+    raw_f0_name: str,
+    output_name: str,
+    prefix: str,
+) -> None:
+    """Clamp non-finite (`NaN`, `+/-Inf`) and non-positive F0 Hz values to `0.0` without `IsNaN`.
+
+    Avoids an OpenVINO CPU (`2026.5.1`) bug where `Where -> IsNaN -> Where` zeroes out all frames.
+    """
+    flt_max = float(np.finfo(np.float32).max)
+    inits.extend(
+        [
+            helper.make_tensor(f"{prefix}_zero", TensorProto.FLOAT, [1], [0.0]),
+            helper.make_tensor(f"{prefix}_fmax", TensorProto.FLOAT, [1], [flt_max]),
+        ]
+    )
+    nodes.extend(
+        [
+            helper.make_node("Greater", [raw_f0_name, f"{prefix}_zero"], [f"{prefix}_gt0"], name=f"{prefix}_gt0"),
+            helper.make_node("Greater", [f"{prefix}_fmax", raw_f0_name], [f"{prefix}_fin"], name=f"{prefix}_fin"),
+            helper.make_node("And", [f"{prefix}_gt0", f"{prefix}_fin"], [f"{prefix}_ok"], name=f"{prefix}_ok"),
+            helper.make_node(
+                "Where",
+                [f"{prefix}_ok", raw_f0_name, f"{prefix}_zero"],
+                [output_name],
+                name=f"{prefix}_sanitize",
+            ),
         ]
     )
 
@@ -1072,8 +1121,8 @@ def rewrite_1d_conv_transpose_to_2d(graph: onnx.GraphProto) -> int:
 
     OpenVINO's Intel GPU plugin drops graph-wide 4D blocked layout optimization (`aBcd16b`) when a
     fused model also contains RMVPE's `GRU`, leaving 1D `ConvTranspose` nodes in 3D planar `abc`
-    format where oneDNN falls back to slow `ocl:ref:any` kernels. Explicit 2D promotion preserves
-    fast `jit:ir` deconvolution dispatch without changing model math.
+    format where oneDNN falls back to slow `ocl:ref:any` kernels. On MLX (Apple Silicon), 2D
+    promotion also selects faster Metal deconvolution kernels (especially RVC HiFi-GAN `ups.1`).
     """
     init_map = {init.name: init for init in graph.initializer if init.name}
     axis3_name = "__ct2d_axis3"
@@ -1529,6 +1578,158 @@ def rewrite_rvc_enc_flow_conv1d_to_im2col_matmul(
     return count
 
 
+def rewrite_rvc_dec_resblock_conv1d_to_im2col_matmul(
+    graph: onnx.GraphProto,
+    *,
+    scope_prefixes: tuple[str, ...] = ("/dec/resblocks.",),
+    min_channels: int = _MLX_DEC_IM2COL_MIN_CHANNELS,
+    max_kernel: int = 15,
+    fp32_name_substrings: tuple[str, ...] = ("m_source", "cond_layer", "dec/cond"),
+) -> int:
+    """Lower high-channel RVC decoder resblock 1D `Conv` nodes to NCL `Im2Col + MatMul` without `Transpose`.
+
+    Targets compute-dense stage-0 resblocks (`C_in >= 256`, `C_out >= 256`, short `L`) while leaving
+    long lower-channel decoder stages as native `Conv` to avoid `Slice`/`Concat` memory-bandwidth overhead.
+    """
+    init_map = {init.name: init for init in graph.initializer}
+    matched_indices: set[int] = set()
+    conv_meta: dict[int, tuple[int, int, int, int, int, int]] = {}
+
+    for idx, node in enumerate(graph.node):
+        name = node.name or ""
+        if node.op_type != "Conv" or not name.startswith(scope_prefixes):
+            continue
+        if any(sub in name for sub in fp32_name_substrings):
+            continue
+        if len(node.input) < 2:
+            continue
+        w_init = init_map.get(node.input[1])
+        if w_init is None or w_init.data_type != TensorProto.FLOAT or len(w_init.dims) != 3:
+            continue
+        c_out, c_in, k = (int(d) for d in w_init.dims)
+        if c_out < min_channels or c_in < min_channels or k < 2 or k > max_kernel:
+            continue
+        attrs = {a.name: helper.get_attribute_value(a) for a in node.attribute}
+        if attrs.get("auto_pad", b"NOTSET") not in (b"NOTSET", "NOTSET"):
+            continue
+        strides = list(attrs.get("strides", [1]))
+        pads = list(attrs.get("pads", [0, 0]))
+        dilations = list(attrs.get("dilations", [1]))
+        group = int(attrs.get("group", 1))
+        if group != 1 or strides != [1] or len(pads) != 2 or len(dilations) != 1:
+            continue
+        matched_indices.add(idx)
+        conv_meta[idx] = (c_out, c_in, k, int(pads[0]), int(pads[1]), int(dilations[0]))
+
+    if not matched_indices:
+        return 0
+
+    used_elsewhere: set[str] = set()
+    for idx, node in enumerate(graph.node):
+        if idx in matched_indices:
+            used_elsewhere.add(node.input[0])
+            for b_inp in node.input[2:]:
+                if b_inp and b_inp not in init_map:
+                    used_elsewhere.add(b_inp)
+        else:
+            used_elsewhere.update(node.input)
+
+    new_nodes: list[onnx.NodeProto] = []
+    new_inits: list[onnx.TensorProto] = []
+    replaced_inits: set[str] = set()
+    count = 0
+
+    for idx, node in enumerate(graph.node):
+        if idx not in matched_indices:
+            new_nodes.append(node)
+            continue
+
+        c_out, c_in, k, pad_l, pad_r, dil = conv_meta[idx]
+        w_name = node.input[1]
+        w_arr = numpy_helper.to_array(init_map[w_name]).astype(np.float32, copy=False)
+        b_name = node.input[2] if len(node.input) > 2 and node.input[2] else ""
+        base_name = node.name or f"rvc_dec_conv1d_{count}"
+        pfx = f"{base_name}__im1d"
+        replaced_inits.add(w_name)
+
+        if pad_l > 0 or pad_r > 0:
+            pad_name = f"{pfx}_pads"
+            zero_name = f"{pfx}_zero"
+            new_inits.extend(
+                [
+                    helper.make_tensor(pad_name, TensorProto.INT64, [6], [0, 0, pad_l, 0, 0, pad_r]),
+                    helper.make_tensor(zero_name, TensorProto.FLOAT, [], [0.0]),
+                ]
+            )
+            xp = f"{pfx}_xp"
+            new_nodes.append(helper.make_node("Pad", [node.input[0], pad_name, zero_name], [xp], name=f"{pfx}_pad"))
+        else:
+            xp = node.input[0]
+
+        ax2_name = f"{pfx}_ax2"
+        new_inits.append(helper.make_tensor(ax2_name, TensorProto.INT64, [1], [2]))
+        span = dil * (k - 1)
+        slice_outs: list[str] = []
+        for ki in range(k):
+            st = ki * dil
+            rem = span - st
+            if st == 0 and rem == 0:
+                slice_outs.append(xp)
+                continue
+            en = -rem if rem > 0 else _SLICE_END_INF
+            st_n = f"{pfx}_st_{ki}"
+            en_n = f"{pfx}_en_{ki}"
+            s_out = f"{pfx}_sl_{ki}"
+            new_inits.extend(
+                [
+                    helper.make_tensor(st_n, TensorProto.INT64, [1], [st]),
+                    helper.make_tensor(en_n, TensorProto.INT64, [1], [en]),
+                ]
+            )
+            new_nodes.append(helper.make_node("Slice", [xp, st_n, en_n, ax2_name], [s_out], name=f"{pfx}_sl_{ki}"))
+            slice_outs.append(s_out)
+
+        if len(slice_outs) == 1:
+            cat_out = slice_outs[0]
+        else:
+            cat_out = f"{pfx}_cat"
+            new_nodes.append(helper.make_node("Concat", slice_outs, [cat_out], axis=1, name=f"{pfx}_cat"))
+
+        w_mm = np.ascontiguousarray(w_arr.transpose(0, 2, 1).reshape(c_out, k * c_in), dtype=np.float32)
+        w_mm_name = f"{pfx}_W_mm"
+        new_inits.append(numpy_helper.from_array(w_mm, name=w_mm_name))
+
+        mm_out = f"{pfx}_mm" if b_name else node.output[0]
+        new_nodes.append(helper.make_node("MatMul", [w_mm_name, cat_out], [mm_out], name=f"{pfx}_mm"))
+        if b_name:
+            if b_name in init_map:
+                replaced_inits.add(b_name)
+                b_col = np.ascontiguousarray(
+                    numpy_helper.to_array(init_map[b_name]).astype(np.float32, copy=False).reshape(1, c_out, 1)
+                )
+                b_col_name = f"{pfx}_b_col"
+                new_inits.append(numpy_helper.from_array(b_col, name=b_col_name))
+                new_nodes.append(helper.make_node("Add", [mm_out, b_col_name], [node.output[0]], name=f"{pfx}_bias"))
+            else:
+                b_shp_name = f"{pfx}_bshp"
+                b_3d = f"{pfx}_b3d"
+                new_inits.append(helper.make_tensor(b_shp_name, TensorProto.INT64, [3], [1, c_out, 1]))
+                new_nodes.append(helper.make_node("Reshape", [b_name, b_shp_name], [b_3d], name=f"{pfx}_b_rshp"))
+                new_nodes.append(helper.make_node("Add", [mm_out, b_3d], [node.output[0]], name=f"{pfx}_bias"))
+        count += 1
+
+    dropped_inits = replaced_inits - used_elsewhere
+    del graph.node[:]
+    graph.node.extend(new_nodes)
+    del graph.value_info[:]
+    if dropped_inits:
+        kept_inits = [init for init in graph.initializer if init.name not in dropped_inits]
+        del graph.initializer[:]
+        graph.initializer.extend(kept_inits)
+    graph.initializer.extend(new_inits)
+    return count
+
+
 def rewrite_static_bigru_to_unrolled(
     graph: onnx.GraphProto,
     *,
@@ -1798,7 +1999,7 @@ def rewrite_static_bigru_to_unrolled(
     return rewritten
 
 
-def _optimize_static_onnx_basic(
+def optimize_static_onnx_basic(
     model: onnx.ModelProto,
     static_inputs: list[onnx.ValueInfoProto],
     extra_inits: list[onnx.TensorProto] | None = None,
@@ -2074,6 +2275,649 @@ def rewrite_webgpu_cpu_fallback_nodes(model: onnx.ModelProto) -> int:
     return n_rng
 
 
+_UNARY_4D_ISLAND_OPS = frozenset(
+    {
+        "LeakyRelu",
+        "Relu",
+        "Tanh",
+        "Sigmoid",
+        "Erf",
+        "Clip",
+        "Cast",
+        "Identity",
+        "InstanceNormalization",
+        "Sqrt",
+        "Exp",
+        "Abs",
+        "Neg",
+        "Sin",
+        "Cos",
+    }
+)
+_BINARY_4D_ISLAND_OPS = frozenset({"Add", "Sub", "Mul", "Div", "Pow", "Max", "Min"})
+
+
+def _is_inline_init(init: onnx.TensorProto) -> bool:
+    return init.data_location != TensorProto.EXTERNAL
+
+
+def trim_static_pos_conv_embed(graph: onnx.GraphProto, *, seq_len: int) -> int:
+    """Slice zero-padded dead kernel taps from static-shape `pos_conv_embed` grouped 1D `Conv`.
+
+    Returns the number of trimmed nodes. Safe no-op when `seq_len` is wide enough to touch every
+    kernel tap (e.g. `seq_len >= 64` for `k=128, pads=[64, 64]`) or when weights are external.
+    """
+    if seq_len <= 0:
+        return 0
+    init_map = {init.name: init for init in graph.initializer if init.name}
+    trimmed = 0
+
+    for idx, node in enumerate(graph.node):
+        if (
+            node.op_type != "Conv"
+            or node.domain not in ("", "ai.onnx")
+            or "pos_conv_embed" not in (node.name or "")
+            or len(node.input) < 2
+        ):
+            continue
+        w_init = init_map.get(node.input[1])
+        if w_init is None or not _is_inline_init(w_init) or len(w_init.dims) != 3:
+            continue
+        attrs = {a.name: helper.get_attribute_value(a) for a in node.attribute}
+        if attrs.get("auto_pad", b"NOTSET") not in (b"NOTSET", "NOTSET"):
+            continue
+        if list(attrs.get("strides", [1])) != [1] or list(attrs.get("dilations", [1])) != [1]:
+            continue
+        pads = list(attrs.get("pads", [0, 0]))
+        if len(pads) != 2:
+            continue
+
+        w_arr = numpy_helper.to_array(w_init)
+        if w_arr.ndim != 3:
+            continue
+        k = int(w_arr.shape[2])
+        pad_l, pad_r = int(pads[0]), int(pads[1])
+        l_out = seq_len + pad_l + pad_r - k + 1
+        if l_out <= 0:
+            continue
+        ki_min = max(0, pad_l - (l_out - 1))
+        ki_max = min(k - 1, pad_l + seq_len - 1)
+        if ki_min > ki_max or (ki_min == 0 and ki_max == k - 1):
+            continue
+
+        w_trim = np.ascontiguousarray(w_arr[:, :, ki_min : ki_max + 1])
+        new_k = int(w_trim.shape[2])
+        new_pad_l = pad_l - ki_min
+        new_pad_r = l_out - 1 - seq_len - new_pad_l + new_k
+        w_new_name = f"{node.input[1]}__trim_{idx}"
+        graph.initializer.append(numpy_helper.from_array(w_trim, name=w_new_name))
+        node.input[1] = w_new_name
+        for attr in list(node.attribute):
+            if attr.name in ("kernel_shape", "pads"):
+                node.attribute.remove(attr)
+        node.attribute.append(helper.make_attribute("kernel_shape", [new_k]))
+        node.attribute.append(helper.make_attribute("pads", [new_pad_l, new_pad_r]))
+        trimmed += 1
+
+    if trimmed > 0:
+        del graph.value_info[:]
+        prune_dead_nodes(graph)
+    return trimmed
+
+
+def promote_1d_conv_islands_to_2d(model: onnx.ModelProto) -> int:
+    """Promote contiguous 1D `Conv`/`ConvTranspose` chains to 4D `[N, C, 1, L]` (`OIHW`) islands.
+
+    Propagates 4D layout across adjacent elementwise, `Pad`, `Split`, `Concat`, and `Slice` ops
+    so `WebGpuExecutionProvider` hits its 4D-only `Im2ColMatMul` fast path without inserting
+    per-layer `Unsqueeze`/`Squeeze`/`Transpose` boundaries.
+    """
+    g = model.graph
+    _, shapes = _collect_graph_dtypes_and_shapes(model)
+    init_map = {init.name: init for init in g.initializer if init.name}
+    defined_3d: set[str] = {inp.name for inp in g.input if inp.name} | set(init_map.keys())
+    t4_of: dict[str, str] = {}
+    promoted_weights: dict[str, str] = {}
+    ax2_name = "__wgpu_island2d_ax2"
+    new_nodes: list[onnx.NodeProto] = []
+    new_inits: list[onnx.TensorProto] = []
+    count = 0
+
+    def _get_4d(t3: str, tag: str) -> str:
+        if t3 in t4_of:
+            return t4_of[t3]
+        init = init_map.get(t3)
+        if init is not None and _is_inline_init(init):
+            arr = numpy_helper.to_array(init)
+            if arr.ndim == 3:
+                arr4 = np.ascontiguousarray(arr[:, :, np.newaxis, :])
+            elif arr.ndim == 2:
+                arr4 = np.ascontiguousarray(arr[np.newaxis, :, np.newaxis, :])
+            else:
+                arr4 = arr
+            c4 = f"{t3}__init4d_{len(new_inits)}"
+            new_inits.append(numpy_helper.from_array(arr4, name=c4))
+            t4_of[t3] = c4
+            return c4
+        u4 = f"{tag}__u4_{len(t4_of)}"
+        new_nodes.append(helper.make_node("Unsqueeze", [t3, ax2_name], [u4], name=u4))
+        t4_of[t3] = u4
+        return u4
+
+    def _ensure_3d(t3: str) -> str:
+        if not t3 or t3 in defined_3d or t3 not in t4_of:
+            return t3
+        new_nodes.append(helper.make_node("Squeeze", [t4_of[t3], ax2_name], [t3], name=f"{t3}__sq3d"))
+        defined_3d.add(t3)
+        return t3
+
+    def _ok_for_4d(t_name: str) -> bool:
+        if t_name in t4_of:
+            return True
+        init = init_map.get(t_name)
+        if init is not None:
+            return _is_inline_init(init) and len(init.dims) <= 3
+        shp = shapes.get(t_name)
+        return shp is not None and len(shp) in (0, 1, 3)
+
+    def _lift_binary_operand(t_name: str, tag: str) -> str:
+        if t_name in t4_of:
+            return t4_of[t_name]
+        init = init_map.get(t_name)
+        if init is not None:
+            if len(init.dims) in (2, 3):
+                return _get_4d(t_name, tag)
+            return t_name
+        shp = shapes.get(t_name)
+        if shp is not None and len(shp) == 3:
+            return _get_4d(t_name, tag)
+        return _ensure_3d(t_name)
+
+    def _extract_1d_conv_attrs(node: onnx.NodeProto, w_dims: Sequence[int]) -> dict[str, Any] | None:
+        attrs_raw = {a.name: helper.get_attribute_value(a) for a in node.attribute}
+        allowed = {"kernel_shape", "strides", "pads", "dilations", "group", "auto_pad"}
+        if node.op_type == "ConvTranspose":
+            allowed.add("output_padding")
+        if any(k not in allowed for k in attrs_raw):
+            return None
+        auto_pad = attrs_raw.get("auto_pad", b"NOTSET")
+        if isinstance(auto_pad, bytes):
+            auto_pad_str = auto_pad.decode("utf-8", errors="ignore")
+        else:
+            auto_pad_str = str(auto_pad)
+        if auto_pad_str != "NOTSET":
+            return None
+        k = list(attrs_raw.get("kernel_shape", [int(w_dims[2])]))
+        s = list(attrs_raw.get("strides", [1]))
+        p = list(attrs_raw.get("pads", [0, 0]))
+        d = list(attrs_raw.get("dilations", [1]))
+        if len(k) != 1 or len(s) != 1 or len(p) != 2 or len(d) != 1:
+            return None
+        conv_attrs: dict[str, Any] = {
+            "kernel_shape": [1, int(k[0])],
+            "strides": [1, int(s[0])],
+            "pads": [0, int(p[0]), 0, int(p[1])],
+            "dilations": [1, int(d[0])],
+            "group": int(attrs_raw.get("group", 1)),
+        }
+        if node.op_type == "ConvTranspose" and "output_padding" in attrs_raw:
+            out_pad = list(attrs_raw["output_padding"])
+            if len(out_pad) != 1:
+                return None
+            if int(out_pad[0]) != 0:
+                conv_attrs["output_padding"] = [0, int(out_pad[0])]
+        return conv_attrs
+
+    for idx, n in enumerate(g.node):
+        is_std_op = n.domain in ("", "ai.onnx") and not any(a.type == onnx.AttributeProto.GRAPH for a in n.attribute)
+        if is_std_op:
+            op = n.op_type
+            # 1. 1D Conv / ConvTranspose -> 4D OIHW Conv / ConvTranspose
+            if (
+                op in ("Conv", "ConvTranspose")
+                and len(n.input) >= 2
+                and len(n.output) == 1
+                and n.output[0]
+                and n.input[1] in init_map
+            ):
+                w_init = init_map[n.input[1]]
+                if _is_inline_init(w_init) and len(w_init.dims) == 3:
+                    conv_attrs = _extract_1d_conv_attrs(n, [int(d) for d in w_init.dims])
+                    if conv_attrs is not None:
+                        w_name = n.input[1]
+                        w4_name = promoted_weights.get(w_name)
+                        if w4_name is None:
+                            w_arr = numpy_helper.to_array(w_init)
+                            w4_name = f"{w_name}__oihw"
+                            new_inits.append(
+                                numpy_helper.from_array(np.ascontiguousarray(w_arr[:, :, np.newaxis, :]), name=w4_name)
+                            )
+                            promoted_weights[w_name] = w4_name
+                        x4 = _get_4d(n.input[0], f"c_{idx}")
+                        out4 = f"{n.output[0]}__4d"
+                        ins = [x4, w4_name, *(_ensure_3d(x) if x else "" for x in n.input[2:])]
+                        new_nodes.append(
+                            helper.make_node(op, ins, [out4], name=f"{n.name or f'c_{idx}'}__2d", **conv_attrs)
+                        )
+                        t4_of[n.output[0]] = out4
+                        count += 1
+                        continue
+
+            # 2. Unary elementwise & InstanceNormalization (preserves 4D [N, C, 1, L])
+            if (
+                op in _UNARY_4D_ISLAND_OPS
+                and len(n.input) >= 1
+                and n.input[0] in t4_of
+                and len(n.output) == 1
+                and n.output[0]
+            ):
+                attrs = {a.name: helper.get_attribute_value(a) for a in n.attribute}
+                ins = [t4_of[n.input[0]], *(_ensure_3d(x) if x else "" for x in n.input[1:])]
+                out4 = f"{n.output[0]}__4d"
+                new_nodes.append(helper.make_node(op, ins, [out4], name=f"{n.name or f'u_{idx}'}__4d", **attrs))
+                t4_of[n.output[0]] = out4
+                continue
+
+            # 3. 3D Pad (pads length 6, no axes input) -> 4D Pad (pads length 8)
+            if (
+                op == "Pad"
+                and 2 <= len(n.input) <= 3
+                and len(n.output) == 1
+                and n.output[0]
+                and n.input[0] in t4_of
+                and n.input[1] in init_map
+                and _is_inline_init(init_map[n.input[1]])
+            ):
+                p_arr = numpy_helper.to_array(init_map[n.input[1]]).reshape(-1)
+                if len(p_arr) == 6:
+                    p4 = np.array(
+                        [p_arr[0], p_arr[1], 0, p_arr[2], p_arr[3], p_arr[4], 0, p_arr[5]],
+                        dtype=p_arr.dtype,
+                    )
+                    p4_name = f"__wgpu_pad4d_{idx}"
+                    new_inits.append(numpy_helper.from_array(p4, name=p4_name))
+                    attrs = {a.name: helper.get_attribute_value(a) for a in n.attribute}
+                    ins = [t4_of[n.input[0]], p4_name, *(_ensure_3d(x) if x else "" for x in n.input[2:])]
+                    out4 = f"{n.output[0]}__4d"
+                    new_nodes.append(
+                        helper.make_node("Pad", ins, [out4], name=f"{n.name or f'pad_{idx}'}__4d", **attrs)
+                    )
+                    t4_of[n.output[0]] = out4
+                    continue
+
+            # 4. Binary elementwise ops with compatible 3D / 2D-init / 1D / scalar operands
+            if (
+                op in _BINARY_4D_ISLAND_OPS
+                and len(n.input) == 2
+                and len(n.output) == 1
+                and n.output[0]
+                and (n.input[0] in t4_of or n.input[1] in t4_of)
+            ):
+                a, b = n.input[0], n.input[1]
+                if _ok_for_4d(a) and _ok_for_4d(b):
+                    qa = _lift_binary_operand(a, f"ba_{idx}")
+                    qb = _lift_binary_operand(b, f"bb_{idx}")
+                    out4 = f"{n.output[0]}__4d"
+                    new_nodes.append(helper.make_node(op, [qa, qb], [out4], name=f"{n.name or f'b_{idx}'}__4d"))
+                    t4_of[n.output[0]] = out4
+                    continue
+
+            # 5. Split on channel/time axis
+            if op == "Split" and len(n.input) >= 1 and n.input[0] in t4_of and all(n.output):
+                attrs = {a.name: helper.get_attribute_value(a) for a in n.attribute}
+                ax = int(attrs.get("axis", 0))
+                if ax in (1, 2, -1):
+                    attrs["axis"] = 1 if ax == 1 else 3
+                    outs4 = [f"{o}__4d" for o in n.output]
+                    ins = [t4_of[n.input[0]], *(_ensure_3d(x) if x else "" for x in n.input[1:])]
+                    new_nodes.append(
+                        helper.make_node("Split", ins, outs4, name=f"{n.name or f'sp_{idx}'}__4d", **attrs)
+                    )
+                    for o3, o4 in zip(n.output, outs4, strict=True):
+                        t4_of[o3] = o4
+                    continue
+
+            # 6. Concat of 3D tensors on channel/time axis
+            if op == "Concat" and len(n.output) == 1 and n.output[0] and any(x in t4_of for x in n.input):
+                attrs = {a.name: helper.get_attribute_value(a) for a in n.attribute}
+                ax = int(attrs.get("axis", 0))
+                if ax in (1, 2, -1) and all(
+                    x in t4_of
+                    or (x in init_map and _is_inline_init(init_map[x]) and len(init_map[x].dims) == 3)
+                    or (shapes.get(x) is not None and len(shapes[x]) == 3)
+                    for x in n.input
+                ):
+                    new_ax = 1 if ax == 1 else 3
+                    ins4 = [_get_4d(x, f"cat_{idx}") for x in n.input]
+                    out4 = f"{n.output[0]}__4d"
+                    new_nodes.append(
+                        helper.make_node("Concat", ins4, [out4], name=f"{n.name or f'cat_{idx}'}__4d", axis=new_ax)
+                    )
+                    t4_of[n.output[0]] = out4
+                    continue
+
+            # 7. Slice on channel/time axis with constant single-axis initializer
+            if (
+                op == "Slice"
+                and len(n.input) in (4, 5)
+                and len(n.output) == 1
+                and n.output[0]
+                and n.input[0] in t4_of
+                and n.input[3] in init_map
+                and _is_inline_init(init_map[n.input[3]])
+            ):
+                ax_arr = numpy_helper.to_array(init_map[n.input[3]]).reshape(-1)
+                if len(ax_arr) == 1 and int(ax_arr[0]) in (1, 2, -1):
+                    new_ax_val = 1 if int(ax_arr[0]) == 1 else 3
+                    ax_n = f"__wgpu_sl_ax_{idx}"
+                    new_inits.append(numpy_helper.from_array(np.array([new_ax_val], dtype=ax_arr.dtype), name=ax_n))
+                    ins = [
+                        t4_of[n.input[0]],
+                        _ensure_3d(n.input[1]),
+                        _ensure_3d(n.input[2]),
+                        ax_n,
+                        *(_ensure_3d(x) if x else "" for x in n.input[4:]),
+                    ]
+                    out4 = f"{n.output[0]}__4d"
+                    new_nodes.append(helper.make_node("Slice", ins, [out4], name=f"{n.name or f'sl_{idx}'}__4d"))
+                    t4_of[n.output[0]] = out4
+                    continue
+
+        # Default fallthrough: materialize 3D tensor(s) before non-4D op or subgraph capture.
+        for inp in n.input:
+            if inp:
+                _ensure_3d(inp)
+        for attr in n.attribute:
+            if attr.type == onnx.AttributeProto.GRAPH:
+                sub_refs: set[str] = set()
+                _collect_subgraph_inputs(attr.g, sub_refs)
+                for ref in sorted(sub_refs):
+                    _ensure_3d(ref)
+        new_nodes.append(n)
+        defined_3d.update(o for o in n.output if o)
+
+    if count == 0:
+        return 0
+
+    for out_vi in g.output:
+        if out_vi.name:
+            _ensure_3d(out_vi.name)
+
+    g.initializer.extend([numpy_helper.from_array(np.array([2], dtype=np.int64), name=ax2_name), *new_inits])
+    del g.node[:]
+    g.node.extend(new_nodes)
+    del g.value_info[:]
+    prune_dead_nodes(g)
+    return count
+
+
+def fuse_embedder_qkv_gemms(graph: onnx.GraphProto) -> int:
+    """Fuse per-layer attention Q/K/V `Gemm` projections into one `Gemm` + `Split`."""
+    nodes = list(graph.node)
+    init_map = {init.name: init for init in graph.initializer}
+    node_idx = {node.name: idx for idx, node in enumerate(nodes) if node.name}
+    prod_by_out = {out: node for node in nodes for out in node.output if out}
+
+    by_layer: dict[str, dict[str, onnx.NodeProto]] = {}
+    for node in nodes:
+        if node.op_type != "Gemm" or "/attention/" not in node.name:
+            continue
+        for proj in ("q_proj", "k_proj", "v_proj"):
+            if f"/{proj}/" in node.name:
+                layer_key = node.name.split("/attention/", 1)[0]
+                by_layer.setdefault(layer_key, {})[proj] = node
+                break
+
+    def _canonical_input_key(tensor_name: str) -> tuple[str, tuple[int, ...] | None] | None:
+        prod = prod_by_out.get(tensor_name)
+        if prod is not None and prod.op_type == "Reshape" and len(prod.input) == 2:
+            shape_init = init_map.get(prod.input[1])
+            if shape_init is not None:
+                shape_vals = tuple(int(v) for v in numpy_helper.to_array(shape_init).reshape(-1))
+                return (prod.input[0], shape_vals)
+        return (tensor_name, None)
+
+    def _gemm_attrs(node: onnx.NodeProto) -> dict[str, float | int]:
+        attrs = {a.name: helper.get_attribute_value(a) for a in node.attribute}
+        return {
+            "alpha": float(attrs.get("alpha", 1.0)),
+            "beta": float(attrs.get("beta", 1.0)),
+            "transA": int(attrs.get("transA", 0)),
+            "transB": int(attrs.get("transB", 0)),
+        }
+
+    skip_names: set[str] = set()
+    repl_at: dict[int, list[onnx.NodeProto]] = {}
+    new_inits: list[onnx.TensorProto] = []
+    fused = 0
+
+    for group in by_layer.values():
+        if set(group.keys()) != {"q_proj", "k_proj", "v_proj"}:
+            continue
+        nq, nk, nv = group["q_proj"], group["k_proj"], group["v_proj"]
+        if any(
+            not n.name or n.name not in node_idx or len(n.input) != 3 or len(n.output) != 1 or not all(n.input)
+            for n in (nq, nk, nv)
+        ):
+            continue
+        if not nq.output[0] or not nk.output[0] or not nv.output[0]:
+            continue
+
+        direct_same = nq.input[0] == nk.input[0] == nv.input[0]
+        if not direct_same:
+            kq, kk, kv = (
+                _canonical_input_key(nq.input[0]),
+                _canonical_input_key(nk.input[0]),
+                _canonical_input_key(nv.input[0]),
+            )
+            if kq is None or kq[1] is None or not (kq == kk == kv):
+                continue
+
+        attrs_q = _gemm_attrs(nq)
+        if attrs_q["transA"] != 0 or attrs_q != _gemm_attrs(nk) or attrs_q != _gemm_attrs(nv):
+            continue
+        if any(n.input[1] not in init_map or n.input[2] not in init_map for n in (nq, nk, nv)):
+            continue
+
+        weights = [numpy_helper.to_array(init_map[n.input[1]]) for n in (nq, nk, nv)]
+        biases = [numpy_helper.to_array(init_map[n.input[2]]) for n in (nq, nk, nv)]
+        if any(w.ndim != 2 for w in weights) or any(b.ndim != 1 for b in biases):
+            continue
+        if not (weights[0].dtype == weights[1].dtype == weights[2].dtype):
+            continue
+        if not (weights[0].shape == weights[1].shape == weights[2].shape):
+            continue
+        if not (biases[0].dtype == biases[1].dtype == biases[2].dtype):
+            continue
+        if not (biases[0].shape == biases[1].shape == biases[2].shape):
+            continue
+
+        dim = int(biases[0].shape[0])
+        cat_axis = 0 if attrs_q["transB"] else 1
+        w_qkv = np.ascontiguousarray(np.concatenate(weights, axis=cat_axis))
+        b_qkv = np.ascontiguousarray(np.concatenate(biases, axis=0))
+        pfx = f"__emb_qkv_{fused}"
+        new_inits.extend(
+            [
+                numpy_helper.from_array(w_qkv, f"{pfx}_w"),
+                numpy_helper.from_array(b_qkv, f"{pfx}_b"),
+                numpy_helper.from_array(np.array([dim, dim, dim], dtype=np.int64), f"{pfx}_sp"),
+            ]
+        )
+        if direct_same:
+            insert_idx = min(node_idx[nq.name], node_idx[nk.name], node_idx[nv.name])
+            chosen_input = nq.input[0]
+        else:
+            # All three inputs are duplicate Reshapes of the same upstream tensor.
+            # Pick the earliest Reshape output and insert immediately after it (never before it)
+            # so every downstream consumer stays topologically ordered.
+            reshape_nodes = [prod_by_out[n.input[0]] for n in (nq, nk, nv)]
+            chosen_reshape = min(reshape_nodes, key=lambda r: node_idx[r.name])
+            chosen_input = chosen_reshape.output[0]
+            insert_idx = max(
+                node_idx[chosen_reshape.name] + 1, min(node_idx[nq.name], node_idx[nk.name], node_idx[nv.name])
+            )
+        skip_names.update((nq.name, nk.name, nv.name))
+        repl_at.setdefault(insert_idx, []).extend(
+            [
+                helper.make_node(
+                    "Gemm",
+                    [chosen_input, f"{pfx}_w", f"{pfx}_b"],
+                    [f"{pfx}_out"],
+                    name=f"{pfx}_gemm",
+                    alpha=float(attrs_q["alpha"]),
+                    beta=float(attrs_q["beta"]),
+                    transA=int(attrs_q["transA"]),
+                    transB=int(attrs_q["transB"]),
+                ),
+                helper.make_node(
+                    "Split",
+                    [f"{pfx}_out", f"{pfx}_sp"],
+                    [nq.output[0], nk.output[0], nv.output[0]],
+                    axis=1,
+                    name=f"{pfx}_split",
+                ),
+            ]
+        )
+        fused += 1
+
+    if fused > 0:
+        out_nodes: list[onnx.NodeProto] = []
+        for idx, node in enumerate(nodes):
+            if idx in repl_at:
+                out_nodes.extend(repl_at[idx])
+            if node.name in skip_names:
+                continue
+            out_nodes.append(node)
+        graph.initializer.extend(new_inits)
+        del graph.node[:]
+        graph.node.extend(out_nodes)
+        del graph.value_info[:]
+        prune_dead_nodes(graph)
+    return fused
+
+
+def fuse_rvc_enc_p_qkv_convs(graph: onnx.GraphProto) -> int:
+    """Fuse RVC `enc_p` attention Q/K/V 1x1 `Conv` projections into one `Conv` + `Split`."""
+    nodes = list(graph.node)
+    init_map = {init.name: init for init in graph.initializer}
+    node_idx = {node.name: idx for idx, node in enumerate(nodes) if node.name}
+
+    by_layer: dict[str, dict[str, onnx.NodeProto]] = {}
+    for node in nodes:
+        if node.op_type != "Conv" or "enc_p/encoder/attn_layers." not in node.name:
+            continue
+        for proj in ("conv_q", "conv_k", "conv_v"):
+            token = f"/{proj}/"
+            if token in node.name:
+                layer_key = node.name.split(token, 1)[0]
+                by_layer.setdefault(layer_key, {})[proj] = node
+                break
+
+    def _conv_attrs(node: onnx.NodeProto) -> dict[str, Any]:
+        attrs = {a.name: helper.get_attribute_value(a) for a in node.attribute}
+        return {
+            "dilations": list(attrs.get("dilations", [1])),
+            "group": int(attrs.get("group", 1)),
+            "kernel_shape": list(attrs.get("kernel_shape", [1])),
+            "pads": list(attrs.get("pads", [0, 0])),
+            "strides": list(attrs.get("strides", [1])),
+        }
+
+    skip_names: set[str] = set()
+    repl_at: dict[int, list[onnx.NodeProto]] = {}
+    new_inits: list[onnx.TensorProto] = []
+    fused = 0
+
+    for group in by_layer.values():
+        if set(group.keys()) != {"conv_q", "conv_k", "conv_v"}:
+            continue
+        nq, nk, nv = group["conv_q"], group["conv_k"], group["conv_v"]
+        if any(
+            not n.name or n.name not in node_idx or len(n.input) != 3 or len(n.output) != 1 or not all(n.input)
+            for n in (nq, nk, nv)
+        ):
+            continue
+        if not nq.output[0] or not nk.output[0] or not nv.output[0]:
+            continue
+        if not (nq.input[0] == nk.input[0] == nv.input[0]):
+            continue
+
+        attrs_q = _conv_attrs(nq)
+        if (
+            attrs_q["group"] != 1
+            or attrs_q["kernel_shape"] != [1]
+            or attrs_q != _conv_attrs(nk)
+            or attrs_q != _conv_attrs(nv)
+        ):
+            continue
+        if any(n.input[1] not in init_map or n.input[2] not in init_map for n in (nq, nk, nv)):
+            continue
+
+        weights = [numpy_helper.to_array(init_map[n.input[1]]) for n in (nq, nk, nv)]
+        biases = [numpy_helper.to_array(init_map[n.input[2]]) for n in (nq, nk, nv)]
+        if any(w.ndim != 3 or w.shape[2] != 1 for w in weights) or any(b.ndim != 1 for b in biases):
+            continue
+        if not (weights[0].dtype == weights[1].dtype == weights[2].dtype):
+            continue
+        if not (weights[0].shape == weights[1].shape == weights[2].shape):
+            continue
+        if not (biases[0].dtype == biases[1].dtype == biases[2].dtype):
+            continue
+        if not (biases[0].shape == biases[1].shape == biases[2].shape):
+            continue
+
+        c_out = int(weights[0].shape[0])
+        if int(biases[0].shape[0]) != c_out:
+            continue
+        w_qkv = np.ascontiguousarray(np.concatenate(weights, axis=0))
+        b_qkv = np.ascontiguousarray(np.concatenate(biases, axis=0))
+        pfx = f"__rvc_qkv_{fused}"
+        new_inits.extend(
+            [
+                numpy_helper.from_array(w_qkv, f"{pfx}_w"),
+                numpy_helper.from_array(b_qkv, f"{pfx}_b"),
+                numpy_helper.from_array(np.array([c_out, c_out, c_out], dtype=np.int64), f"{pfx}_sp"),
+            ]
+        )
+        first_idx = min(node_idx[nq.name], node_idx[nk.name], node_idx[nv.name])
+        skip_names.update((nq.name, nk.name, nv.name))
+        repl_at.setdefault(first_idx, []).extend(
+            [
+                helper.make_node(
+                    "Conv",
+                    [nq.input[0], f"{pfx}_w", f"{pfx}_b"],
+                    [f"{pfx}_out"],
+                    name=f"{pfx}_conv",
+                    **attrs_q,
+                ),
+                helper.make_node(
+                    "Split",
+                    [f"{pfx}_out", f"{pfx}_sp"],
+                    [nq.output[0], nk.output[0], nv.output[0]],
+                    axis=1,
+                    name=f"{pfx}_split",
+                ),
+            ]
+        )
+        fused += 1
+
+    if fused > 0:
+        out_nodes: list[onnx.NodeProto] = []
+        for idx, node in enumerate(nodes):
+            if idx in repl_at:
+                out_nodes.extend(repl_at[idx])
+            if node.name in skip_names:
+                continue
+            out_nodes.append(node)
+        graph.initializer.extend(new_inits)
+        del graph.node[:]
+        graph.node.extend(out_nodes)
+        del graph.value_info[:]
+        prune_dead_nodes(graph)
+    return fused
+
+
 def _load_trimmed_rvc_model(
     rvc_path: Path,
     trim_plan: RvcTrimPlan,
@@ -2118,6 +2962,7 @@ def _build_boost_fused_file(
     rewrite_stft: bool = False,
     promote_conv_transpose_2d: bool = False,
     rewrite_rvc_enc_flow_im2col: bool = False,
+    rewrite_rvc_dec_im2col: bool = False,
     rewrite_rmvpe_im2col: bool = False,
     unroll_rmvpe_bigru: bool = False,
     boost_index: BoostIndexArtifact | None = None,
@@ -2138,7 +2983,7 @@ def _build_boost_fused_file(
     if promote_conv_transpose_2d:
         n_ct2d = rewrite_1d_conv_transpose_to_2d(rvc_model.graph)
         if n_ct2d > 0:
-            logger.info("Promoted %d RVC 1D ConvTranspose node(s) to 2D for OpenVINO.", n_ct2d)
+            logger.info("Promoted %d RVC 1D ConvTranspose node(s) to 2D.", n_ct2d)
 
     if rewrite_rvc_enc_flow_im2col:
         n_rvc_im2col = rewrite_rvc_enc_flow_conv1d_to_im2col_matmul(rvc_model.graph)
@@ -2146,6 +2991,14 @@ def _build_boost_fused_file(
             logger.info(
                 "Lowered %d RVC enc_p/flow 1D Conv node(s) to Im2Col+MatMul.",
                 n_rvc_im2col,
+            )
+
+    if rewrite_rvc_dec_im2col:
+        n_dec_im2col = rewrite_rvc_dec_resblock_conv1d_to_im2col_matmul(rvc_model.graph)
+        if n_dec_im2col > 0:
+            logger.info(
+                "Lowered %d RVC decoder stage-0 1D Conv node(s) to NCL Im2Col+MatMul.",
+                n_dec_im2col,
             )
 
     enc_frames = trim_plan.enc_frames
@@ -2163,7 +3016,7 @@ def _build_boost_fused_file(
             helper.make_tensor("p_len", TensorProto.INT64, [1], [enc_frames]),
             helper.make_tensor("sid", TensorProto.INT64, [1], [0]),
         ]
-        rvc_model = _optimize_static_onnx_basic(rvc_model, rvc_static_inputs, rvc_baked_inits)
+        rvc_model = optimize_static_onnx_basic(rvc_model, rvc_static_inputs, rvc_baked_inits)
         rvc_init_names = {init.name for init in rvc_model.graph.initializer}
         rvc_prebaked_ids = "p_len" in rvc_init_names and "sid" in rvc_init_names
 
@@ -2171,6 +3024,11 @@ def _build_boost_fused_file(
         rvc_model, n_rvc_fp16 = convert_rvc_to_selective_fp16(rvc_model)
         if n_rvc_fp16 > 0:
             logger.info("Converted %d RVC fused node(s) to selective FP16.", n_rvc_fp16)
+
+    if apply_webgpu_graph_patch:
+        n_rvc_qkv = fuse_rvc_enc_p_qkv_convs(rvc_model.graph)
+        if n_rvc_qkv > 0:
+            logger.info("Fused %d RVC enc_p QKV 1x1 Conv group(s) for WebGPU.", n_rvc_qkv)
 
     emb_out_frames = _probe_embedder_out_frames(embedder_path, embedder_output_name, convert_size)
     up_frames = emb_out_frames * 2
@@ -2186,9 +3044,16 @@ def _build_boost_fused_file(
     del emb_model.graph.output[:]
     emb_model.graph.output.extend(kept_emb_outs)
     prune_dead_nodes(emb_model.graph)
+    n_pos_trim = trim_static_pos_conv_embed(emb_model.graph, seq_len=emb_out_frames)
+    if n_pos_trim > 0:
+        logger.info(
+            "Trimmed %d embedder pos_conv_embed kernel(s) for static seq_len=%d.",
+            n_pos_trim,
+            emb_out_frames,
+        )
     if apply_webgpu_graph_patch:
         emb_in_name = emb_model.graph.input[0].name
-        emb_model = _optimize_static_onnx_basic(
+        emb_model = optimize_static_onnx_basic(
             emb_model,
             [helper.make_tensor_value_info(emb_in_name, TensorProto.FLOAT, [1, convert_size])],
         )
@@ -2196,6 +3061,11 @@ def _build_boost_fused_file(
         emb_model, n_emb_fp16 = convert_embedder_to_selective_fp16(emb_model)
         if n_emb_fp16 > 0:
             logger.info("Converted %d embedder fused node(s) to selective FP16.", n_emb_fp16)
+
+    if apply_webgpu_graph_patch:
+        n_emb_qkv = fuse_embedder_qkv_gemms(emb_model.graph)
+        if n_emb_qkv > 0:
+            logger.info("Fused %d embedder QKV Gemm group(s) for WebGPU.", n_emb_qkv)
 
     max_opset = max(17, _model_default_opset(emb_model), _model_default_opset(rvc_model))
     max_ir = max(8, int(emb_model.ir_version), int(rvc_model.ir_version))
@@ -2279,13 +3149,20 @@ def _build_boost_fused_file(
             nodes.append(helper.make_node("Identity", [aligned_feats], ["rvc_feats"], name="__boost_feats_id"))
 
     if is_f0:
-        assert pitch_path is not None and pitch_estimator_type in ("rmvpe", "fcpe")
+        assert pitch_path is not None and pitch_estimator_type in ("rmvpe", "fcpe", "astraf0")
         if pitch_estimator_type == "rmvpe":
             mode, f0_in_samples = compute_rmvpe_window_spec(convert_size, extra_frame_sec)
             f0_out_name_orig, f0_out_frames, th_rank = _probe_pitch_out_frames(
                 pitch_path, pitch_estimator_type, f0_in_samples
             )
             pitch_model = onnx.load(str(pitch_path))
+        elif pitch_estimator_type == "astraf0":
+            f0_in_samples = max(_ASTRAF0_MIN_SAMPLES, convert_size)
+            f0_out_name_orig, f0_out_frames, th_rank = _probe_pitch_out_frames(
+                pitch_path, pitch_estimator_type, f0_in_samples
+            )
+            pitch_model = onnx.load(str(pitch_path))
+            mode = "pad" if convert_size < _ASTRAF0_MIN_SAMPLES else "direct"
         else:
             f0_in_samples = max(_FCPE_MIN_SAMPLES, convert_size)
             f0_out_name_orig, f0_out_frames, th_rank = _probe_pitch_out_frames(
@@ -2319,7 +3196,7 @@ def _build_boost_fused_file(
                     if rewritten_stft > 0:
                         logger.info("Rewrote %d FCPE STFT node(s) to Conv1D DFT.", rewritten_stft)
                 fcpe_in_orig = orig_pitch_in_names[0]
-                pitch_model = _optimize_static_onnx_basic(
+                pitch_model = optimize_static_onnx_basic(
                     pitch_model,
                     [helper.make_tensor_value_info(fcpe_in_orig, TensorProto.FLOAT, [1, f0_in_samples, 1])],
                 )
@@ -2327,6 +3204,29 @@ def _build_boost_fused_file(
                 pitch_model, n_fcpe_fp16 = convert_fcpe_to_selective_fp16(pitch_model)
                 if n_fcpe_fp16 > 0:
                     logger.info("Converted %d FCPE Conformer fused node(s) to selective FP16.", n_fcpe_fp16)
+        elif pitch_estimator_type == "astraf0":
+            if promote_conv_transpose_2d:
+                n_astra_ct2d = rewrite_1d_conv_transpose_to_2d(pitch_model.graph)
+                if n_astra_ct2d > 0:
+                    logger.info(
+                        "Promoted %d AstraF0 1D ConvTranspose node(s) to 2D.",
+                        n_astra_ct2d,
+                    )
+            if apply_webgpu_graph_patch:
+                if effective_rewrite_stft:
+                    rewritten_stft = rewrite_stft_nodes_to_conv1d(pitch_model.graph)
+                    stft_rewritten_early = True
+                    if rewritten_stft > 0:
+                        logger.info("Rewrote %d AstraF0 STFT node(s) to Conv1D DFT.", rewritten_stft)
+                astraf0_in_orig = orig_pitch_in_names[0]
+                pitch_model = optimize_static_onnx_basic(
+                    pitch_model,
+                    [helper.make_tensor_value_info(astraf0_in_orig, TensorProto.FLOAT, [1, f0_in_samples])],
+                )
+            if apply_fp16_patch and not apply_webgpu_graph_patch:
+                pitch_model, n_astra_fp16 = convert_astraf0_to_selective_fp16(pitch_model)
+                if n_astra_fp16 > 0:
+                    logger.info("Converted %d AstraF0 backbone fused node(s) to selective FP16.", n_astra_fp16)
         elif apply_webgpu_graph_patch and pitch_estimator_type == "rmvpe":
             if effective_rewrite_stft:
                 rewritten_stft = rewrite_stft_nodes_to_conv1d(pitch_model.graph)
@@ -2340,7 +3240,7 @@ def _build_boost_fused_file(
                 if "threshold" in orig_pitch_in_names
                 else None
             )
-            pitch_model = _optimize_static_onnx_basic(
+            pitch_model = optimize_static_onnx_basic(
                 pitch_model,
                 [helper.make_tensor_value_info(rmv_wave_orig, TensorProto.FLOAT, [1, f0_in_samples])],
                 rmv_extra,
@@ -2431,6 +3331,36 @@ def _build_boost_fused_file(
                 )
             nodes.extend(pitch_model.graph.node)
             raw_f0_pref = "f0_" + f0_out_name_orig
+        elif pitch_estimator_type == "astraf0":
+            astra_in_name = "f0_" + pitch_in_names[0]
+            if mode == "pad":
+                pad_left = _ASTRAF0_MIN_SAMPLES - convert_size
+                inits.extend(
+                    [
+                        helper.make_tensor("__f0_astra_pad_spec", TensorProto.INT64, [4], [0, pad_left, 0, 0]),
+                        helper.make_tensor("__f0_astra_pad_val", TensorProto.FLOAT, [], [0.0]),
+                    ]
+                )
+                nodes.append(
+                    helper.make_node(
+                        "Pad",
+                        ["audio", "__f0_astra_pad_spec", "__f0_astra_pad_val"],
+                        [astra_in_name],
+                        name="__f0_astra_pad",
+                    )
+                )
+            else:
+                nodes.append(helper.make_node("Identity", ["audio"], [astra_in_name], name="__f0_astra_in"))
+            nodes.extend(pitch_model.graph.node)
+            astra_raw_pref = "f0_" + f0_out_name_orig
+            _append_sanitize_f0_hz_nodes(
+                nodes,
+                inits,
+                raw_f0_name=astra_raw_pref,
+                output_name="__f0_astra_sanitized",
+                prefix="__f0_astra",
+            )
+            raw_f0_pref = "__f0_astra_sanitized"
         else:
             fcpe_in_name = "f0_" + pitch_in_names[0]
             inits.append(helper.make_tensor("__f0_fcpe_shape", TensorProto.INT64, [3], [1, convert_size, 1]))
@@ -2461,28 +3391,12 @@ def _build_boost_fused_file(
                 )
             nodes.extend(pitch_model.graph.node)
             fcpe_raw_pref = "f0_" + f0_out_name_orig
-            inits.extend(
-                [
-                    helper.make_tensor("__f0_zero_s", TensorProto.FLOAT, [], [0.0]),
-                    helper.make_tensor("__f0_inf_s", TensorProto.FLOAT, [], [float("inf")]),
-                ]
-            )
-            nodes.extend(
-                [
-                    helper.make_node("IsNaN", [fcpe_raw_pref], ["__f0_isnan"], name="__f0_fcpe_isnan"),
-                    helper.make_node(
-                        "Clip",
-                        [fcpe_raw_pref, "__f0_zero_s", "__f0_inf_s"],
-                        ["__f0_clipped"],
-                        name="__f0_fcpe_clip",
-                    ),
-                    helper.make_node(
-                        "Where",
-                        ["__f0_isnan", "__f0_zero_s", "__f0_clipped"],
-                        ["__f0_fcpe_sanitized"],
-                        name="__f0_fcpe_sanitize",
-                    ),
-                ]
+            _append_sanitize_f0_hz_nodes(
+                nodes,
+                inits,
+                raw_f0_name=fcpe_raw_pref,
+                output_name="__f0_fcpe_sanitized",
+                prefix="__f0_fcpe",
             )
             raw_f0_pref = "__f0_fcpe_sanitized"
 
@@ -2651,6 +3565,9 @@ def _build_boost_fused_file(
         n_rng = rewrite_webgpu_cpu_fallback_nodes(model)
         if n_rng > 0:
             logger.info("Rewrote %d Random* node(s) to in-graph GPU PRNG for WebGPU.", n_rng)
+        n_conv2d = promote_1d_conv_islands_to_2d(model)
+        if n_conv2d > 0:
+            logger.info("Promoted %d 1D Conv/ConvTranspose node(s) into 4D islands for WebGPU.", n_conv2d)
     onnx.save(model, str(out_path))
 
     return (up_frames, out_samples)
@@ -3351,11 +4268,12 @@ def try_build_boost_fused_runner(
 
         embedder_path = prepare_module(embedder_path, "embedder", output=embedder_output_name)
         if is_f0 and pitch_path is not None and pitch_estimator_type:
-            samples = (
-                compute_rmvpe_window_spec(convert_size, extra_frame_sec)[1]
-                if pitch_estimator_type == "rmvpe"
-                else convert_size
-            )
+            if pitch_estimator_type == "rmvpe":
+                samples = compute_rmvpe_window_spec(convert_size, extra_frame_sec)[1]
+            elif pitch_estimator_type == "astraf0":
+                samples = max(_ASTRAF0_MIN_SAMPLES, convert_size)
+            else:
+                samples = convert_size
             pitch_path = prepare_module(pitch_path, pitch_estimator_type, samples=samples)
     is_trt_rtx = device.provider == "tensorrt_rtx"
     apply_cuda_cg = device.provider == "cuda"
@@ -3364,12 +4282,27 @@ def try_build_boost_fused_runner(
     apply_webgpu_cg = is_webgpu
     bake_p_len = device.provider in ("cuda", "openvino", "directml", "mlx", "webgpu")
     rewrite_stft = apply_cuda_cg or (
-        is_f0 and (is_mlx or is_webgpu or ((apply_ov or device.provider == "cpu") and pitch_estimator_type == "fcpe"))
+        is_f0
+        and (
+            is_mlx
+            or is_webgpu
+            or ((apply_ov or device.provider == "cpu") and pitch_estimator_type in ("fcpe", "astraf0"))
+        )
     )
-    promote_conv_transpose_2d = ov_cpu or (apply_ov and is_f0 and pitch_estimator_type == "rmvpe")
+    promote_conv_transpose_2d = (
+        is_mlx or ov_cpu or (apply_ov and is_f0 and pitch_estimator_type in ("rmvpe", "astraf0"))
+    )
     rewrite_rvc_enc_flow_im2col = is_mlx
+    rewrite_rvc_dec_im2col = is_mlx and trim_plan.dec_frames <= _MLX_DEC_IM2COL_MAX_FRAMES
     rewrite_rmvpe_im2col = is_mlx and is_f0 and pitch_estimator_type == "rmvpe"
-    unroll_bigru = is_webgpu and is_f0 and pitch_estimator_type == "rmvpe"
+    ov_gpu_lacks_gru = False
+    if apply_ov and is_f0 and pitch_estimator_type == "rmvpe":
+        ov_dev = device.metadata.get("ov_device")
+        if ov_dev:
+            from .providers.openvino import supports_openvino_gpu_gru
+
+            ov_gpu_lacks_gru = not supports_openvino_gpu_gru(str(ov_dev).upper())
+    unroll_bigru = is_f0 and pitch_estimator_type == "rmvpe" and (is_webgpu or ov_gpu_lacks_gru)
     apply_fp16 = apply_ov or device.provider in ("cuda", "tensorrt_rtx", "directml", "mlx", "webgpu")
     apply_cpu_embedder_quant = device.provider == "cpu"
     external_index_inputs = (boost_index is not None) and device.provider in ("cuda", "tensorrt_rtx")
@@ -3401,6 +4334,7 @@ def try_build_boost_fused_runner(
         "rewrite_stft": rewrite_stft,
         "promote_ct2d": promote_conv_transpose_2d,
         "rvc_enc_flow_im2col": rewrite_rvc_enc_flow_im2col,
+        "rvc_dec_im2col": rewrite_rvc_dec_im2col,
         "rmvpe_im2col": rewrite_rmvpe_im2col,
         "unroll_bigru": unroll_bigru,
         "fp16": apply_fp16,
@@ -3436,6 +4370,7 @@ def try_build_boost_fused_runner(
             rewrite_stft=rewrite_stft,
             promote_conv_transpose_2d=promote_conv_transpose_2d,
             rewrite_rvc_enc_flow_im2col=rewrite_rvc_enc_flow_im2col,
+            rewrite_rvc_dec_im2col=rewrite_rvc_dec_im2col,
             rewrite_rmvpe_im2col=rewrite_rmvpe_im2col,
             unroll_rmvpe_bigru=unroll_bigru,
             boost_index=boost_index,
@@ -3559,16 +4494,22 @@ __all__ = [
     "compute_formant_warp_spec",
     "compute_rmvpe_window_spec",
     "fold_fcpe_squeeze_if",
+    "fuse_embedder_qkv_gemms",
+    "fuse_rvc_enc_p_qkv_convs",
     "is_standard_boostable_rvc_graph",
+    "optimize_static_onnx_basic",
     "prefix_graph",
+    "promote_1d_conv_islands_to_2d",
     "prune_dead_nodes",
     "resolve_or_build_cached_onnx",
     "rewrite_1d_conv_transpose_to_2d",
     "rewrite_fcpe_splits_to_slices",
     "rewrite_rmvpe_intermediate_conv3x3_to_im2col_matmul",
+    "rewrite_rvc_dec_resblock_conv1d_to_im2col_matmul",
     "rewrite_rvc_enc_flow_conv1d_to_im2col_matmul",
     "rewrite_static_bigru_to_unrolled",
     "rewrite_stft_nodes_to_conv1d",
     "rewrite_webgpu_cpu_fallback_nodes",
+    "trim_static_pos_conv_embed",
     "try_build_boost_fused_runner",
 ]

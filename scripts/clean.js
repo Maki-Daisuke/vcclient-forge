@@ -25,6 +25,7 @@ const targets = [
   "frontend/test-results",
   "frontend/playwright-report",
   "modules",
+  "backend/vcclient/assets",
   "backend/.pytest_cache",
   "backend/.ruff_cache",
 ];

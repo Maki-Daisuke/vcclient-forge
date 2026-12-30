@@ -18,8 +18,10 @@ from onnx import TensorProto, helper, numpy_helper
 
 from tests.conftest import MinimalRvcOnnxModels
 from tests.test_rvc_progressive_trim import _build_structured_rvc_onnx
+from vcclient.device import device_selector
 from vcclient.device.data_types import DeviceConfig
 from vcclient.device.fp16_patch import convert_rvc_to_selective_fp16
+from vcclient.device.providers import cpu as cpu_provider
 from vcclient.device.providers import mlx as mlx_provider
 from vcclient.device.providers.mlx import (
     MLX_EP_NAME,
@@ -32,7 +34,9 @@ from vcclient.device.providers.mlx import (
 )
 from vcclient.device.rvc_boost import (
     _build_boost_fused_file,
+    rewrite_1d_conv_transpose_to_2d,
     rewrite_rmvpe_intermediate_conv3x3_to_im2col_matmul,
+    rewrite_rvc_dec_resblock_conv1d_to_im2col_matmul,
     rewrite_rvc_enc_flow_conv1d_to_im2col_matmul,
     try_build_boost_fused_runner,
 )
@@ -1004,3 +1008,457 @@ def test_live_mlx_rvc_enc_flow_im2col_fp16_parity(seq_len: int) -> None:
     assert MLX_EP_NAME in mlx_sess.get_providers()
     mlx_out = mlx_sess.run(None, {"x": x})[0]
     np.testing.assert_allclose(mlx_out, ref_out, atol=1e-2)
+
+
+def _build_synthetic_rvc_dec_resblock_onnx(
+    *,
+    k: int = 3,
+    dil: int = 1,
+    has_bias: bool = True,
+    high_ch: int = 16,
+    low_ch: int = 8,
+    include_conv_transpose: bool = False,
+    seed: int = 31,
+) -> onnx.ModelProto:
+    rng = np.random.default_rng(seed)
+    pad = (k - 1) * dil // 2
+    x_vi = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, high_ch, "time"])
+    y_vi = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, low_ch, "out_time"])
+
+    inits = [
+        numpy_helper.from_array(rng.standard_normal((high_ch, high_ch, k), dtype=np.float32) * 0.1, name="w_rb0"),
+        numpy_helper.from_array(rng.standard_normal((high_ch, high_ch, 1), dtype=np.float32) * 0.1, name="w_cond"),
+        numpy_helper.from_array(rng.standard_normal((low_ch, high_ch, 1), dtype=np.float32) * 0.1, name="w_down"),
+        numpy_helper.from_array(rng.standard_normal((low_ch, low_ch, 3), dtype=np.float32) * 0.1, name="w_rb3"),
+    ]
+    rb0_inputs = ["x", "w_rb0"]
+    if has_bias:
+        inits.append(numpy_helper.from_array(rng.standard_normal((high_ch,), dtype=np.float32) * 0.1, name="b_rb0"))
+        rb0_inputs.append("b_rb0")
+
+    nodes = [
+        helper.make_node(
+            "Conv",
+            rb0_inputs,
+            ["h0"],
+            name="/dec/resblocks.0/convs1.0/Conv",
+            kernel_shape=[k],
+            strides=[1],
+            pads=[pad, pad],
+            dilations=[dil],
+        ),
+        helper.make_node(
+            "Conv",
+            ["h0", "w_cond"],
+            ["h_cond"],
+            name="/dec/cond/Conv",
+            kernel_shape=[1],
+            strides=[1],
+            pads=[0, 0],
+        ),
+    ]
+    down_in = "h_cond"
+    if include_conv_transpose:
+        inits.append(
+            numpy_helper.from_array(rng.standard_normal((high_ch, low_ch, 4), dtype=np.float32) * 0.1, name="w_up")
+        )
+        nodes.append(
+            helper.make_node(
+                "ConvTranspose",
+                [down_in, "w_up"],
+                ["h_down"],
+                name="/dec/ups.0/ConvTranspose",
+                kernel_shape=[4],
+                strides=[2],
+                pads=[1, 1],
+            )
+        )
+    else:
+        nodes.append(
+            helper.make_node(
+                "Conv",
+                [down_in, "w_down"],
+                ["h_down"],
+                name="/dec/down/Conv",
+                kernel_shape=[1],
+                strides=[1],
+                pads=[0, 0],
+            )
+        )
+    nodes.append(
+        helper.make_node(
+            "Conv",
+            ["h_down", "w_rb3"],
+            ["y"],
+            name="/dec/resblocks.3/convs1.0/Conv",
+            kernel_shape=[3],
+            strides=[1],
+            pads=[1, 1],
+        )
+    )
+    graph = helper.make_graph(nodes, "synthetic_rvc_dec_rb", [x_vi], [y_vi], initializer=inits)
+    return helper.make_model(graph, ir_version=9, opset_imports=[helper.make_opsetid("", 18)])
+
+
+@pytest.mark.parametrize(
+    ("k", "dil", "has_bias"),
+    [
+        (3, 1, True),
+        (7, 3, True),
+        (11, 5, False),
+    ],
+    ids=["k3_d1_bias", "k7_d3_bias", "k11_d5_nobias"],
+)
+def test_rewrite_rvc_dec_resblock_conv1d_to_im2col_matmul(
+    k: int,
+    dil: int,
+    has_bias: bool,
+) -> None:
+    orig_model = _build_synthetic_rvc_dec_resblock_onnx(k=k, dil=dil, has_bias=has_bias, high_ch=16, low_ch=8)
+    rewritten = onnx.ModelProto()
+    rewritten.CopyFrom(orig_model)
+    lowered = rewrite_rvc_dec_resblock_conv1d_to_im2col_matmul(rewritten.graph, min_channels=16)
+    assert lowered == 1
+    onnx.checker.check_model(rewritten)
+
+    assert not any(n.op_type == "Transpose" for n in rewritten.graph.node)
+    conv_names = [n.name for n in rewritten.graph.node if n.op_type == "Conv"]
+    assert conv_names == ["/dec/cond/Conv", "/dec/down/Conv", "/dec/resblocks.3/convs1.0/Conv"]
+    init_names = {init.name for init in rewritten.graph.initializer}
+    assert "w_rb0" not in init_names
+    if has_bias:
+        assert "b_rb0" not in init_names
+    assert {"w_cond", "w_down", "w_rb3"}.issubset(init_names)
+
+    so = ort.SessionOptions()
+    so.log_severity_level = 3
+    ref_sess = ort.InferenceSession(orig_model.SerializeToString(), so, providers=["CPUExecutionProvider"])
+    im_sess = ort.InferenceSession(rewritten.SerializeToString(), so, providers=["CPUExecutionProvider"])
+    fp16_model, converted = convert_rvc_to_selective_fp16(rewritten)
+    assert converted > 0
+    onnx.checker.check_model(fp16_model)
+    fp16_inits = {init.name: init for init in fp16_model.graph.initializer}
+    im_w = [v for name, v in fp16_inits.items() if "__im1d_W_mm" in name]
+    assert len(im_w) == 1 and im_w[0].data_type == TensorProto.FLOAT16
+    if has_bias:
+        im_b = [v for name, v in fp16_inits.items() if "__im1d_b_col" in name]
+        assert len(im_b) == 1 and im_b[0].data_type == TensorProto.FLOAT16
+    assert fp16_inits["w_cond"].data_type == TensorProto.FLOAT
+    fp16_sess = ort.InferenceSession(fp16_model.SerializeToString(), so, providers=["CPUExecutionProvider"])
+
+    rng = np.random.default_rng(19 + k + dil)
+    for seq_len in (24, 60):
+        x = rng.standard_normal((1, 16, seq_len), dtype=np.float32)
+        ref_out = ref_sess.run(None, {"x": x})[0]
+        im_out = im_sess.run(None, {"x": x})[0]
+        fp16_out = fp16_sess.run(None, {"x": x})[0]
+        np.testing.assert_allclose(im_out, ref_out, atol=1e-5)
+        np.testing.assert_allclose(fp16_out, ref_out, atol=1e-2)
+
+
+@pytest.mark.skipif(not is_mlx_available(), reason="Requires macOS Apple Silicon with Metal GPU and MLX EP")
+def test_live_mlx_rvc_dec_im2col_and_ct2d_fp16_parity() -> None:
+    orig_model = _build_synthetic_rvc_dec_resblock_onnx(
+        k=7, dil=3, has_bias=True, high_ch=16, low_ch=8, include_conv_transpose=True
+    )
+    patched = onnx.ModelProto()
+    patched.CopyFrom(orig_model)
+    assert rewrite_1d_conv_transpose_to_2d(patched.graph) == 1
+    assert rewrite_rvc_dec_resblock_conv1d_to_im2col_matmul(patched.graph, min_channels=16) == 1
+    patched, _ = convert_rvc_to_selective_fp16(patched)
+
+    rng = np.random.default_rng(209)
+    x = rng.standard_normal((1, 16, 40), dtype=np.float32)
+    so_cpu = ort.SessionOptions()
+    so_cpu.log_severity_level = 3
+    ref_out = ort.InferenceSession(orig_model.SerializeToString(), so_cpu, providers=["CPUExecutionProvider"]).run(
+        None, {"x": x}
+    )[0]
+
+    mlx_sess, providers, _ = _mlx_device().create_session(patched.SerializeToString())
+    assert MLX_EP_NAME in providers
+    assert MLX_EP_NAME in mlx_sess.get_providers()
+    mlx_out = mlx_sess.run(None, {"x": x})[0]
+    np.testing.assert_allclose(mlx_out, ref_out, atol=1e-2)
+
+
+def test_mlx_boost_mode_promotes_ct2d_and_gates_dec_im2col(
+    tmp_path: Path,
+    synthetic_rvc_modules: MinimalRvcOnnxModels,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("vcclient.device.rvc_boost.BoostOnnxCacheDir", tmp_path / "boost_cache")
+    mlx_dev = _mlx_device()
+    rng = np.random.default_rng(55)
+
+    # Synthetic AstraF0 graph containing a 1D grouped ConvTranspose (/network/up/ConvTranspose).
+    astra_src = tmp_path / "astraf0_ct1d.onnx"
+    wav_in = helper.make_tensor_value_info("waveform", TensorProto.FLOAT, [1, "samples"])
+    f0_out = helper.make_tensor_value_info("f0_hz", TensorProto.FLOAT, [1, "frames"])
+    astra_inits = [
+        helper.make_tensor("ax1", TensorProto.INT64, [1], [1]),
+        numpy_helper.from_array(rng.standard_normal((4, 1, 4), dtype=np.float32) * 0.1, name="w_astra_ct"),
+        helper.make_tensor("zero_f", TensorProto.FLOAT, [1], [0.0]),
+        helper.make_tensor("hz_base", TensorProto.FLOAT, [1], [220.0]),
+    ]
+    astra_nodes = [
+        helper.make_node("Unsqueeze", ["waveform", "ax1"], ["w3d"]),
+        helper.make_node("AveragePool", ["w3d"], ["pooled"], kernel_shape=[160], strides=[160]),
+        helper.make_node("Concat", ["pooled", "pooled", "pooled", "pooled"], ["tiled_c4"], axis=1),
+        helper.make_node(
+            "ConvTranspose",
+            ["tiled_c4", "w_astra_ct"],
+            ["ct_out"],
+            name="/network/up/ConvTranspose",
+            kernel_shape=[4],
+            strides=[1],
+            pads=[1, 1],
+            group=4,
+        ),
+        helper.make_node("ReduceMean", ["ct_out", "ax1"], ["ct_mean"], keepdims=0),
+        helper.make_node("Mul", ["ct_mean", "zero_f"], ["ct_z"]),
+        helper.make_node("Slice", ["ct_z", "s0", "e_inf", "ax1"], ["ct_trim"]),
+        helper.make_node("Add", ["ct_trim", "hz_base"], ["f0_hz"]),
+    ]
+    astra_inits.extend(
+        [
+            helper.make_tensor("s0", TensorProto.INT64, [1], [0]),
+            helper.make_tensor("e_inf", TensorProto.INT64, [1], [2147483647]),
+        ]
+    )
+    astra_graph = helper.make_graph(astra_nodes, "astraf0_ct1d", [wav_in], [f0_out], initializer=astra_inits)
+    onnx.save(helper.make_model(astra_graph, ir_version=9, opset_imports=[helper.make_opsetid("", 18)]), astra_src)
+
+    # Synthetic RVC graph with 256-ch /dec/resblocks.0/convs1.0/Conv and 1D ConvTranspose (/dec/ups.0/ConvTranspose).
+    rvc_src = tmp_path / "rvc_ct2d_dec256.onnx"
+    emb_ch, dec_ch, upsample = 768, 256, 400
+    feats = helper.make_tensor_value_info("feats", TensorProto.FLOAT, [1, "time", emb_ch])
+    p_len = helper.make_tensor_value_info("p_len", TensorProto.INT64, [1])
+    pitch = helper.make_tensor_value_info("pitch", TensorProto.INT64, [1, "time"])
+    pitchf = helper.make_tensor_value_info("pitchf", TensorProto.FLOAT, [1, "time"])
+    sid = helper.make_tensor_value_info("sid", TensorProto.INT64, [1])
+    audio_out = helper.make_tensor_value_info("audio", TensorProto.FLOAT, [1, 1, "samples"])
+    rvc_inits = [
+        numpy_helper.from_array(rng.standard_normal((dec_ch, emb_ch, 1), dtype=np.float32) * 0.05, name="w_pre"),
+        numpy_helper.from_array(rng.standard_normal((dec_ch, dec_ch, 3), dtype=np.float32) * 0.05, name="w_rb0"),
+        numpy_helper.from_array(rng.standard_normal((dec_ch, 1, 3), dtype=np.float32) * 0.05, name="w_rvc_ct"),
+        helper.make_tensor("ax1", TensorProto.INT64, [1], [1]),
+        helper.make_tensor("zero_f", TensorProto.FLOAT, [1], [0.0]),
+        helper.make_tensor("tile_reps", TensorProto.INT64, [3], [1, 1, upsample]),
+        helper.make_tensor("out_shp", TensorProto.INT64, [3], [1, 1, -1]),
+    ]
+    rvc_nodes = [
+        helper.make_node("Transpose", ["feats"], ["f_ncl"], perm=[0, 2, 1]),
+        helper.make_node(
+            "Conv", ["f_ncl", "w_pre"], ["h_pre"], name="/dec/conv_pre/Conv", kernel_shape=[1], strides=[1], pads=[0, 0]
+        ),
+        helper.make_node(
+            "Conv",
+            ["h_pre", "w_rb0"],
+            ["h_rb0"],
+            name="/dec/resblocks.0/convs1.0/Conv",
+            kernel_shape=[3],
+            strides=[1],
+            pads=[1, 1],
+        ),
+        helper.make_node(
+            "ConvTranspose",
+            ["h_rb0", "w_rvc_ct"],
+            ["h_up"],
+            name="/dec/ups.0/ConvTranspose",
+            kernel_shape=[3],
+            strides=[1],
+            pads=[1, 1],
+        ),
+        helper.make_node("Slice", ["h_up", "s0", "e_inf", "ax2"], ["h_up_t"]),
+        helper.make_node("Cast", ["p_len"], ["pl_f"], to=TensorProto.FLOAT),
+        helper.make_node("Cast", ["sid"], ["sid_f"], to=TensorProto.FLOAT),
+        helper.make_node("Add", ["pl_f", "sid_f"], ["ps_sum"]),
+        helper.make_node("Mul", ["ps_sum", "zero_f"], ["ps_z"]),
+        helper.make_node("Cast", ["pitch"], ["p_f"], to=TensorProto.FLOAT),
+        helper.make_node("Add", ["p_f", "pitchf"], ["pf_sum"]),
+        helper.make_node("Mul", ["pf_sum", "zero_f"], ["pf_z"]),
+        helper.make_node("Unsqueeze", ["pf_z", "ax1"], ["pf_3d"]),
+        helper.make_node("Add", ["h_up_t", "pf_3d"], ["m1"]),
+        helper.make_node("Add", ["m1", "ps_z"], ["m2"]),
+        helper.make_node("Tile", ["m2", "tile_reps"], ["tiled"]),
+        helper.make_node("Reshape", ["tiled", "out_shp"], ["audio"]),
+    ]
+    rvc_inits.extend(
+        [
+            helper.make_tensor("s0", TensorProto.INT64, [1], [0]),
+            helper.make_tensor("e_inf", TensorProto.INT64, [1], [2147483647]),
+            helper.make_tensor("ax2", TensorProto.INT64, [1], [2]),
+        ]
+    )
+    rvc_graph = helper.make_graph(
+        rvc_nodes, "rvc_ct2d_dec256", [feats, p_len, pitch, pitchf, sid], [audio_out], initializer=rvc_inits
+    )
+    onnx.save(helper.make_model(rvc_graph, ir_version=9, opset_imports=[helper.make_opsetid("", 18)]), rvc_src)
+
+    real_create_session = ort.InferenceSession
+
+    def fake_create_mlx_session(
+        self: DeviceConfig,
+        model_payload: str | bytes | Path,
+        patch_type: str | None = None,
+        so: ort.SessionOptions | None = None,
+        **kwargs: Any,
+    ) -> tuple[Any, list[str], list[dict[str, Any]]]:
+        del self, patch_type, kwargs
+        cpu_sess = real_create_session(
+            str(model_payload) if isinstance(model_payload, Path) else model_payload,
+            sess_options=so,
+            providers=["CPUExecutionProvider"],
+        )
+
+        class FakeMlxBackedSession:
+            def get_providers(self) -> list[str]:
+                return [MLX_EP_NAME, "CPUExecutionProvider"]
+
+            def __getattr__(self, attr: str) -> Any:
+                return getattr(cpu_sess, attr)
+
+        return (
+            wrap_mlx_session(FakeMlxBackedSession()),  # type: ignore[arg-type]
+            [MLX_EP_NAME, "CPUExecutionProvider"],
+            [{}, {}],
+        )
+
+    monkeypatch.setattr(DeviceConfig, "create_session", fake_create_mlx_session)
+
+    # Short chunk (dec_frames <= 32): promotes both ConvTranspose nodes to 4D and lowers /dec/resblocks.0/.
+    short_plan = calculate_rvc_trim_plan(chunk_sec=0.08, extra_frame_sec=0.31, max_formant_shift=0.0)
+    assert short_plan.dec_frames <= 32
+    short_runner = try_build_boost_fused_runner(
+        device=mlx_dev,
+        embedder_path=synthetic_rvc_modules.embedder,
+        embedder_output_name="unit12",
+        emb_channels=emb_ch,
+        pitch_path=astra_src,
+        pitch_estimator_type="astraf0",
+        rvc_path=rvc_src,
+        is_f0=True,
+        convert_size=7040,
+        hop_frames=8,
+        extra_frame_sec=0.31,
+        sample_rate=40000,
+        trim_plan=short_plan,
+        formant_shift=0.0,
+    )
+    assert short_runner is not None
+    m_short = onnx.load(str(short_runner.cache_path), load_external_data=False)
+    init_short = {t.name: t for t in m_short.graph.initializer}
+    ct_short = [n for n in m_short.graph.node if n.op_type == "ConvTranspose"]
+    assert len(ct_short) == 2
+    assert all(len(init_short[n.input[1]].dims) == 4 for n in ct_short)
+    assert any("__im1d_mm" in (n.name or "") and "resblocks.0" in (n.name or "") for n in m_short.graph.node)
+    assert not any(n.op_type == "Conv" and "resblocks.0" in (n.name or "") for n in m_short.graph.node)
+
+    # Long chunk (dec_frames > 32): keeps ConvTranspose 2D promotion, skips /dec/resblocks.0/ Im2Col.
+    long_plan = calculate_rvc_trim_plan(chunk_sec=0.50, extra_frame_sec=0.31, max_formant_shift=0.0)
+    assert long_plan.dec_frames > 32
+    long_runner = try_build_boost_fused_runner(
+        device=mlx_dev,
+        embedder_path=synthetic_rvc_modules.embedder,
+        embedder_output_name="unit12",
+        emb_channels=emb_ch,
+        pitch_path=astra_src,
+        pitch_estimator_type="astraf0",
+        rvc_path=rvc_src,
+        is_f0=True,
+        convert_size=13600,
+        hop_frames=50,
+        extra_frame_sec=0.31,
+        sample_rate=40000,
+        trim_plan=long_plan,
+        formant_shift=0.0,
+    )
+    assert long_runner is not None
+    m_long = onnx.load(str(long_runner.cache_path), load_external_data=False)
+    init_long = {t.name: t for t in m_long.graph.initializer}
+    ct_long = [n for n in m_long.graph.node if n.op_type == "ConvTranspose"]
+    assert len(ct_long) == 2
+    assert all(len(init_long[n.input[1]].dims) == 4 for n in ct_long)
+    assert any(n.op_type == "Conv" and "resblocks.0" in (n.name or "") for n in m_long.graph.node)
+    assert not any("__im1d_mm" in (n.name or "") and "resblocks.0" in (n.name or "") for n in m_long.graph.node)
+
+
+def test_mlx_standard_mode_routes_astraf0_to_cpu_conv1d(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cpu_cache = tmp_path / "cpu_cache"
+    mlx_cache = tmp_path / "mlx_cache"
+    monkeypatch.setattr(cpu_provider, "CpuOnnxCacheDir", cpu_cache)
+    monkeypatch.setattr(mlx_provider, "MlxCacheDir", mlx_cache)
+    monkeypatch.setattr(mlx_provider, "is_mlx_available", lambda: True)
+
+    sig_in = helper.make_tensor_value_info("audio", TensorProto.FLOAT, [1, 64])
+    stft_out = helper.make_tensor_value_info("spec", TensorProto.FLOAT, [1, 5, 5, 2])
+    stft_model = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("STFT", ["audio", "hop", "win", "nfft"], ["spec"], name="test_stft", onesided=1)],
+            "astra_stft",
+            [sig_in],
+            [stft_out],
+            initializer=[
+                helper.make_tensor("hop", TensorProto.INT64, [], [8]),
+                helper.make_tensor("win", TensorProto.FLOAT, [8], [1.0] * 8),
+                helper.make_tensor("nfft", TensorProto.INT64, [], [8]),
+            ],
+        ),
+        ir_version=9,
+        opset_imports=[helper.make_opsetid("", 18)],
+    )
+    astra_src = tmp_path / "astraf0_stft.onnx"
+    onnx.save(stft_model, astra_src)
+
+    mlx_dev = _mlx_device()
+    sess, providers, _ = mlx_dev.create_session(astra_src, patch_type="astraf0")
+    assert not isinstance(sess, MlxInferenceSession)
+    assert providers == ["CPUExecutionProvider"]
+    assert sess.get_providers() == ["CPUExecutionProvider"]
+    cached_files = list((cpu_cache / "astraf0").glob("*.onnx"))
+    assert len(cached_files) == 1
+    rewritten = onnx.load(str(cached_files[0]))
+    assert not any(n.op_type == "STFT" for n in rewritten.graph.node)
+    assert any(n.op_type == "Conv" for n in rewritten.graph.node)
+    assert not mlx_cache.exists() or not list(mlx_cache.glob("astraf0_*.onnx"))
+
+    # _verify_device_sessions allows CPUExecutionProvider for Standard Mode AstraF0 pitch session on MLX.
+    class _StubSession:
+        def __init__(self, provs: list[str]) -> None:
+            self._provs = provs
+            self.fallback_disabled = False
+
+        def get_providers(self) -> list[str]:
+            return self._provs
+
+        def disable_fallback(self) -> None:
+            self.fallback_disabled = True
+
+    pitch_stub = _StubSession(["CPUExecutionProvider"])
+    emb_stub = _StubSession([MLX_EP_NAME, "CPUExecutionProvider"])
+    rvc_stub = _StubSession([MLX_EP_NAME, "CPUExecutionProvider"])
+    pipe_stub = MagicMock()
+    pipe_stub._boost_fused_runner = None
+    pipe_stub.pitch_estimator_type = "astraf0"
+    pipe_stub.pitch_estimator.onnx_session = pitch_stub
+    pipe_stub.get_onnx_sessions.return_value = [pitch_stub, emb_stub, rvc_stub]
+
+    device_selector._verify_device_sessions(pipe_stub, mlx_dev)
+    assert pitch_stub.fallback_disabled and emb_stub.fallback_disabled and rvc_stub.fallback_disabled
+
+    # Embedder on CPU must still fail verification.
+    emb_bad = _StubSession(["CPUExecutionProvider"])
+    pipe_stub.get_onnx_sessions.return_value = [pitch_stub, emb_bad, rvc_stub]
+    with pytest.raises(RuntimeError, match="MLXExecutionProvider"):
+        device_selector._verify_device_sessions(pipe_stub, mlx_dev)
+
+    # Pitch session on MLX (not CPU) when pitch_estimator_type == "astraf0" in Standard Mode must fail.
+    pitch_mlx = _StubSession([MLX_EP_NAME, "CPUExecutionProvider"])
+    pipe_stub.pitch_estimator.onnx_session = pitch_mlx
+    pipe_stub.get_onnx_sessions.return_value = [pitch_mlx, emb_stub, rvc_stub]
+    with pytest.raises(RuntimeError, match="CPUExecutionProvider"):
+        device_selector._verify_device_sessions(pipe_stub, mlx_dev)

@@ -181,6 +181,10 @@ def _build_tensorrt_rtx_provider_options(
         opts["nv_profile_min_shapes"] = "audio:1x3200x1"
         opts["nv_profile_opt_shapes"] = "audio:1x16000x1"
         opts["nv_profile_max_shapes"] = "audio:1x160000x1"
+    elif patch_type == "astraf0":
+        opts["nv_profile_min_shapes"] = "waveform:1x1600"
+        opts["nv_profile_opt_shapes"] = "waveform:1x16000"
+        opts["nv_profile_max_shapes"] = "waveform:1x160000"
 
     return opts
 

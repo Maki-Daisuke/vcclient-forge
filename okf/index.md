@@ -62,8 +62,8 @@ For recommended implementation order, dependencies, and conditional experiments,
 5. **[Frontend Architecture: Svelte 5, Native WebSocket, and Desktop Packaging](./frontend-architecture-and-roadmap.md)**
    Why the legacy UI needed a redesign and why Forge selects Svelte 5 + Vite and Wails v3. The Svelte 5 UI (`frontend/`) serves both Server Mode and native WebSocket Client Mode (`/api/ws/audio`, `/api/ws/status`) in production, replacing `web_front/` while preserving the 13 community translation dictionaries.
 
-6. **[Pitch Estimation: RMVPE Default and FCPE Alternative](./streamlined-pitch-estimation-and-torch-free-pipeline.md)**
-   Why Forge chooses the RVC ecosystem's widely used RMVPE as its default and retains FCPE as an alternative. Consolidating pitch estimation reduces maintenance and user decision friction, with both estimators running through ONNX Runtime and NumPy.
+6. **[Pitch Estimation: RMVPE Default, FCPE, and AstraF0](./streamlined-pitch-estimation-and-torch-free-pipeline.md)**
+   Why Forge chooses the RVC ecosystem's widely used RMVPE as its default and supports FCPE and bundled AstraF0 as lightweight alternatives. All three estimators run through ONNX Runtime and NumPy with no PyTorch in runtime inference.
 
 7. **[Sub-2GB Portable Distribution and Packaging Architecture](./sub-2gb-portable-distribution-and-packaging.md)**
    How Forge fits a standalone NVIDIA distribution under GitHub Releases' 2 GiB per-asset limit using ONNX inference, CPU-only PyTorch for export, selected CUDA/TensorRT-RTX dependencies, selective native binary extraction (such as RNNoise), PyInstaller onedir, and 7z compression. Covers the 1.228 GiB historical CUDA baseline, external writable data, safe workspace cleanup, and remaining packaging headroom.

@@ -337,3 +337,56 @@ def shrunk_rvc_pth_suite(tmp_path_factory: pytest.TempPathFactory) -> ShrunkRvcP
     env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(BACKEND_DIR), env.get("PYTHONPATH", "")]))
     subprocess.run([sys.executable, "-c", script], cwd=BACKEND_DIR.parent, env=env, check=True, timeout=60)
     return ShrunkRvcPthSuite(v2_f0=v2_f0, v1_nof0=v1_nof0, invalid_version=invalid_version)
+
+
+@dataclass(frozen=True)
+class SyntheticAstraF0ExportSuite:
+    onnx_path: Path
+    cases_npz: Path
+    sample_lengths: tuple[int, ...] = (1600, 1920, 2080, 4000)
+
+
+@pytest.fixture(scope="session")
+def synthetic_astraf0_export_suite(tmp_path_factory: pytest.TempPathFactory) -> SyntheticAstraF0ExportSuite:
+    """Export synthetic AstraF0 ONNX and PyTorch reference outputs once per session in an isolated child process."""
+    out_dir = tmp_path_factory.mktemp("synthetic_astraf0_export")
+    onnx_path = out_dir / "astraf0_synth.onnx"
+    cases_npz = out_dir / "astraf0_cases.npz"
+    sample_lengths = (1600, 1920, 2080, 4000)
+
+    script = dedent(
+        f"""
+        import importlib.util
+        from pathlib import Path
+
+        import numpy as np
+        import torch
+
+        script_path = Path("scripts/export_astraf0.py").resolve()
+        spec = importlib.util.spec_from_file_location("export_astraf0", script_path)
+        assert spec is not None and spec.loader is not None
+        exporter = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(exporter)
+
+        torch.manual_seed(42)
+        pt_model = exporter.build_astraf0_export_model(None)
+        # Raise output bias slightly so frames exceed the voicing threshold and exercise frequency decoding.
+        with torch.no_grad():
+            pt_model.network.output.bias.fill_(1.0)
+        exporter.export_astraf0_state_dict_to_onnx(pt_model.network.state_dict(), Path({str(onnx_path)!r}))
+
+        rng = np.random.default_rng(7)
+        arrays = {{}}
+        for samples in {sample_lengths!r}:
+            wave = rng.standard_normal((1, samples)).astype(np.float32) * 0.2
+            with torch.inference_mode():
+                expected = pt_model(torch.from_numpy(wave)).numpy()
+            arrays[f"wave_{{samples}}"] = wave
+            arrays[f"expected_{{samples}}"] = expected
+        np.savez({str(cases_npz)!r}, **arrays)
+        """
+    )
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, [str(BACKEND_DIR), env.get("PYTHONPATH", "")]))
+    subprocess.run([sys.executable, "-c", script], cwd=BACKEND_DIR.parent, env=env, check=True, timeout=120)
+    return SyntheticAstraF0ExportSuite(onnx_path=onnx_path, cases_npz=cases_npz, sample_lengths=sample_lengths)

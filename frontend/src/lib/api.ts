@@ -719,7 +719,7 @@ export async function updateModelSettings(id: string, edits: ModelEdits, signal:
       changes.index_ratio = edits.indexRatio;
     }
     if (edits.pitchEstimator !== undefined) {
-      if (!model.settings.supportsPitch || !model.settings.pitchEstimator || !['rmvpe', 'fcpe'].includes(edits.pitchEstimator)) invalidResponse();
+      if (!model.settings.supportsPitch || !model.settings.pitchEstimator || !['rmvpe', 'fcpe', 'astraf0'].includes(edits.pitchEstimator)) invalidResponse();
       changes.pitch_estimator = edits.pitchEstimator;
     }
     if (edits.chunkSeconds !== undefined) {

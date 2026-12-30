@@ -9,7 +9,7 @@ import numpy as np
 import onnx
 import onnxruntime as ort
 import pytest
-from onnx import TensorProto, helper
+from onnx import TensorProto, helper, numpy_helper
 
 from tests.conftest import MinimalRvcOnnxModels
 from tests.test_rvc_progressive_trim import _build_structured_rvc_onnx
@@ -105,23 +105,27 @@ def _make_dummy_index(path: Path, dim: int) -> Path:
         (True, 768, "rmvpe", 0.08, 0.40, 0.0),
         (True, 256, "rmvpe", 0.08, 0.40, 0.0),
         (True, 768, "fcpe", 0.08, 0.40, 0.0),
+        (True, 768, "astraf0", 0.08, 0.40, 0.0),
         (True, 768, "rmvpe", 0.08, 0.40, 1.5),
         (True, 768, "rmvpe", 0.08, 0.40, -1.2),
         (False, 768, "rmvpe", 0.08, 0.40, 0.0),
         (False, 256, "rmvpe", 0.08, 0.40, 0.0),
         (True, 768, "rmvpe", 0.05, 0.01, 0.0),
         (True, 768, "fcpe", 0.05, 0.01, 0.0),
+        (True, 768, "astraf0", 0.05, 0.01, 0.0),
     ],
     ids=[
         "f0_768_rmvpe",
         "f0_256_rmvpe",
         "f0_768_fcpe",
+        "f0_768_astraf0",
         "f0_768_rmvpe_fs_pos",
         "f0_768_rmvpe_fs_neg",
         "nof0_768",
         "nof0_256",
         "f0_768_rmvpe_short_pad",
         "f0_768_fcpe_short_pad",
+        "f0_768_astraf0_short_pad",
     ],
 )
 def test_boost_fused_matches_standard_pipeline_without_index(
@@ -146,6 +150,31 @@ def test_boost_fused_matches_standard_pipeline_without_index(
         ]
         monkeypatch.setattr(mm_mod, "REGISTERED_MODULES", patched_modules)
         monkeypatch.setattr(mm_mod, "_status_initialized", False)
+    elif pitch_estimator == "astraf0":
+        from vcclient.voice_changer.module_manager import module_manager as mm_mod
+
+        astra_path = tmp_path / "astraf0_synth.onnx"
+        w_in = helper.make_tensor_value_info("waveform", TensorProto.FLOAT, [1, "samples"])
+        f0_out = helper.make_tensor_value_info("f0_hz", TensorProto.FLOAT, [1, "frames"])
+        ax1 = helper.make_tensor("ax1", TensorProto.INT64, [1], [1])
+        base_f0 = helper.make_tensor("base_f0", TensorProto.FLOAT, [1], [220.0])
+        pad_spec = helper.make_tensor("pad_spec", TensorProto.INT64, [4], [0, 0, 80, 80])
+        zero = helper.make_tensor("zero", TensorProto.FLOAT, [1], [0.0])
+        astra_graph = helper.make_graph(
+            [
+                helper.make_node("Pad", ["waveform", "pad_spec", "zero"], ["padded"]),
+                helper.make_node("Unsqueeze", ["padded", "ax1"], ["w3"]),
+                helper.make_node("AveragePool", ["w3"], ["pooled"], kernel_shape=[160], strides=[160]),
+                helper.make_node("Squeeze", ["pooled", "ax1"], ["mean"]),
+                helper.make_node("Add", ["mean", "base_f0"], ["f0_hz"]),
+            ],
+            "astraf0_synth",
+            [w_in],
+            [f0_out],
+            initializer=[ax1, base_f0, pad_spec, zero],
+        )
+        onnx.save(helper.make_model(astra_graph, ir_version=9, opset_imports=[helper.make_opsetid("", 18)]), astra_path)
+        monkeypatch.setattr(mm_mod, "get_bundled_astraf0_filepath", lambda: astra_path)
 
     model_path = _build_structured_rvc_for_boost(
         tmp_path / f"rvc_{'f0' if is_f0 else 'nof0'}_{emb_channels}.onnx",
@@ -1943,6 +1972,227 @@ def test_rewrite_static_bigru_to_unrolled_skips_unsupported_graphs(case: str) ->
 
 
 @pytest.mark.parametrize(
+    ("dtype", "trans_b", "shared_reshape"),
+    [
+        (np.float32, 0, False),
+        (np.float32, 1, True),
+        (np.float16, 0, True),
+    ],
+)
+def test_fuse_embedder_qkv_gemms_matches_ort_and_prunes_duplicates(
+    dtype: type[np.floating],
+    trans_b: int,
+    shared_reshape: bool,
+) -> None:
+    from onnx import numpy_helper
+
+    rng = np.random.default_rng(17)
+    seq_len, dim = 6, 8
+    elem_type = TensorProto.FLOAT16 if dtype is np.float16 else TensorProto.FLOAT
+    w_shape = (dim, dim)
+    inits: list[onnx.TensorProto] = []
+    nodes: list[onnx.NodeProto] = []
+
+    if shared_reshape:
+        inits.append(numpy_helper.from_array(np.array([seq_len, dim], dtype=np.int64), name="rs_shape"))
+        inp_names = []
+        for idx, proj in enumerate(("q_proj", "k_proj", "v_proj")):
+            r_out = f"x_2d_{idx}"
+            nodes.append(helper.make_node("Reshape", ["x_3d", "rs_shape"], [r_out], name=f"rs_{proj}"))
+            inp_names.append(r_out)
+        graph_in = helper.make_tensor_value_info("x_3d", elem_type, [1, seq_len, dim])
+        feed = {"x_3d": (rng.standard_normal((1, seq_len, dim)) * 0.2).astype(dtype)}
+    else:
+        inp_names = ["x_2d", "x_2d", "x_2d"]
+        graph_in = helper.make_tensor_value_info("x_2d", elem_type, [seq_len, dim])
+        feed = {"x_2d": (rng.standard_normal((seq_len, dim)) * 0.2).astype(dtype)}
+
+    outputs = []
+    for proj, inp_name in zip(("q_proj", "k_proj", "v_proj"), inp_names, strict=True):
+        w = (rng.standard_normal(w_shape) * 0.1).astype(dtype)
+        b = (rng.standard_normal((dim,)) * 0.05).astype(dtype)
+        w_name, b_name, out_name = f"w_{proj}", f"b_{proj}", f"out_{proj}"
+        inits.extend([numpy_helper.from_array(w, name=w_name), numpy_helper.from_array(b, name=b_name)])
+        nodes.append(
+            helper.make_node(
+                "Gemm",
+                [inp_name, w_name, b_name],
+                [out_name],
+                name=f"/hubert/encoder/layers.0/attention/{proj}/MatMul/MatMulAddFusion",
+                alpha=1.0,
+                beta=1.0,
+                transA=0,
+                transB=trans_b,
+            )
+        )
+        outputs.append(helper.make_tensor_value_info(out_name, elem_type, [seq_len, dim]))
+
+    graph = helper.make_graph(nodes, "emb_qkv_test", [graph_in], outputs, initializer=inits)
+    model = helper.make_model(graph, ir_version=8, opset_imports=[helper.make_opsetid("", 17)])
+    onnx.checker.check_model(model)
+    ref_bytes = model.SerializeToString()
+
+    fused = rvc_boost.fuse_embedder_qkv_gemms(model.graph)
+    assert fused == 1
+    onnx.checker.check_model(model)
+    assert sum(1 for n in model.graph.node if n.op_type == "Gemm") == 1
+    assert sum(1 for n in model.graph.node if n.op_type == "Split") == 1
+    if shared_reshape:
+        assert sum(1 for n in model.graph.node if n.op_type == "Reshape") == 1
+    init_names = {init.name for init in model.graph.initializer}
+    assert not any(name.startswith(("w_", "b_")) for name in init_names)
+
+    ref_outs = ort.InferenceSession(ref_bytes, providers=["CPUExecutionProvider"]).run(None, feed)
+    new_outs = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, feed)
+    tol = 1e-3 if dtype is np.float16 else 1e-5
+    for ref_arr, new_arr in zip(ref_outs, new_outs, strict=True):
+        np.testing.assert_allclose(new_arr, ref_arr, atol=tol, rtol=tol)
+
+
+@pytest.mark.parametrize("case", ["mismatch_input", "mismatch_transb"])
+def test_fuse_embedder_qkv_gemms_skips_incompatible_groups(case: str) -> None:
+    from onnx import numpy_helper
+
+    rng = np.random.default_rng(19)
+    dim = 4
+    inits: list[onnx.TensorProto] = []
+    nodes: list[onnx.NodeProto] = []
+    inputs = [helper.make_tensor_value_info("x0", TensorProto.FLOAT, [3, dim])]
+    if case == "mismatch_input":
+        inputs.append(helper.make_tensor_value_info("x1", TensorProto.FLOAT, [3, dim]))
+    outputs = []
+    for proj in ("q_proj", "k_proj", "v_proj"):
+        w_name, b_name, out_name = f"w_{proj}", f"b_{proj}", f"out_{proj}"
+        inits.extend(
+            [
+                numpy_helper.from_array((rng.standard_normal((dim, dim)) * 0.1).astype(np.float32), name=w_name),
+                numpy_helper.from_array((rng.standard_normal((dim,)) * 0.05).astype(np.float32), name=b_name),
+            ]
+        )
+        inp = "x1" if (case == "mismatch_input" and proj == "v_proj") else "x0"
+        trans_b = 1 if (case == "mismatch_transb" and proj == "k_proj") else 0
+        nodes.append(
+            helper.make_node(
+                "Gemm",
+                [inp, w_name, b_name],
+                [out_name],
+                name=f"/hubert/encoder/layers.0/attention/{proj}/MatMul/MatMulAddFusion",
+                transB=trans_b,
+            )
+        )
+        outputs.append(helper.make_tensor_value_info(out_name, TensorProto.FLOAT, [3, dim]))
+
+    graph = helper.make_graph(nodes, "emb_qkv_skip", inputs, outputs, initializer=inits)
+    model = helper.make_model(graph, ir_version=8, opset_imports=[helper.make_opsetid("", 17)])
+    assert rvc_boost.fuse_embedder_qkv_gemms(model.graph) == 0
+    assert sum(1 for n in model.graph.node if n.op_type == "Gemm") == 3
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float16])
+def test_fuse_rvc_enc_p_qkv_convs_matches_ort_and_prunes_weights(dtype: type[np.floating]) -> None:
+    from onnx import numpy_helper
+
+    rng = np.random.default_rng(23)
+    c_in, c_out, length = 8, 6, 10
+    elem_type = TensorProto.FLOAT16 if dtype is np.float16 else TensorProto.FLOAT
+    inits: list[onnx.TensorProto] = []
+    nodes: list[onnx.NodeProto] = []
+    outputs = []
+    for proj in ("conv_q", "conv_k", "conv_v"):
+        w_name, b_name, out_name = f"w_{proj}", f"b_{proj}", f"out_{proj}"
+        inits.extend(
+            [
+                numpy_helper.from_array((rng.standard_normal((c_out, c_in, 1)) * 0.1).astype(dtype), name=w_name),
+                numpy_helper.from_array((rng.standard_normal((c_out,)) * 0.05).astype(dtype), name=b_name),
+            ]
+        )
+        nodes.append(
+            helper.make_node(
+                "Conv",
+                ["x", w_name, b_name],
+                [out_name],
+                name=f"/enc_p/encoder/attn_layers.0/{proj}/Conv",
+                kernel_shape=[1],
+                strides=[1],
+                pads=[0, 0],
+                dilations=[1],
+                group=1,
+            )
+        )
+        outputs.append(helper.make_tensor_value_info(out_name, elem_type, [1, c_out, length]))
+
+    graph = helper.make_graph(
+        nodes,
+        "enc_p_qkv_test",
+        [helper.make_tensor_value_info("x", elem_type, [1, c_in, length])],
+        outputs,
+        initializer=inits,
+    )
+    model = helper.make_model(graph, ir_version=8, opset_imports=[helper.make_opsetid("", 17)])
+    onnx.checker.check_model(model)
+    ref_bytes = model.SerializeToString()
+
+    fused = rvc_boost.fuse_rvc_enc_p_qkv_convs(model.graph)
+    assert fused == 1
+    onnx.checker.check_model(model)
+    assert sum(1 for n in model.graph.node if n.op_type == "Conv") == 1
+    assert sum(1 for n in model.graph.node if n.op_type == "Split") == 1
+    init_names = {init.name for init in model.graph.initializer}
+    assert not any(name.startswith(("w_", "b_")) for name in init_names)
+
+    if dtype is np.float32:
+        feed = {"x": (rng.standard_normal((1, c_in, length)) * 0.2).astype(np.float32)}
+        ref_outs = ort.InferenceSession(ref_bytes, providers=["CPUExecutionProvider"]).run(None, feed)
+        new_outs = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, feed)
+        for ref_arr, new_arr in zip(ref_outs, new_outs, strict=True):
+            np.testing.assert_allclose(new_arr, ref_arr, atol=1e-5, rtol=1e-5)
+
+
+@pytest.mark.parametrize("case", ["kernel3", "mismatch_input"])
+def test_fuse_rvc_enc_p_qkv_convs_skips_incompatible_groups(case: str) -> None:
+    from onnx import numpy_helper
+
+    rng = np.random.default_rng(29)
+    c_in, c_out, length = 4, 4, 6
+    k = 3 if case == "kernel3" else 1
+    pad = 1 if case == "kernel3" else 0
+    inits: list[onnx.TensorProto] = []
+    nodes: list[onnx.NodeProto] = []
+    inputs = [helper.make_tensor_value_info("x0", TensorProto.FLOAT, [1, c_in, length])]
+    if case == "mismatch_input":
+        inputs.append(helper.make_tensor_value_info("x1", TensorProto.FLOAT, [1, c_in, length]))
+    outputs = []
+    for proj in ("conv_q", "conv_k", "conv_v"):
+        w_name, b_name, out_name = f"w_{proj}", f"b_{proj}", f"out_{proj}"
+        inits.extend(
+            [
+                numpy_helper.from_array((rng.standard_normal((c_out, c_in, k)) * 0.1).astype(np.float32), name=w_name),
+                numpy_helper.from_array((rng.standard_normal((c_out,)) * 0.05).astype(np.float32), name=b_name),
+            ]
+        )
+        inp = "x1" if (case == "mismatch_input" and proj == "conv_v") else "x0"
+        nodes.append(
+            helper.make_node(
+                "Conv",
+                [inp, w_name, b_name],
+                [out_name],
+                name=f"/enc_p/encoder/attn_layers.0/{proj}/Conv",
+                kernel_shape=[k],
+                strides=[1],
+                pads=[pad, pad],
+                dilations=[1],
+                group=1,
+            )
+        )
+        outputs.append(helper.make_tensor_value_info(out_name, TensorProto.FLOAT, [1, c_out, length]))
+
+    graph = helper.make_graph(nodes, "enc_p_qkv_skip", inputs, outputs, initializer=inits)
+    model = helper.make_model(graph, ir_version=8, opset_imports=[helper.make_opsetid("", 17)])
+    assert rvc_boost.fuse_rvc_enc_p_qkv_convs(model.graph) == 0
+    assert sum(1 for n in model.graph.node if n.op_type == "Conv") == 3
+
+
+@pytest.mark.parametrize(
     ("provider", "device_type", "ep_name", "is_f0", "pitch_estimator_type", "expected_rewrite_stft"),
     [
         ("openvino", "GPU", "OpenVINOExecutionProvider", False, None, False),
@@ -3053,6 +3303,15 @@ def test_boost_fused_webgpu_graph_capture_end_to_end(
     assert not any(
         n.op_type in ("RandomNormalLike", "RandomUniformLike", "STFT", "GRU") for n in cached_model.graph.node
     )
+    cached_inits = {i.name: i for i in cached_model.graph.initializer}
+    conv_nodes = [n for n in cached_model.graph.node if n.op_type in ("Conv", "ConvTranspose")]
+    assert conv_nodes
+    for conv_node in conv_nodes:
+        w_init = cached_inits.get(conv_node.input[1])
+        if w_init is not None:
+            assert len(w_init.dims) == 4, (
+                f"Expected 4D OIHW weight for {conv_node.name} on WebGPU Boost, got {list(w_init.dims)}"
+            )
 
     # Active, pitch-shifted, silence-gated, and reset execution.
     rng = np.random.default_rng(77)
@@ -3124,3 +3383,474 @@ def test_boost_fused_webgpu_graph_capture_end_to_end(
     runner.close()
     del prof_sess, pipe, runner
     gc.collect()
+
+
+def test_boost_fused_promotes_astraf0_1d_conv_transpose_to_2d_with_fp16(
+    synthetic_rvc_modules: MinimalRvcOnnxModels,
+    tmp_path: Path,
+) -> None:
+    """Verify `_build_boost_fused_file` rewrites AstraF0 STFT and promotes 1D grouped ConvTranspose to 2D FP16."""
+    from vcclient.device.rvc_trim_patch import calculate_rvc_trim_plan
+
+    rng = np.random.default_rng(13)
+    n_fft = 16
+    hop = 4
+    window = np.hanning(n_fft + 1)[:-1].astype(np.float32)
+    w_ct = rng.standard_normal((4, 1, 4), dtype=np.float32) * 0.1
+    b_ct = np.zeros((4,), dtype=np.float32)
+    w_mm = rng.standard_normal((4, 4), dtype=np.float32) * 0.1
+
+    astra_path = tmp_path / "astraf0_ct1d.onnx"
+    nodes = [
+        helper.make_node("STFT", ["waveform", "hop_t", "win_t", "nfft_t"], ["spec"], onesided=1, name="/mel/STFT"),
+        helper.make_node("Slice", ["spec", "s0", "s1", "ax3"], ["real_4d"], name="/mel/SliceRe"),
+        helper.make_node("Slice", ["real_4d", "f0", "f4", "ax2"], ["real_4"], name="/mel/SliceFreq"),
+        helper.make_node("Transpose", ["real_4"], ["real_t"], perm=[0, 2, 1, 3], name="/mel/Transpose"),
+        helper.make_node("Reshape", ["real_t", "sh_ct"], ["ct_in"], name="/network/Reshape"),
+        helper.make_node(
+            "ConvTranspose",
+            ["ct_in", "w_ct", "b_ct"],
+            ["ct_out"],
+            name="/network/up/ConvTranspose",
+            kernel_shape=[4],
+            strides=[4],
+            pads=[0, 0],
+            group=4,
+        ),
+        helper.make_node("Transpose", ["ct_out"], ["mm_in"], perm=[0, 2, 1], name="/network/Transpose"),
+        helper.make_node("MatMul", ["mm_in", "w_mm"], ["mm_out"], name="/network/out/MatMul"),
+        helper.make_node("ReduceMean", ["mm_out", "ax2"], ["f0_hz"], keepdims=0, name="/out/ReduceMean"),
+    ]
+    inits = [
+        numpy_helper.from_array(np.array(hop, dtype=np.int64), "hop_t"),
+        numpy_helper.from_array(window, "win_t"),
+        numpy_helper.from_array(np.array(n_fft, dtype=np.int64), "nfft_t"),
+        numpy_helper.from_array(np.array([0], dtype=np.int64), "s0"),
+        numpy_helper.from_array(np.array([1], dtype=np.int64), "s1"),
+        numpy_helper.from_array(np.array([3], dtype=np.int64), "ax3"),
+        numpy_helper.from_array(np.array([0], dtype=np.int64), "f0"),
+        numpy_helper.from_array(np.array([4], dtype=np.int64), "f4"),
+        numpy_helper.from_array(np.array([2], dtype=np.int64), "ax2"),
+        numpy_helper.from_array(np.array([1, 4, -1], dtype=np.int64), "sh_ct"),
+        numpy_helper.from_array(w_ct, "w_ct"),
+        numpy_helper.from_array(b_ct, "b_ct"),
+        numpy_helper.from_array(w_mm, "w_mm"),
+    ]
+    astra_model = helper.make_model(
+        helper.make_graph(
+            nodes,
+            "astraf0_ct1d",
+            [helper.make_tensor_value_info("waveform", TensorProto.FLOAT, [1, "samples"])],
+            [helper.make_tensor_value_info("f0_hz", TensorProto.FLOAT, [1, "frames"])],
+            initializer=inits,
+        ),
+        opset_imports=[helper.make_opsetid("", 18)],
+        ir_version=9,
+    )
+    onnx.checker.check_model(astra_model)
+    onnx.save(astra_model, str(astra_path))
+
+    out_path = tmp_path / "fused_astra_ov.onnx"
+    trim_plan = calculate_rvc_trim_plan(0.08, 0.31)
+    rvc_boost._build_boost_fused_file(
+        out_path,
+        embedder_path=synthetic_rvc_modules.embedder,
+        embedder_output_name="unit12",
+        emb_channels=768,
+        pitch_path=astra_path,
+        pitch_estimator_type="astraf0",
+        rvc_path=synthetic_rvc_modules.rvc_f0_768,
+        is_f0=True,
+        convert_size=7040,
+        hop_frames=8,
+        extra_frame_sec=0.31,
+        trim_plan=trim_plan,
+        formant_shift=0.0,
+        apply_openvino_patch=True,
+        apply_fp16_patch=True,
+        bake_p_len=True,
+        rewrite_stft=True,
+        promote_conv_transpose_2d=True,
+    )
+
+    fused = onnx.load(str(out_path))
+    onnx.checker.check_model(fused)
+    init_map = {t.name: t for t in fused.graph.initializer}
+    assert not any(n.op_type == "STFT" for n in fused.graph.node)
+    assert not any(n.op_type == "IsNaN" for n in fused.graph.node)
+    ct_nodes = [n for n in fused.graph.node if n.op_type == "ConvTranspose"]
+    assert ct_nodes
+    for ct_node in ct_nodes:
+        w_init = init_map[ct_node.input[1]]
+        assert len(w_init.dims) == 4, f"Expected 4D ConvTranspose weight for {ct_node.name}, got {w_init.dims}"
+    astra_ct = next(n for n in fused.graph.node if n.name == "f0_/network/up/ConvTranspose")
+    assert init_map[astra_ct.input[1]].data_type == TensorProto.FLOAT16
+
+
+def test_boost_f0_sanitizer_zeros_nonfinite_and_negative_after_where(
+    synthetic_rvc_modules: MinimalRvcOnnxModels,
+    tmp_path: Path,
+) -> None:
+    """Verify Boost F0 sanitization keeps finite positive Hz and zeros NaN/+Inf/-Inf/<=0 after `Where`."""
+    from vcclient.device import get_device_catalog
+    from vcclient.device.rvc_trim_patch import calculate_rvc_trim_plan
+
+    # 8-frame output matching convert_size=1280 -> padded to 1600 -> AveragePool produces 10 frames;
+    # keep convert_size=1600 (10 frames) and emit `[220, -5, nan, +inf, -inf, 0, 330, 110, 0, 440]` via Where.
+    convert_size = 1600
+    raw_vals = np.array([[220.0, -5.0, np.nan, np.inf, -np.inf, 0.0, 330.0, 110.0, 0.0, 440.0]], dtype=np.float32)
+    cond_vals = np.array([[True, True, True, True, True, False, True, True, False, True]], dtype=bool)
+    expected = np.array([[220.0, 0.0, 0.0, 0.0, 0.0, 0.0, 330.0, 110.0, 0.0, 440.0]], dtype=np.float32)
+
+    astra_path = tmp_path / "astraf0_where_edge.onnx"
+    nodes = [
+        helper.make_node("Unsqueeze", ["waveform", "ax1"], ["w3"]),
+        helper.make_node("AveragePool", ["w3"], ["pooled"], kernel_shape=[160], strides=[160]),
+        helper.make_node("Squeeze", ["pooled", "ax1"], ["mean"]),
+        helper.make_node("Add", ["mean", "raw_vals"], ["cand"]),
+        helper.make_node("Where", ["cond_vals", "cand", "zero_vec"], ["f0_hz"]),
+    ]
+    inits = [
+        numpy_helper.from_array(np.array([1], dtype=np.int64), "ax1"),
+        numpy_helper.from_array(raw_vals, "raw_vals"),
+        numpy_helper.from_array(cond_vals, "cond_vals"),
+        numpy_helper.from_array(np.zeros_like(raw_vals), "zero_vec"),
+    ]
+    astra_model = helper.make_model(
+        helper.make_graph(
+            nodes,
+            "astraf0_where_edge",
+            [helper.make_tensor_value_info("waveform", TensorProto.FLOAT, [1, "samples"])],
+            [helper.make_tensor_value_info("f0_hz", TensorProto.FLOAT, [1, "frames"])],
+            initializer=inits,
+        ),
+        opset_imports=[helper.make_opsetid("", 18)],
+        ir_version=9,
+    )
+    onnx.checker.check_model(astra_model)
+    onnx.save(astra_model, str(astra_path))
+
+    out_path = tmp_path / "fused_sanitize_edge.onnx"
+    trim_plan = calculate_rvc_trim_plan(0.08, 0.01)
+    up_frames, _ = rvc_boost._build_boost_fused_file(
+        out_path,
+        embedder_path=synthetic_rvc_modules.embedder,
+        embedder_output_name="unit12",
+        emb_channels=768,
+        pitch_path=astra_path,
+        pitch_estimator_type="astraf0",
+        rvc_path=synthetic_rvc_modules.rvc_f0_768,
+        is_f0=True,
+        convert_size=convert_size,
+        hop_frames=8,
+        extra_frame_sec=0.01,
+        trim_plan=trim_plan,
+        formant_shift=0.0,
+        apply_openvino_patch=False,
+        apply_fp16_patch=False,
+        bake_p_len=True,
+    )
+    fused = onnx.load(str(out_path))
+    assert not any(n.op_type == "IsNaN" for n in fused.graph.node)
+
+    feeds = {
+        "audio": np.zeros((1, convert_size), dtype=np.float32),
+        "prev_pitchf": np.zeros((1, up_frames), dtype=np.float32),
+        "pitch_scale": np.array([1.0], dtype=np.float32),
+    }
+    cpu_sess = ort.InferenceSession(str(out_path), providers=["CPUExecutionProvider"])
+    cpu_pf = cpu_sess.run(["next_pitchf"], feeds)[0]
+    np.testing.assert_allclose(cpu_pf[0, -10:], expected[0, -10:], atol=1e-5)
+
+    ov_cpu = next((d for d in get_device_catalog() if d.is_openvino_cpu()), None)
+    if ov_cpu is not None:
+        ov_sess, _, _ = ov_cpu.create_session(out_path, patch_type="rvc_boost_fused")
+        ov_pf = ov_sess.run(["next_pitchf"], feeds)[0]
+        np.testing.assert_allclose(ov_pf[0, -10:], expected[0, -10:], atol=1e-5)
+
+
+@pytest.mark.parametrize(
+    ("seq_len", "pads", "dtype", "expect_trimmed", "expect_k", "expect_pads"),
+    [
+        (1, [64, 64], np.float32, 1, 2, [1, 1]),
+        (21, [64, 64], np.float32, 1, 42, [21, 21]),
+        (21, [64, 64], np.float16, 1, 42, [21, 21]),
+        (21, [64, 63], np.float32, 1, 41, [20, 20]),
+        (64, [64, 64], np.float32, 0, 128, [64, 64]),
+    ],
+)
+def test_trim_static_pos_conv_embed_matches_ort_and_prunes_weights(
+    seq_len: int,
+    pads: list[int],
+    dtype: type[np.floating],
+    expect_trimmed: int,
+    expect_k: int,
+    expect_pads: list[int],
+) -> None:
+    rng = np.random.default_rng(7)
+    w = (rng.standard_normal((16, 8, 128)) * 0.1).astype(dtype)
+    b = (rng.standard_normal((16,)) * 0.05).astype(dtype)
+    tensor_dt = TensorProto.FLOAT16 if dtype is np.float16 else TensorProto.FLOAT
+    l_out = seq_len + pads[0] + pads[1] - 128 + 1
+
+    model = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node(
+                    "Conv",
+                    ["x", "pos_w", "pos_b"],
+                    ["y"],
+                    name="emb_/hubert/encoder/pos_conv_embed/conv/Conv",
+                    kernel_shape=[128],
+                    pads=pads,
+                    strides=[1],
+                    dilations=[1],
+                    group=2,
+                )
+            ],
+            "pos_conv_trim_test",
+            [helper.make_tensor_value_info("x", tensor_dt, [1, 16, seq_len])],
+            [helper.make_tensor_value_info("y", tensor_dt, [1, 16, l_out])],
+            initializer=[
+                numpy_helper.from_array(w, name="pos_w"),
+                numpy_helper.from_array(b, name="pos_b"),
+            ],
+        ),
+        ir_version=9,
+        opset_imports=[helper.make_opsetid("", 18)],
+    )
+    onnx.checker.check_model(model)
+    ref_bytes = model.SerializeToString()
+
+    trimmed = rvc_boost.trim_static_pos_conv_embed(model.graph, seq_len=seq_len)
+    assert trimmed == expect_trimmed
+    onnx.checker.check_model(model)
+
+    init_map = {init.name: init for init in model.graph.initializer}
+    conv_node = model.graph.node[0]
+    assert list(init_map[conv_node.input[1]].dims) == [16, 8, expect_k]
+    attrs = {a.name: helper.get_attribute_value(a) for a in conv_node.attribute}
+    assert list(attrs["kernel_shape"]) == [expect_k]
+    assert list(attrs["pads"]) == expect_pads
+    if expect_trimmed:
+        assert "pos_w" not in init_map
+
+    # Calling again is a clean no-op.
+    assert rvc_boost.trim_static_pos_conv_embed(model.graph, seq_len=seq_len) == 0
+
+    x = rng.standard_normal((1, 16, seq_len)).astype(dtype)
+    ref_out = ort.InferenceSession(ref_bytes, providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
+    new_out = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
+    atol = 1e-2 if dtype is np.float16 else 1e-5
+    rtol = 1e-2 if dtype is np.float16 else 1e-5
+    np.testing.assert_allclose(new_out, ref_out, atol=atol, rtol=rtol)
+
+
+def test_promote_1d_conv_islands_to_2d_propagates_contiguous_islands_and_matches_ort() -> None:
+    rng = np.random.default_rng(19)
+    w0 = (rng.standard_normal((8, 4, 3)) * 0.1).astype(np.float32)
+    b0 = (rng.standard_normal((8,)) * 0.05).astype(np.float32)
+    w_ct = (rng.standard_normal((8, 8, 4)) * 0.1).astype(np.float32)
+    b_ct = (rng.standard_normal((8,)) * 0.05).astype(np.float32)
+    w1 = (rng.standard_normal((4, 8, 3)) * 0.1).astype(np.float32)
+    b1 = (rng.standard_normal((4,)) * 0.05).astype(np.float32)
+
+    nodes = [
+        helper.make_node("Conv", ["x", "w0", "b0"], ["c0"], name="/dec/c0", kernel_shape=[3], pads=[1, 1], group=2),
+        helper.make_node("LeakyRelu", ["c0"], ["lr0"], alpha=0.1, name="/dec/lr0"),
+        helper.make_node(
+            "ConvTranspose",
+            ["lr0", "w_ct", "b_ct"],
+            ["ct0"],
+            name="/dec/ct0",
+            kernel_shape=[4],
+            strides=[2],
+            pads=[1, 1],
+        ),
+        # Non-4D consumer forces ct0 materialization via Squeeze while ct0 stays 4D inside the island.
+        helper.make_node("Transpose", ["ct0"], ["side_t"], perm=[0, 2, 1], name="/dec/side_t"),
+        helper.make_node("Pad", ["ct0", "pad3d"], ["padded"], name="/dec/pad"),
+        helper.make_node("Slice", ["padded", "sl_st", "sl_en", "sl_ax"], ["sliced"], name="/dec/slice"),
+        helper.make_node("Split", ["sliced", "sp_sz"], ["sp_a", "sp_b"], axis=1, name="/dec/split"),
+        helper.make_node("Tanh", ["sp_a"], ["th_a"], name="/dec/tanh"),
+        helper.make_node("Sigmoid", ["sp_b"], ["sg_b"], name="/dec/sigmoid"),
+        helper.make_node("Mul", ["th_a", "sg_b"], ["gated"], name="/dec/mul"),
+        helper.make_node("Concat", ["gated", "gated"], ["cat"], axis=1, name="/dec/concat"),
+        helper.make_node("Add", ["cat", "ct0"], ["res"], name="/dec/add"),
+        helper.make_node("Conv", ["res", "w1", "b1"], ["y"], name="/dec/c1", kernel_shape=[3], pads=[1, 1]),
+    ]
+    inits = [
+        numpy_helper.from_array(w0, name="w0"),
+        numpy_helper.from_array(b0, name="b0"),
+        numpy_helper.from_array(w_ct, name="w_ct"),
+        numpy_helper.from_array(b_ct, name="b_ct"),
+        numpy_helper.from_array(w1, name="w1"),
+        numpy_helper.from_array(b1, name="b1"),
+        numpy_helper.from_array(np.array([0, 0, 1, 0, 0, 1], dtype=np.int64), name="pad3d"),
+        numpy_helper.from_array(np.array([1], dtype=np.int64), name="sl_st"),
+        numpy_helper.from_array(np.array([25], dtype=np.int64), name="sl_en"),
+        numpy_helper.from_array(np.array([2], dtype=np.int64), name="sl_ax"),
+        numpy_helper.from_array(np.array([4, 4], dtype=np.int64), name="sp_sz"),
+    ]
+    model = helper.make_model(
+        helper.make_graph(
+            nodes,
+            "island_2d_test",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 8, 12])],
+            [
+                helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4, 24]),
+                helper.make_tensor_value_info("side_t", TensorProto.FLOAT, [1, 24, 8]),
+            ],
+            initializer=inits,
+        ),
+        ir_version=9,
+        opset_imports=[helper.make_opsetid("", 18)],
+    )
+    onnx.checker.check_model(model)
+    ref_bytes = model.SerializeToString()
+
+    promoted = rvc_boost.promote_1d_conv_islands_to_2d(model)
+    assert promoted == 3
+    onnx.checker.check_model(model)
+
+    init_map = {init.name: init for init in model.graph.initializer}
+    assert "w0" not in init_map and "w_ct" not in init_map and "w1" not in init_map
+    for node in model.graph.node:
+        if node.op_type in ("Conv", "ConvTranspose"):
+            assert len(init_map[node.input[1]].dims) == 4
+    # Exactly 1 Unsqueeze at island entry and 2 boundary Squeezes (side_t + graph output y).
+    assert sum(1 for n in model.graph.node if n.op_type == "Unsqueeze") == 1
+    assert sum(1 for n in model.graph.node if n.op_type == "Squeeze") == 2
+
+    # Idempotent on an already-2D graph.
+    assert rvc_boost.promote_1d_conv_islands_to_2d(model) == 0
+
+    x = rng.standard_normal((1, 8, 12)).astype(np.float32)
+    ref_y, ref_side = ort.InferenceSession(ref_bytes, providers=["CPUExecutionProvider"]).run(None, {"x": x})
+    new_y, new_side = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"]).run(
+        None, {"x": x}
+    )
+    np.testing.assert_allclose(new_y, ref_y, atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(new_side, ref_side, atol=1e-5, rtol=1e-5)
+
+
+def test_promote_1d_conv_islands_to_2d_skips_external_initializers() -> None:
+    rng = np.random.default_rng(23)
+    w0 = (rng.standard_normal((4, 4, 3)) * 0.1).astype(np.float32)
+    ext_tensor = onnx.TensorProto(name="ext_tbl", data_type=TensorProto.INT8, dims=[8, 4])
+    ext_tensor.data_location = TensorProto.EXTERNAL
+    ext_tensor.external_data.append(onnx.StringStringEntryProto(key="location", value="nonexistent_index.bin"))
+
+    model = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node("Conv", ["x", "w0"], ["y"], name="/dec/c0", kernel_shape=[3], pads=[1, 1]),
+                helper.make_node("Gather", ["ext_tbl", "idx"], ["g"], axis=0, name="/idx/gather"),
+            ],
+            "ext_init_island_test",
+            [
+                helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4, 8]),
+                helper.make_tensor_value_info("idx", TensorProto.INT64, [1]),
+            ],
+            [
+                helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4, 8]),
+                helper.make_tensor_value_info("g", TensorProto.INT8, [1, 4]),
+            ],
+            initializer=[numpy_helper.from_array(w0, name="w0"), ext_tensor],
+        ),
+        ir_version=9,
+        opset_imports=[helper.make_opsetid("", 18)],
+    )
+
+    assert rvc_boost.promote_1d_conv_islands_to_2d(model) == 1
+    init_map = {init.name: init for init in model.graph.initializer}
+    assert init_map["ext_tbl"].data_location == TensorProto.EXTERNAL
+    conv_node = next(n for n in model.graph.node if n.op_type == "Conv")
+    assert len(init_map[conv_node.input[1]].dims) == 4
+
+
+@pytest.mark.parametrize("gru_supported", [False, True])
+def test_boost_openvino_gpu_unrolls_rmvpe_bigru_when_unsupported(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    gru_supported: bool,
+) -> None:
+    from typing import Any
+    from unittest.mock import MagicMock
+
+    from vcclient.device.data_types import DeviceConfig
+    from vcclient.device.providers import openvino
+    from vcclient.device.rvc_trim_patch import calculate_rvc_trim_plan
+
+    seen_keys: list[dict[str, Any]] = []
+
+    def _fake_resolve(key_payload: dict[str, Any], _builder: Any, **_kwargs: Any) -> Path:
+        seen_keys.append(dict(key_payload))
+        fake_path = tmp_path / "fused.onnx"
+        fake_path.write_bytes(b"fake")
+        return fake_path
+
+    fake_sess = MagicMock()
+    fake_sess.get_providers.return_value = ["OpenVINOExecutionProvider", "CPUExecutionProvider"]
+    fake_out = MagicMock()
+    fake_out.shape = [5600]
+    fake_sess.get_outputs.return_value = [fake_out]
+    fake_pf_in = MagicMock()
+    fake_pf_in.name = "prev_pitchf"
+    fake_pf_in.shape = [1, 52]
+    fake_sess.get_inputs.return_value = [fake_pf_in]
+
+    dev = DeviceConfig(
+        id=1,
+        canonical_id="openvino:gpu:0",
+        provider="openvino",
+        device_index=0,
+        device_type="GPU",
+        name="[OpenVINO] Mock GPU",
+        metadata={"ov_device": "GPU"},
+    )
+    monkeypatch.setattr(openvino, "supports_openvino_gpu_gru", lambda _ov_dev: gru_supported)
+    monkeypatch.setattr(rvc_boost, "resolve_or_build_cached_onnx", _fake_resolve)
+    monkeypatch.setattr(
+        DeviceConfig,
+        "create_session",
+        lambda *_args, **_kwargs: (fake_sess, ["OpenVINOExecutionProvider", "CPUExecutionProvider"], [{}, {}]),
+    )
+
+    dummy_file = tmp_path / "m.onnx"
+    tiny_model = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("Identity", ["feats"], ["audio"])],
+            "tiny_rvc",
+            [
+                helper.make_tensor_value_info("feats", TensorProto.FLOAT, [1, "T", 768]),
+                helper.make_tensor_value_info("p_len", TensorProto.INT64, [1]),
+                helper.make_tensor_value_info("pitch", TensorProto.INT64, [1, "T"]),
+                helper.make_tensor_value_info("pitchf", TensorProto.FLOAT, [1, "T"]),
+                helper.make_tensor_value_info("sid", TensorProto.INT64, [1]),
+            ],
+            [helper.make_tensor_value_info("audio", TensorProto.FLOAT, [1, 1, "T"])],
+        ),
+        ir_version=9,
+        opset_imports=[helper.make_opsetid("", 18)],
+    )
+    onnx.save(tiny_model, dummy_file)
+    runner = rvc_boost.try_build_boost_fused_runner(
+        device=dev,
+        embedder_path=dummy_file,
+        embedder_output_name="unit12",
+        emb_channels=768,
+        pitch_path=dummy_file,
+        pitch_estimator_type="rmvpe",
+        rvc_path=dummy_file,
+        is_f0=True,
+        convert_size=8480,
+        hop_frames=8,
+        extra_frame_sec=0.40,
+        sample_rate=40000,
+        trim_plan=calculate_rvc_trim_plan(0.08, 0.40, max_formant_shift=0.0),
+        formant_shift=0.0,
+    )
+    assert runner is not None
+    assert len(seen_keys) == 1
+    assert seen_keys[0]["unroll_bigru"] is (not gru_supported)

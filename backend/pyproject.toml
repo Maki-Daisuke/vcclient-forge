@@ -60,7 +60,7 @@ dev = [
 ]
 
 [dependency-groups]
-build = ["pyinstaller>=6.19.0,<7"]
+build = ["pyinstaller>=6.19.0,<7", "astraf0>=0.1.0"]
 dev = [
     "ruff>=0.9.0",
     "pytest>=8.0.0",
@@ -71,6 +71,10 @@ dev = [
 
 [tool.uv]
 default-groups = ["dev"]
+override-dependencies = [
+    "torchaudio; sys_platform == 'never'",
+    "torchcodec; sys_platform == 'never'",
+]
 required-environments = [
     "sys_platform == 'win32' and platform_machine == 'AMD64'",
     "sys_platform == 'linux' and platform_machine == 'x86_64'",

@@ -181,6 +181,8 @@ class RVCPipeline(VCPipeline):
     def _resolve_pitch_module_path(self, pitch_estimator_type: PitchEstimatorType) -> Path:
         if pitch_estimator_type == "fcpe":
             return get_module_filepath("fcpe.onnx")
+        if pitch_estimator_type == "astraf0":
+            return get_module_filepath("astraf0.onnx")
         return get_module_filepath("rmvpe_20231006.onnx")
 
     def __init__(
@@ -330,6 +332,8 @@ class RVCPipeline(VCPipeline):
                 samples = self._calculate_convert_size(self.get_chunk_sec(), extra)
                 if slot_info.pitch_estimator == "rmvpe":
                     samples = compute_rmvpe_window_spec(samples, extra)[1]
+                elif slot_info.pitch_estimator == "astraf0":
+                    samples = max(1600, samples)
                 # Session-local dimensions must not leak into the shared device catalog.
                 metadata = dict(self.device.metadata, embedder_output=embedder_output_name, pitch_samples=samples)
                 self.device = self.device.model_copy(update={"metadata": metadata})

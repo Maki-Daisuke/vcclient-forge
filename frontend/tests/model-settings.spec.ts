@@ -25,8 +25,10 @@ test('stages the selected model pitch estimator and applies it on start', async 
   await expect(page.getByText('ピッチ推定器は音声の停止中に変更できます。')).toHaveCount(0);
   const rmvpe = page.getByRole('radio', { name: 'RMVPE' });
   const fcpe = page.getByRole('radio', { name: 'FCPE' });
+  const astraf0 = page.getByRole('radio', { name: 'AstraF0' });
   await expect(rmvpe).toBeChecked();
   await expect(fcpe).toBeEnabled();
+  await expect(astraf0).toBeEnabled();
   await fcpe.check();
   expect(state.modelWrites).toHaveLength(0);
   await page.getByRole('button', { name: '開始', exact: true }).click();

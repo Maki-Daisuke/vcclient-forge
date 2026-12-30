@@ -37,12 +37,14 @@ from .device_selector import (
     select_recommended_chunk_sec,
 )
 from .fp16_patch import (
+    convert_astraf0_to_selective_fp16,
     convert_embedder_to_selective_fp16,
     convert_fcpe_to_selective_fp16,
     convert_rvc_to_selective_fp16,
     resolve_or_build_trt_rtx_embedder_payload,
 )
 from .openvino_patch import (
+    patch_astraf0_model_for_openvino,
     patch_rmvpe_model_for_openvino,
     patch_rvc_model_for_openvino,
 )
@@ -88,6 +90,7 @@ __all__ = [
     "calculate_rvc_trim_plan",
     "compute_boost_index_budget_bytes",
     "compute_rmvpe_window_spec",
+    "convert_astraf0_to_selective_fp16",
     "convert_embedder_to_selective_fp16",
     "convert_fcpe_to_selective_fp16",
     "convert_rvc_to_selective_fp16",
@@ -105,6 +108,7 @@ __all__ = [
     "is_tensorrt_rtx_available",
     "is_webgpu_available",
     "measure_recommended_chunk_sec_for_device",
+    "patch_astraf0_model_for_openvino",
     "patch_rmvpe_model_for_openvino",
     "patch_rmvpe_model_for_tensorrt_rtx",
     "patch_rvc_model_for_openvino",

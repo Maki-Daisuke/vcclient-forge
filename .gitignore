@@ -32,6 +32,7 @@ env/
 # Voice Changer local models, settings, and logs
 model_dir/
 modules/
+backend/vcclient/assets/astraf0.onnx
 settings/
 stored_setting.json
 vcclient.log

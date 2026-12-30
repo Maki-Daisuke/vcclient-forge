@@ -26,6 +26,7 @@ __all__ = [
     "RVC_REQUIRED_MODULES",
     "download_module",
     "download_rvc_modules",
+    "get_bundled_astraf0_filepath",
     "get_module_filepath",
     "get_modules",
     "is_rvc_ready",
@@ -102,7 +103,13 @@ def _is_module_file_present(path: Path) -> bool:
     return stat.S_ISREG(st.st_mode) and st.st_size > 0
 
 
+def get_bundled_astraf0_filepath() -> Path:
+    return Path(__file__).resolve().parents[2] / "assets" / "astraf0.onnx"
+
+
 def get_module_filepath(id: str) -> Path:
+    if id == "astraf0.onnx":
+        return get_bundled_astraf0_filepath()
     return _get_target_module(id).save_to
 
 

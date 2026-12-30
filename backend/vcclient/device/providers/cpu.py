@@ -242,9 +242,10 @@ def resolve_or_build_cpu_embedder_payload(
     return cache_path
 
 
-def _prepare_cpu_fcpe_payload(
+def _prepare_cpu_stft_conv1d_payload(
     model_source: Path | str | bytes,
     cache_dir: Path,
+    kind: str,
 ) -> Path | str | bytes:
     from ..rvc_boost import resolve_or_build_cached_onnx, rewrite_stft_nodes_to_conv1d
 
@@ -261,7 +262,7 @@ def _prepare_cpu_fcpe_payload(
 
         source_stat = source_path.stat()
         key = {
-            "kind": "fcpe_conv1d",
+            "kind": kind,
             "recipe": 1,
             "source": (str(source_path.resolve()), source_stat.st_size, source_stat.st_mtime_ns),
         }
@@ -273,7 +274,7 @@ def _prepare_cpu_fcpe_payload(
 
         return resolve_or_build_cached_onnx(key, build, cache_dir=cache_dir)
     except (OSError, ValueError) as exc:
-        logger.warning("Could not prepare CPU FCPE Conv1D graph; using the original model: %s", exc)
+        logger.warning("Could not prepare CPU %s Conv1D graph; using the original model: %s", kind, exc)
         return model_source
 
 
@@ -283,11 +284,15 @@ def prepare_cpu_model(
     *,
     cache_dir: Path | None = None,
 ) -> str | bytes | Path:
-    """Prepare quantized embedders and FCPE's Conv1D frontend for the CPU EP."""
+    """Prepare quantized embedders and STFT-based pitch Conv1D frontends for the CPU EP."""
     if patch_type == "embedder":
         return resolve_or_build_cpu_embedder_payload(model_payload, cache_dir=cache_dir)
-    if patch_type == "fcpe":
-        return _prepare_cpu_fcpe_payload(model_payload, (CpuOnnxCacheDir if cache_dir is None else cache_dir) / "fcpe")
+    if patch_type in ("fcpe", "astraf0"):
+        return _prepare_cpu_stft_conv1d_payload(
+            model_payload,
+            (CpuOnnxCacheDir if cache_dir is None else cache_dir) / patch_type,
+            f"{patch_type}_conv1d",
+        )
     return model_payload
 
 

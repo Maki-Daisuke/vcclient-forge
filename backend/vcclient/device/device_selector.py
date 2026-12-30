@@ -83,10 +83,27 @@ def _verify_device_sessions(pipeline: RVCPipeline, device: DeviceConfig) -> None
         "directml": "DmlExecutionProvider",
         "webgpu": "WebGpuExecutionProvider",
     }[device.provider]
+    cpu_pitch_fallback = False
+    if getattr(pipeline, "_boost_fused_runner", None) is None:
+        pitch_type = getattr(pipeline, "pitch_estimator_type", None)
+        if device.provider == "mlx" and pitch_type == "astraf0":
+            cpu_pitch_fallback = True
+        elif device.provider == "openvino" and device.device_type == "GPU" and pitch_type == "rmvpe":
+            ov_dev = device.metadata.get("ov_device")
+            if ov_dev:
+                from .providers.openvino import supports_openvino_gpu_gru
+
+                cpu_pitch_fallback = not supports_openvino_gpu_gru(str(ov_dev).upper())
+    pitch_session = (
+        getattr(getattr(pipeline, "pitch_estimator", None), "onnx_session", None) if cpu_pitch_fallback else None
+    )
     sessions = pipeline.get_onnx_sessions()
     for session in sessions:
         providers = session.get_providers()
-        if expected_provider not in providers:
+        if session is pitch_session:
+            if providers != ["CPUExecutionProvider"]:
+                raise RuntimeError(f"Expected CPUExecutionProvider, got {providers}")
+        elif expected_provider not in providers:
             raise RuntimeError(f"Expected {expected_provider}, got {providers}")
         session.disable_fallback()
 

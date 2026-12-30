@@ -89,7 +89,7 @@ class StoredModelParams(BaseModel):
     @field_validator("pitch_estimator", mode="before")
     @classmethod
     def normalize_pitch_estimator(cls, value: str) -> str:
-        if value not in ("rmvpe", "fcpe"):
+        if value not in ("rmvpe", "fcpe", "astraf0"):
             return "rmvpe"
         return value
 

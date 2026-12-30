@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 import json
 import os
 import sys
@@ -271,6 +272,51 @@ def detect_openvino_devices() -> list[DeviceConfig]:
     return devices
 
 
+@functools.cache
+def supports_openvino_gpu_gru(ov_device: str) -> bool:
+    """Probe whether an OpenVINO GPU plugin supports compiling BiGRU (`GRUSequence`)."""
+    ep_dev = find_openvino_ep_device(preferred_ov_device=ov_device)
+    if ep_dev is None or not hasattr(onnxruntime.SessionOptions, "add_provider_for_devices"):
+        return True
+    try:
+        import numpy as np
+        import onnx
+
+        x = onnx.helper.make_tensor_value_info("X", onnx.TensorProto.FLOAT, [2, 1, 4])
+        y = onnx.helper.make_tensor_value_info("Y", onnx.TensorProto.FLOAT, [2, 2, 1, 2])
+        inits = [
+            onnx.numpy_helper.from_array(np.zeros((2, 6, 4), np.float32), "W"),
+            onnx.numpy_helper.from_array(np.zeros((2, 6, 2), np.float32), "R"),
+            onnx.numpy_helper.from_array(np.zeros((2, 12), np.float32), "B"),
+        ]
+        gru = onnx.helper.make_node(
+            "GRU",
+            ["X", "W", "R", "B"],
+            ["Y"],
+            hidden_size=2,
+            direction="bidirectional",
+            linear_before_reset=1,
+        )
+        model = onnx.helper.make_model(
+            onnx.helper.make_graph([gru], "gru_probe", [x], [y], inits),
+            opset_imports=[onnx.helper.make_opsetid("", 17)],
+            ir_version=9,
+        )
+        so = onnxruntime.SessionOptions()
+        so.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_DISABLE_ALL
+        so.log_severity_level = 3
+        so.add_session_config_entry("session.disable_cpu_ep_fallback", "1")
+        so.add_provider_for_devices(
+            [ep_dev],
+            {"load_config": _build_openvino_load_config(ov_device, cache_dir=None)},
+        )
+        onnxruntime.InferenceSession(model.SerializeToString(), sess_options=so)
+        return True
+    except Exception as exc:
+        logger.info("OpenVINO %s lacks GRUSequence support (%s); using RMVPE workaround.", ov_device, exc)
+        return False
+
+
 def prepare_openvino_model(
     device: DeviceConfig,
     model_payload: str | bytes | Path,
@@ -287,10 +333,25 @@ def prepare_openvino_model(
         target_device = get_device(0)
         return target_device, model_payload
 
+    if target_device.device_type == "GPU" and patch_type == "rmvpe":
+        ov_dev = target_device.metadata.get("ov_device")
+        if ov_dev and not supports_openvino_gpu_gru(str(ov_dev).upper()):
+            logger.warning(
+                "RMVPE GRUSequence is not supported on OpenVINO %s; falling back to CPU for RMVPE session.",
+                ov_dev,
+            )
+            from ..device_manager import get_device
+
+            return get_device(0), model_payload
+
     if patch_type == "rvc":
         from ..openvino_patch import patch_rvc_model_for_openvino
 
         model_payload = patch_rvc_model_for_openvino(model_payload)
+    elif patch_type == "astraf0":
+        from ..openvino_patch import patch_astraf0_model_for_openvino
+
+        model_payload = patch_astraf0_model_for_openvino(model_payload)
     elif patch_type == "rmvpe" and target_device.device_type == "NPU":
         # The GPU Clip fix was verified on OpenVINO 2026.5.1. Keep the NPU path unchanged.
         from ..openvino_patch import patch_rmvpe_model_for_openvino

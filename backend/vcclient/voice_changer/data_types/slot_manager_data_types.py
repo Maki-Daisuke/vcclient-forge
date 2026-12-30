@@ -62,7 +62,7 @@ class RVCSlotInfo(SlotInfo):
     @field_validator("pitch_estimator", mode="before")
     @classmethod
     def normalize_pitch_estimator(cls, v: str) -> str:
-        if v not in ("rmvpe", "fcpe"):
+        if v not in ("rmvpe", "fcpe", "astraf0"):
             return "rmvpe"
         return v
 

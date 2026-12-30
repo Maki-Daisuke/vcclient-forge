@@ -304,11 +304,13 @@ def configure_webgpu_session_options(
                 "powerPreference": "high-performance",
                 "validationMode": "disabled",
                 "enableFeatures": "subgroupMatrix",
+                # Set across all WebGPU sessions so Standard Mode does not lock Dawn's
+                # process-wide singleton WebGpuContext to default 16 before Boost Mode starts.
+                "maxNumPendingDispatches": "64",
             }
             if is_boost_fused:
                 opts["enableInt64"] = "1"
                 opts["enableGraphCapture"] = "1"
-                opts["maxNumPendingDispatches"] = "64"
             so.add_provider_for_devices([target_dev], opts)
             logger.info(
                 "Bound WebGPU EP device: %s (adapterIndex=%s, graph_capture=%s, max_pending=%s)",

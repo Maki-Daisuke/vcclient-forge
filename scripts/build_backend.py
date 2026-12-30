@@ -17,6 +17,8 @@ def sync_backend(edition: str = "standard", python_version: str = "3.14") -> Non
             "backend",
             "--extra",
             edition,
+            "--group",
+            "build",
             "--python",
             python_version,
         ],
@@ -28,6 +30,29 @@ def sync_backend(edition: str = "standard", python_version: str = "3.14") -> Non
             f"Failed to sync backend dependencies for edition '{edition}' (exit code: {res.returncode})"
         )
     print(f"[OK] Backend dependencies synced for edition '{edition}'")
+    astraf0_output = (
+        PROJECT_ROOT / "backend" / "vcclient" / "assets" / "astraf0.onnx"
+    )
+    print(f"[BUILD:BACKEND] Ensuring AstraF0 ONNX asset at {astraf0_output}...")
+    export_res = subprocess.run(
+        [
+            "uv",
+            "run",
+            "--project",
+            "backend",
+            "--no-sync",
+            "python",
+            str(PROJECT_ROOT / "scripts" / "export_astraf0.py"),
+            "--output",
+            str(astraf0_output),
+        ],
+        cwd=PROJECT_ROOT,
+        check=False,
+    )
+    if export_res.returncode != 0:
+        raise RuntimeError(
+            f"Failed to export AstraF0 ONNX model (exit code: {export_res.returncode})"
+        )
 
 
 def main() -> None:

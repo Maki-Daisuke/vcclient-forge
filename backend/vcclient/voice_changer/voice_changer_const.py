@@ -41,6 +41,7 @@ EmbedderSelection: TypeAlias = Literal["auto"] | EmbedderType
 PitchEstimatorType: TypeAlias = Literal[
     "rmvpe",
     "fcpe",
+    "astraf0",
 ]
 
 CROSSFADE_SEC: float = 0.03

@@ -13,11 +13,17 @@ import onnxruntime as ort
 from vcclient.logger import logger
 
 from ..data_types import DeviceConfig
-from ..rvc_boost import prune_dead_nodes, resolve_or_build_cached_onnx, rewrite_1d_conv_transpose_to_2d
+from ..rvc_boost import (
+    optimize_static_onnx_basic,
+    prune_dead_nodes,
+    resolve_or_build_cached_onnx,
+    rewrite_1d_conv_transpose_to_2d,
+    rewrite_stft_nodes_to_conv1d,
+)
 from .openvino import OpenVinoCacheDir, _build_openvino_load_config, find_openvino_ep_device
 from .openvino_bounds import BOUNDS
 
-_RECIPE = 2
+_RECIPE = 3
 
 
 @functools.cache
@@ -166,7 +172,16 @@ def prepare_module(path: Path, stage: str, *, output: str | None = None, samples
 
     def build(dest: Path) -> None:
         model = onnx.load(path)
-        if samples is not None:
+        if stage == "astraf0":
+            rewrite_1d_conv_transpose_to_2d(model.graph)
+            rewrite_stft_nodes_to_conv1d(model.graph)
+            if samples is not None and model.graph.input:
+                in_name = model.graph.input[0].name
+                model = optimize_static_onnx_basic(
+                    model,
+                    [onnx.helper.make_tensor_value_info(in_name, onnx.TensorProto.FLOAT, [1, samples])],
+                )
+        elif samples is not None:
             model.graph.input[0].type.tensor_type.shape.dim[1].dim_value = samples
         if use_qdq:
             model = _quantize(model, stage, digest)
@@ -202,7 +217,7 @@ def prepare_model(
                     inp.type.tensor_type.shape.dim[1].dim_value = frames
         rewrite_1d_conv_transpose_to_2d(model.graph)
         return model.SerializeToString()
-    if stage in ("embedder", "rmvpe", "fcpe") and not isinstance(payload, bytes):
+    if stage in ("embedder", "rmvpe", "fcpe", "astraf0") and not isinstance(payload, bytes):
         if stage == "embedder":
             return prepare_module(Path(payload), stage, output=device.metadata.get("embedder_output"))
         return prepare_module(Path(payload), stage, samples=device.metadata.get("pitch_samples"))
