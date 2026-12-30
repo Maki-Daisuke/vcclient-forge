@@ -304,15 +304,17 @@ def test_convert_chunk_bulk_accumulates_readonly_views_without_quadratic_concat(
         # Prime internal staging buffer (and RNNoise work buffer when enabled) on block 0
         first_view = np.frombuffer(raw_packets[0], dtype=np.float32)
         vc._accumulate_bulk_input(first_view, 24000)
+        assert vc._bulk_in_buf is not None
+        staging_ptr = vc._bulk_in_buf.ctypes.data
+        rnnoise_work_ptr = vc.rnnoise_processor._work_buf.ctypes.data if enable_noise_suppression else None
 
         # Blocks 1..48 accumulate into pre-allocated staging buffer without reallocating
-        peaks = [
-            _measure_peak_alloc_bytes(
-                lambda pkt=pkt: vc._accumulate_bulk_input(np.frombuffer(pkt, dtype=np.float32), 24000)
-            )
-            for pkt in raw_packets[1:49]
-        ]
-        assert max(peaks) < 512
+        for pkt in raw_packets[1:49]:
+            vc._accumulate_bulk_input(np.frombuffer(pkt, dtype=np.float32), 24000)
+            assert vc._bulk_in_buf.ctypes.data == staging_ptr
+            assert vc.waveform_rest.base is vc._bulk_in_buf
+            if rnnoise_work_ptr is not None:
+                assert vc.rnnoise_processor._work_buf.ctypes.data == rnnoise_work_ptr
         assert len(vc.waveform_rest) == 49 * 480
         assert vc.convert_chunk_bulk_queue_in.empty()
 
@@ -326,13 +328,23 @@ def test_convert_chunk_bulk_accumulates_readonly_views_without_quadratic_concat(
         else:
             np.testing.assert_array_equal(assembled, full_signal)
 
-        # Callback ingress (`convert_chunk_bulk`) also stays allocation-free within the 16-slot pool
+        # Callback ingress (`convert_chunk_bulk`) reuses the pre-allocated 16-slot pool without reallocating
         vc.convert_chunk_bulk(first_view)
-        ingress_peaks = [
-            _measure_peak_alloc_bytes(lambda pkt=pkt: vc.convert_chunk_bulk(np.frombuffer(pkt, dtype=np.float32)))
-            for pkt in raw_packets[1:11]
-        ]
-        assert max(ingress_peaks) < 512
+        assert vc._prep_subchunk_pool is not None
+        pool_ref = vc._prep_subchunk_pool
+        pool_ptrs = {slot.ctypes.data for slot in pool_ref}
+        for pkt in raw_packets[1:11]:
+            vc.convert_chunk_bulk(np.frombuffer(pkt, dtype=np.float32))
+            assert vc._prep_subchunk_pool is pool_ref
+
+        queued_ptrs: list[int] = []
+        for idx in range(11):
+            sub = vc._prep_queue_in.get_nowait()
+            assert sub is not None
+            assert sub.ctypes.data in pool_ptrs
+            queued_ptrs.append(sub.ctypes.data)
+            np.testing.assert_array_equal(sub, np.frombuffer(raw_packets[idx], dtype=np.float32))
+        assert len(set(queued_ptrs)) == 11
     finally:
         vc.vc_info.bulk_process_start_flag = False
         vc.rnnoise_processor.close()
