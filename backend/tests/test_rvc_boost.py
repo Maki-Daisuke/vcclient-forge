@@ -3303,6 +3303,15 @@ def test_boost_fused_webgpu_graph_capture_end_to_end(
     assert not any(
         n.op_type in ("RandomNormalLike", "RandomUniformLike", "STFT", "GRU") for n in cached_model.graph.node
     )
+    cached_inits = {i.name: i for i in cached_model.graph.initializer}
+    conv_nodes = [n for n in cached_model.graph.node if n.op_type in ("Conv", "ConvTranspose")]
+    assert conv_nodes
+    for conv_node in conv_nodes:
+        w_init = cached_inits.get(conv_node.input[1])
+        if w_init is not None:
+            assert len(w_init.dims) == 4, (
+                f"Expected 4D OIHW weight for {conv_node.name} on WebGPU Boost, got {list(w_init.dims)}"
+            )
 
     # Active, pitch-shifted, silence-gated, and reset execution.
     rng = np.random.default_rng(77)
@@ -3558,3 +3567,203 @@ def test_boost_f0_sanitizer_zeros_nonfinite_and_negative_after_where(
         ov_sess, _, _ = ov_cpu.create_session(out_path, patch_type="rvc_boost_fused")
         ov_pf = ov_sess.run(["next_pitchf"], feeds)[0]
         np.testing.assert_allclose(ov_pf[0, -10:], expected[0, -10:], atol=1e-5)
+
+
+@pytest.mark.parametrize(
+    ("seq_len", "pads", "dtype", "expect_trimmed", "expect_k", "expect_pads"),
+    [
+        (1, [64, 64], np.float32, 1, 2, [1, 1]),
+        (21, [64, 64], np.float32, 1, 42, [21, 21]),
+        (21, [64, 64], np.float16, 1, 42, [21, 21]),
+        (21, [64, 63], np.float32, 1, 41, [20, 20]),
+        (64, [64, 64], np.float32, 0, 128, [64, 64]),
+    ],
+)
+def test_trim_static_pos_conv_embed_matches_ort_and_prunes_weights(
+    seq_len: int,
+    pads: list[int],
+    dtype: type[np.floating],
+    expect_trimmed: int,
+    expect_k: int,
+    expect_pads: list[int],
+) -> None:
+    rng = np.random.default_rng(7)
+    w = (rng.standard_normal((16, 8, 128)) * 0.1).astype(dtype)
+    b = (rng.standard_normal((16,)) * 0.05).astype(dtype)
+    tensor_dt = TensorProto.FLOAT16 if dtype is np.float16 else TensorProto.FLOAT
+    l_out = seq_len + pads[0] + pads[1] - 128 + 1
+
+    model = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node(
+                    "Conv",
+                    ["x", "pos_w", "pos_b"],
+                    ["y"],
+                    name="emb_/hubert/encoder/pos_conv_embed/conv/Conv",
+                    kernel_shape=[128],
+                    pads=pads,
+                    strides=[1],
+                    dilations=[1],
+                    group=2,
+                )
+            ],
+            "pos_conv_trim_test",
+            [helper.make_tensor_value_info("x", tensor_dt, [1, 16, seq_len])],
+            [helper.make_tensor_value_info("y", tensor_dt, [1, 16, l_out])],
+            initializer=[
+                numpy_helper.from_array(w, name="pos_w"),
+                numpy_helper.from_array(b, name="pos_b"),
+            ],
+        ),
+        ir_version=9,
+        opset_imports=[helper.make_opsetid("", 18)],
+    )
+    onnx.checker.check_model(model)
+    ref_bytes = model.SerializeToString()
+
+    trimmed = rvc_boost.trim_static_pos_conv_embed(model.graph, seq_len=seq_len)
+    assert trimmed == expect_trimmed
+    onnx.checker.check_model(model)
+
+    init_map = {init.name: init for init in model.graph.initializer}
+    conv_node = model.graph.node[0]
+    assert list(init_map[conv_node.input[1]].dims) == [16, 8, expect_k]
+    attrs = {a.name: helper.get_attribute_value(a) for a in conv_node.attribute}
+    assert list(attrs["kernel_shape"]) == [expect_k]
+    assert list(attrs["pads"]) == expect_pads
+    if expect_trimmed:
+        assert "pos_w" not in init_map
+
+    # Calling again is a clean no-op.
+    assert rvc_boost.trim_static_pos_conv_embed(model.graph, seq_len=seq_len) == 0
+
+    x = rng.standard_normal((1, 16, seq_len)).astype(dtype)
+    ref_out = ort.InferenceSession(ref_bytes, providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
+    new_out = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"]).run(None, {"x": x})[0]
+    atol = 1e-2 if dtype is np.float16 else 1e-5
+    rtol = 1e-2 if dtype is np.float16 else 1e-5
+    np.testing.assert_allclose(new_out, ref_out, atol=atol, rtol=rtol)
+
+
+def test_promote_1d_conv_islands_to_2d_propagates_contiguous_islands_and_matches_ort() -> None:
+    rng = np.random.default_rng(19)
+    w0 = (rng.standard_normal((8, 4, 3)) * 0.1).astype(np.float32)
+    b0 = (rng.standard_normal((8,)) * 0.05).astype(np.float32)
+    w_ct = (rng.standard_normal((8, 8, 4)) * 0.1).astype(np.float32)
+    b_ct = (rng.standard_normal((8,)) * 0.05).astype(np.float32)
+    w1 = (rng.standard_normal((4, 8, 3)) * 0.1).astype(np.float32)
+    b1 = (rng.standard_normal((4,)) * 0.05).astype(np.float32)
+
+    nodes = [
+        helper.make_node("Conv", ["x", "w0", "b0"], ["c0"], name="/dec/c0", kernel_shape=[3], pads=[1, 1], group=2),
+        helper.make_node("LeakyRelu", ["c0"], ["lr0"], alpha=0.1, name="/dec/lr0"),
+        helper.make_node(
+            "ConvTranspose",
+            ["lr0", "w_ct", "b_ct"],
+            ["ct0"],
+            name="/dec/ct0",
+            kernel_shape=[4],
+            strides=[2],
+            pads=[1, 1],
+        ),
+        # Non-4D consumer forces ct0 materialization via Squeeze while ct0 stays 4D inside the island.
+        helper.make_node("Transpose", ["ct0"], ["side_t"], perm=[0, 2, 1], name="/dec/side_t"),
+        helper.make_node("Pad", ["ct0", "pad3d"], ["padded"], name="/dec/pad"),
+        helper.make_node("Slice", ["padded", "sl_st", "sl_en", "sl_ax"], ["sliced"], name="/dec/slice"),
+        helper.make_node("Split", ["sliced", "sp_sz"], ["sp_a", "sp_b"], axis=1, name="/dec/split"),
+        helper.make_node("Tanh", ["sp_a"], ["th_a"], name="/dec/tanh"),
+        helper.make_node("Sigmoid", ["sp_b"], ["sg_b"], name="/dec/sigmoid"),
+        helper.make_node("Mul", ["th_a", "sg_b"], ["gated"], name="/dec/mul"),
+        helper.make_node("Concat", ["gated", "gated"], ["cat"], axis=1, name="/dec/concat"),
+        helper.make_node("Add", ["cat", "ct0"], ["res"], name="/dec/add"),
+        helper.make_node("Conv", ["res", "w1", "b1"], ["y"], name="/dec/c1", kernel_shape=[3], pads=[1, 1]),
+    ]
+    inits = [
+        numpy_helper.from_array(w0, name="w0"),
+        numpy_helper.from_array(b0, name="b0"),
+        numpy_helper.from_array(w_ct, name="w_ct"),
+        numpy_helper.from_array(b_ct, name="b_ct"),
+        numpy_helper.from_array(w1, name="w1"),
+        numpy_helper.from_array(b1, name="b1"),
+        numpy_helper.from_array(np.array([0, 0, 1, 0, 0, 1], dtype=np.int64), name="pad3d"),
+        numpy_helper.from_array(np.array([1], dtype=np.int64), name="sl_st"),
+        numpy_helper.from_array(np.array([25], dtype=np.int64), name="sl_en"),
+        numpy_helper.from_array(np.array([2], dtype=np.int64), name="sl_ax"),
+        numpy_helper.from_array(np.array([4, 4], dtype=np.int64), name="sp_sz"),
+    ]
+    model = helper.make_model(
+        helper.make_graph(
+            nodes,
+            "island_2d_test",
+            [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 8, 12])],
+            [
+                helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4, 24]),
+                helper.make_tensor_value_info("side_t", TensorProto.FLOAT, [1, 24, 8]),
+            ],
+            initializer=inits,
+        ),
+        ir_version=9,
+        opset_imports=[helper.make_opsetid("", 18)],
+    )
+    onnx.checker.check_model(model)
+    ref_bytes = model.SerializeToString()
+
+    promoted = rvc_boost.promote_1d_conv_islands_to_2d(model)
+    assert promoted == 3
+    onnx.checker.check_model(model)
+
+    init_map = {init.name: init for init in model.graph.initializer}
+    assert "w0" not in init_map and "w_ct" not in init_map and "w1" not in init_map
+    for node in model.graph.node:
+        if node.op_type in ("Conv", "ConvTranspose"):
+            assert len(init_map[node.input[1]].dims) == 4
+    # Exactly 1 Unsqueeze at island entry and 2 boundary Squeezes (side_t + graph output y).
+    assert sum(1 for n in model.graph.node if n.op_type == "Unsqueeze") == 1
+    assert sum(1 for n in model.graph.node if n.op_type == "Squeeze") == 2
+
+    # Idempotent on an already-2D graph.
+    assert rvc_boost.promote_1d_conv_islands_to_2d(model) == 0
+
+    x = rng.standard_normal((1, 8, 12)).astype(np.float32)
+    ref_y, ref_side = ort.InferenceSession(ref_bytes, providers=["CPUExecutionProvider"]).run(None, {"x": x})
+    new_y, new_side = ort.InferenceSession(model.SerializeToString(), providers=["CPUExecutionProvider"]).run(
+        None, {"x": x}
+    )
+    np.testing.assert_allclose(new_y, ref_y, atol=1e-5, rtol=1e-5)
+    np.testing.assert_allclose(new_side, ref_side, atol=1e-5, rtol=1e-5)
+
+
+def test_promote_1d_conv_islands_to_2d_skips_external_initializers() -> None:
+    rng = np.random.default_rng(23)
+    w0 = (rng.standard_normal((4, 4, 3)) * 0.1).astype(np.float32)
+    ext_tensor = onnx.TensorProto(name="ext_tbl", data_type=TensorProto.INT8, dims=[8, 4])
+    ext_tensor.data_location = TensorProto.EXTERNAL
+    ext_tensor.external_data.append(onnx.StringStringEntryProto(key="location", value="nonexistent_index.bin"))
+
+    model = helper.make_model(
+        helper.make_graph(
+            [
+                helper.make_node("Conv", ["x", "w0"], ["y"], name="/dec/c0", kernel_shape=[3], pads=[1, 1]),
+                helper.make_node("Gather", ["ext_tbl", "idx"], ["g"], axis=0, name="/idx/gather"),
+            ],
+            "ext_init_island_test",
+            [
+                helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 4, 8]),
+                helper.make_tensor_value_info("idx", TensorProto.INT64, [1]),
+            ],
+            [
+                helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 4, 8]),
+                helper.make_tensor_value_info("g", TensorProto.INT8, [1, 4]),
+            ],
+            initializer=[numpy_helper.from_array(w0, name="w0"), ext_tensor],
+        ),
+        ir_version=9,
+        opset_imports=[helper.make_opsetid("", 18)],
+    )
+
+    assert rvc_boost.promote_1d_conv_islands_to_2d(model) == 1
+    init_map = {init.name: init for init in model.graph.initializer}
+    assert init_map["ext_tbl"].data_location == TensorProto.EXTERNAL
+    conv_node = next(n for n in model.graph.node if n.op_type == "Conv")
+    assert len(init_map[conv_node.input[1]].dims) == 4

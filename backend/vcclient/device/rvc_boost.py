@@ -27,8 +27,11 @@ formant warping, Mel quantization, and progressively trimmed RVC into one static
   projection fusion (`fuse_embedder_qkv_gemms`, `fuse_rvc_enc_p_qkv_convs`), baked `rvc_p_len`,
   `STFT -> Conv1D` rewrite for F0 models, compact static `RMVPE` `BiGRU` parallel unrolling
   (`rewrite_static_bigru_to_unrolled`), in-graph GPU PRNG (`rewrite_webgpu_cpu_fallback_nodes`),
+  contiguous 4D `Conv`/`ConvTranspose` island promotion (`promote_1d_conv_islands_to_2d`),
   `enableInt64=1`, and `enableGraphCapture=1` with dual `gpu_graph_id` ping-pong on `"webgpu"`
   `OrtValue`s (single-H2D / single-D2H steady state).
+- All Boost EPs: static embedder `pos_conv_embed` dead-tap kernel trimming
+  (`trim_static_pos_conv_embed`).
 - CPU fallback: double-buffered host `IOBinding`.
 """
 
@@ -74,7 +77,7 @@ from .tensorrt_rtx_patch import _convert_rmvpe_resunet_to_fp16
 
 BoostOnnxCacheDir = Path(tempfile.gettempdir()) / "vcclient" / "boost_onnx_cache"
 BOOST_CACHE_MAX_ENTRIES = 2
-BOOST_RECIPE_VERSION = "v21"
+BOOST_RECIPE_VERSION = "v22"
 
 _RMVPE_HOP_SAMPLES = 160
 _RMVPE_BLOCK_FRAMES = 32
@@ -2272,6 +2275,382 @@ def rewrite_webgpu_cpu_fallback_nodes(model: onnx.ModelProto) -> int:
     return n_rng
 
 
+_UNARY_4D_ISLAND_OPS = frozenset(
+    {
+        "LeakyRelu",
+        "Relu",
+        "Tanh",
+        "Sigmoid",
+        "Erf",
+        "Clip",
+        "Cast",
+        "Identity",
+        "InstanceNormalization",
+        "Sqrt",
+        "Exp",
+        "Abs",
+        "Neg",
+        "Sin",
+        "Cos",
+    }
+)
+_BINARY_4D_ISLAND_OPS = frozenset({"Add", "Sub", "Mul", "Div", "Pow", "Max", "Min"})
+
+
+def _is_inline_init(init: onnx.TensorProto) -> bool:
+    return init.data_location != TensorProto.EXTERNAL
+
+
+def trim_static_pos_conv_embed(graph: onnx.GraphProto, *, seq_len: int) -> int:
+    """Slice zero-padded dead kernel taps from static-shape `pos_conv_embed` grouped 1D `Conv`.
+
+    Returns the number of trimmed nodes. Safe no-op when `seq_len` is wide enough to touch every
+    kernel tap (e.g. `seq_len >= 64` for `k=128, pads=[64, 64]`) or when weights are external.
+    """
+    if seq_len <= 0:
+        return 0
+    init_map = {init.name: init for init in graph.initializer if init.name}
+    trimmed = 0
+
+    for idx, node in enumerate(graph.node):
+        if (
+            node.op_type != "Conv"
+            or node.domain not in ("", "ai.onnx")
+            or "pos_conv_embed" not in (node.name or "")
+            or len(node.input) < 2
+        ):
+            continue
+        w_init = init_map.get(node.input[1])
+        if w_init is None or not _is_inline_init(w_init) or len(w_init.dims) != 3:
+            continue
+        attrs = {a.name: helper.get_attribute_value(a) for a in node.attribute}
+        if attrs.get("auto_pad", b"NOTSET") not in (b"NOTSET", "NOTSET"):
+            continue
+        if list(attrs.get("strides", [1])) != [1] or list(attrs.get("dilations", [1])) != [1]:
+            continue
+        pads = list(attrs.get("pads", [0, 0]))
+        if len(pads) != 2:
+            continue
+
+        w_arr = numpy_helper.to_array(w_init)
+        if w_arr.ndim != 3:
+            continue
+        k = int(w_arr.shape[2])
+        pad_l, pad_r = int(pads[0]), int(pads[1])
+        l_out = seq_len + pad_l + pad_r - k + 1
+        if l_out <= 0:
+            continue
+        ki_min = max(0, pad_l - (l_out - 1))
+        ki_max = min(k - 1, pad_l + seq_len - 1)
+        if ki_min > ki_max or (ki_min == 0 and ki_max == k - 1):
+            continue
+
+        w_trim = np.ascontiguousarray(w_arr[:, :, ki_min : ki_max + 1])
+        new_k = int(w_trim.shape[2])
+        new_pad_l = pad_l - ki_min
+        new_pad_r = l_out - 1 - seq_len - new_pad_l + new_k
+        w_new_name = f"{node.input[1]}__trim_{idx}"
+        graph.initializer.append(numpy_helper.from_array(w_trim, name=w_new_name))
+        node.input[1] = w_new_name
+        for attr in list(node.attribute):
+            if attr.name in ("kernel_shape", "pads"):
+                node.attribute.remove(attr)
+        node.attribute.append(helper.make_attribute("kernel_shape", [new_k]))
+        node.attribute.append(helper.make_attribute("pads", [new_pad_l, new_pad_r]))
+        trimmed += 1
+
+    if trimmed > 0:
+        del graph.value_info[:]
+        prune_dead_nodes(graph)
+    return trimmed
+
+
+def promote_1d_conv_islands_to_2d(model: onnx.ModelProto) -> int:
+    """Promote contiguous 1D `Conv`/`ConvTranspose` chains to 4D `[N, C, 1, L]` (`OIHW`) islands.
+
+    Propagates 4D layout across adjacent elementwise, `Pad`, `Split`, `Concat`, and `Slice` ops
+    so `WebGpuExecutionProvider` hits its 4D-only `Im2ColMatMul` fast path without inserting
+    per-layer `Unsqueeze`/`Squeeze`/`Transpose` boundaries.
+    """
+    g = model.graph
+    _, shapes = _collect_graph_dtypes_and_shapes(model)
+    init_map = {init.name: init for init in g.initializer if init.name}
+    defined_3d: set[str] = {inp.name for inp in g.input if inp.name} | set(init_map.keys())
+    t4_of: dict[str, str] = {}
+    promoted_weights: dict[str, str] = {}
+    ax2_name = "__wgpu_island2d_ax2"
+    new_nodes: list[onnx.NodeProto] = []
+    new_inits: list[onnx.TensorProto] = []
+    count = 0
+
+    def _get_4d(t3: str, tag: str) -> str:
+        if t3 in t4_of:
+            return t4_of[t3]
+        init = init_map.get(t3)
+        if init is not None and _is_inline_init(init):
+            arr = numpy_helper.to_array(init)
+            if arr.ndim == 3:
+                arr4 = np.ascontiguousarray(arr[:, :, np.newaxis, :])
+            elif arr.ndim == 2:
+                arr4 = np.ascontiguousarray(arr[np.newaxis, :, np.newaxis, :])
+            else:
+                arr4 = arr
+            c4 = f"{t3}__init4d_{len(new_inits)}"
+            new_inits.append(numpy_helper.from_array(arr4, name=c4))
+            t4_of[t3] = c4
+            return c4
+        u4 = f"{tag}__u4_{len(t4_of)}"
+        new_nodes.append(helper.make_node("Unsqueeze", [t3, ax2_name], [u4], name=u4))
+        t4_of[t3] = u4
+        return u4
+
+    def _ensure_3d(t3: str) -> str:
+        if not t3 or t3 in defined_3d or t3 not in t4_of:
+            return t3
+        new_nodes.append(helper.make_node("Squeeze", [t4_of[t3], ax2_name], [t3], name=f"{t3}__sq3d"))
+        defined_3d.add(t3)
+        return t3
+
+    def _ok_for_4d(t_name: str) -> bool:
+        if t_name in t4_of:
+            return True
+        init = init_map.get(t_name)
+        if init is not None:
+            return _is_inline_init(init) and len(init.dims) <= 3
+        shp = shapes.get(t_name)
+        return shp is not None and len(shp) in (0, 1, 3)
+
+    def _lift_binary_operand(t_name: str, tag: str) -> str:
+        if t_name in t4_of:
+            return t4_of[t_name]
+        init = init_map.get(t_name)
+        if init is not None:
+            if len(init.dims) in (2, 3):
+                return _get_4d(t_name, tag)
+            return t_name
+        shp = shapes.get(t_name)
+        if shp is not None and len(shp) == 3:
+            return _get_4d(t_name, tag)
+        return _ensure_3d(t_name)
+
+    def _extract_1d_conv_attrs(node: onnx.NodeProto, w_dims: Sequence[int]) -> dict[str, Any] | None:
+        attrs_raw = {a.name: helper.get_attribute_value(a) for a in node.attribute}
+        allowed = {"kernel_shape", "strides", "pads", "dilations", "group", "auto_pad"}
+        if node.op_type == "ConvTranspose":
+            allowed.add("output_padding")
+        if any(k not in allowed for k in attrs_raw):
+            return None
+        auto_pad = attrs_raw.get("auto_pad", b"NOTSET")
+        if isinstance(auto_pad, bytes):
+            auto_pad_str = auto_pad.decode("utf-8", errors="ignore")
+        else:
+            auto_pad_str = str(auto_pad)
+        if auto_pad_str != "NOTSET":
+            return None
+        k = list(attrs_raw.get("kernel_shape", [int(w_dims[2])]))
+        s = list(attrs_raw.get("strides", [1]))
+        p = list(attrs_raw.get("pads", [0, 0]))
+        d = list(attrs_raw.get("dilations", [1]))
+        if len(k) != 1 or len(s) != 1 or len(p) != 2 or len(d) != 1:
+            return None
+        conv_attrs: dict[str, Any] = {
+            "kernel_shape": [1, int(k[0])],
+            "strides": [1, int(s[0])],
+            "pads": [0, int(p[0]), 0, int(p[1])],
+            "dilations": [1, int(d[0])],
+            "group": int(attrs_raw.get("group", 1)),
+        }
+        if node.op_type == "ConvTranspose" and "output_padding" in attrs_raw:
+            out_pad = list(attrs_raw["output_padding"])
+            if len(out_pad) != 1:
+                return None
+            if int(out_pad[0]) != 0:
+                conv_attrs["output_padding"] = [0, int(out_pad[0])]
+        return conv_attrs
+
+    for idx, n in enumerate(g.node):
+        is_std_op = n.domain in ("", "ai.onnx") and not any(a.type == onnx.AttributeProto.GRAPH for a in n.attribute)
+        if is_std_op:
+            op = n.op_type
+            # 1. 1D Conv / ConvTranspose -> 4D OIHW Conv / ConvTranspose
+            if (
+                op in ("Conv", "ConvTranspose")
+                and len(n.input) >= 2
+                and len(n.output) == 1
+                and n.output[0]
+                and n.input[1] in init_map
+            ):
+                w_init = init_map[n.input[1]]
+                if _is_inline_init(w_init) and len(w_init.dims) == 3:
+                    conv_attrs = _extract_1d_conv_attrs(n, [int(d) for d in w_init.dims])
+                    if conv_attrs is not None:
+                        w_name = n.input[1]
+                        w4_name = promoted_weights.get(w_name)
+                        if w4_name is None:
+                            w_arr = numpy_helper.to_array(w_init)
+                            w4_name = f"{w_name}__oihw"
+                            new_inits.append(
+                                numpy_helper.from_array(np.ascontiguousarray(w_arr[:, :, np.newaxis, :]), name=w4_name)
+                            )
+                            promoted_weights[w_name] = w4_name
+                        x4 = _get_4d(n.input[0], f"c_{idx}")
+                        out4 = f"{n.output[0]}__4d"
+                        ins = [x4, w4_name, *(_ensure_3d(x) if x else "" for x in n.input[2:])]
+                        new_nodes.append(
+                            helper.make_node(op, ins, [out4], name=f"{n.name or f'c_{idx}'}__2d", **conv_attrs)
+                        )
+                        t4_of[n.output[0]] = out4
+                        count += 1
+                        continue
+
+            # 2. Unary elementwise & InstanceNormalization (preserves 4D [N, C, 1, L])
+            if (
+                op in _UNARY_4D_ISLAND_OPS
+                and len(n.input) >= 1
+                and n.input[0] in t4_of
+                and len(n.output) == 1
+                and n.output[0]
+            ):
+                attrs = {a.name: helper.get_attribute_value(a) for a in n.attribute}
+                ins = [t4_of[n.input[0]], *(_ensure_3d(x) if x else "" for x in n.input[1:])]
+                out4 = f"{n.output[0]}__4d"
+                new_nodes.append(helper.make_node(op, ins, [out4], name=f"{n.name or f'u_{idx}'}__4d", **attrs))
+                t4_of[n.output[0]] = out4
+                continue
+
+            # 3. 3D Pad (pads length 6, no axes input) -> 4D Pad (pads length 8)
+            if (
+                op == "Pad"
+                and 2 <= len(n.input) <= 3
+                and len(n.output) == 1
+                and n.output[0]
+                and n.input[0] in t4_of
+                and n.input[1] in init_map
+                and _is_inline_init(init_map[n.input[1]])
+            ):
+                p_arr = numpy_helper.to_array(init_map[n.input[1]]).reshape(-1)
+                if len(p_arr) == 6:
+                    p4 = np.array(
+                        [p_arr[0], p_arr[1], 0, p_arr[2], p_arr[3], p_arr[4], 0, p_arr[5]],
+                        dtype=p_arr.dtype,
+                    )
+                    p4_name = f"__wgpu_pad4d_{idx}"
+                    new_inits.append(numpy_helper.from_array(p4, name=p4_name))
+                    attrs = {a.name: helper.get_attribute_value(a) for a in n.attribute}
+                    ins = [t4_of[n.input[0]], p4_name, *(_ensure_3d(x) if x else "" for x in n.input[2:])]
+                    out4 = f"{n.output[0]}__4d"
+                    new_nodes.append(
+                        helper.make_node("Pad", ins, [out4], name=f"{n.name or f'pad_{idx}'}__4d", **attrs)
+                    )
+                    t4_of[n.output[0]] = out4
+                    continue
+
+            # 4. Binary elementwise ops with compatible 3D / 2D-init / 1D / scalar operands
+            if (
+                op in _BINARY_4D_ISLAND_OPS
+                and len(n.input) == 2
+                and len(n.output) == 1
+                and n.output[0]
+                and (n.input[0] in t4_of or n.input[1] in t4_of)
+            ):
+                a, b = n.input[0], n.input[1]
+                if _ok_for_4d(a) and _ok_for_4d(b):
+                    qa = _lift_binary_operand(a, f"ba_{idx}")
+                    qb = _lift_binary_operand(b, f"bb_{idx}")
+                    out4 = f"{n.output[0]}__4d"
+                    new_nodes.append(helper.make_node(op, [qa, qb], [out4], name=f"{n.name or f'b_{idx}'}__4d"))
+                    t4_of[n.output[0]] = out4
+                    continue
+
+            # 5. Split on channel/time axis
+            if op == "Split" and len(n.input) >= 1 and n.input[0] in t4_of and all(n.output):
+                attrs = {a.name: helper.get_attribute_value(a) for a in n.attribute}
+                ax = int(attrs.get("axis", 0))
+                if ax in (1, 2, -1):
+                    attrs["axis"] = 1 if ax == 1 else 3
+                    outs4 = [f"{o}__4d" for o in n.output]
+                    ins = [t4_of[n.input[0]], *(_ensure_3d(x) if x else "" for x in n.input[1:])]
+                    new_nodes.append(
+                        helper.make_node("Split", ins, outs4, name=f"{n.name or f'sp_{idx}'}__4d", **attrs)
+                    )
+                    for o3, o4 in zip(n.output, outs4, strict=True):
+                        t4_of[o3] = o4
+                    continue
+
+            # 6. Concat of 3D tensors on channel/time axis
+            if op == "Concat" and len(n.output) == 1 and n.output[0] and any(x in t4_of for x in n.input):
+                attrs = {a.name: helper.get_attribute_value(a) for a in n.attribute}
+                ax = int(attrs.get("axis", 0))
+                if ax in (1, 2, -1) and all(
+                    x in t4_of
+                    or (x in init_map and _is_inline_init(init_map[x]) and len(init_map[x].dims) == 3)
+                    or (shapes.get(x) is not None and len(shapes[x]) == 3)
+                    for x in n.input
+                ):
+                    new_ax = 1 if ax == 1 else 3
+                    ins4 = [_get_4d(x, f"cat_{idx}") for x in n.input]
+                    out4 = f"{n.output[0]}__4d"
+                    new_nodes.append(
+                        helper.make_node("Concat", ins4, [out4], name=f"{n.name or f'cat_{idx}'}__4d", axis=new_ax)
+                    )
+                    t4_of[n.output[0]] = out4
+                    continue
+
+            # 7. Slice on channel/time axis with constant single-axis initializer
+            if (
+                op == "Slice"
+                and len(n.input) in (4, 5)
+                and len(n.output) == 1
+                and n.output[0]
+                and n.input[0] in t4_of
+                and n.input[3] in init_map
+                and _is_inline_init(init_map[n.input[3]])
+            ):
+                ax_arr = numpy_helper.to_array(init_map[n.input[3]]).reshape(-1)
+                if len(ax_arr) == 1 and int(ax_arr[0]) in (1, 2, -1):
+                    new_ax_val = 1 if int(ax_arr[0]) == 1 else 3
+                    ax_n = f"__wgpu_sl_ax_{idx}"
+                    new_inits.append(numpy_helper.from_array(np.array([new_ax_val], dtype=ax_arr.dtype), name=ax_n))
+                    ins = [
+                        t4_of[n.input[0]],
+                        _ensure_3d(n.input[1]),
+                        _ensure_3d(n.input[2]),
+                        ax_n,
+                        *(_ensure_3d(x) if x else "" for x in n.input[4:]),
+                    ]
+                    out4 = f"{n.output[0]}__4d"
+                    new_nodes.append(helper.make_node("Slice", ins, [out4], name=f"{n.name or f'sl_{idx}'}__4d"))
+                    t4_of[n.output[0]] = out4
+                    continue
+
+        # Default fallthrough: materialize 3D tensor(s) before non-4D op or subgraph capture.
+        for inp in n.input:
+            if inp:
+                _ensure_3d(inp)
+        for attr in n.attribute:
+            if attr.type == onnx.AttributeProto.GRAPH:
+                sub_refs: set[str] = set()
+                _collect_subgraph_inputs(attr.g, sub_refs)
+                for ref in sorted(sub_refs):
+                    _ensure_3d(ref)
+        new_nodes.append(n)
+        defined_3d.update(o for o in n.output if o)
+
+    if count == 0:
+        return 0
+
+    for out_vi in g.output:
+        if out_vi.name:
+            _ensure_3d(out_vi.name)
+
+    g.initializer.extend([numpy_helper.from_array(np.array([2], dtype=np.int64), name=ax2_name), *new_inits])
+    del g.node[:]
+    g.node.extend(new_nodes)
+    del g.value_info[:]
+    prune_dead_nodes(g)
+    return count
+
+
 def fuse_embedder_qkv_gemms(graph: onnx.GraphProto) -> int:
     """Fuse per-layer attention Q/K/V `Gemm` projections into one `Gemm` + `Split`."""
     nodes = list(graph.node)
@@ -2665,6 +3044,13 @@ def _build_boost_fused_file(
     del emb_model.graph.output[:]
     emb_model.graph.output.extend(kept_emb_outs)
     prune_dead_nodes(emb_model.graph)
+    n_pos_trim = trim_static_pos_conv_embed(emb_model.graph, seq_len=emb_out_frames)
+    if n_pos_trim > 0:
+        logger.info(
+            "Trimmed %d embedder pos_conv_embed kernel(s) for static seq_len=%d.",
+            n_pos_trim,
+            emb_out_frames,
+        )
     if apply_webgpu_graph_patch:
         emb_in_name = emb_model.graph.input[0].name
         emb_model = optimize_static_onnx_basic(
@@ -3179,6 +3565,9 @@ def _build_boost_fused_file(
         n_rng = rewrite_webgpu_cpu_fallback_nodes(model)
         if n_rng > 0:
             logger.info("Rewrote %d Random* node(s) to in-graph GPU PRNG for WebGPU.", n_rng)
+        n_conv2d = promote_1d_conv_islands_to_2d(model)
+        if n_conv2d > 0:
+            logger.info("Promoted %d 1D Conv/ConvTranspose node(s) into 4D islands for WebGPU.", n_conv2d)
     onnx.save(model, str(out_path))
 
     return (up_frames, out_samples)
@@ -4103,6 +4492,7 @@ __all__ = [
     "is_standard_boostable_rvc_graph",
     "optimize_static_onnx_basic",
     "prefix_graph",
+    "promote_1d_conv_islands_to_2d",
     "prune_dead_nodes",
     "resolve_or_build_cached_onnx",
     "rewrite_1d_conv_transpose_to_2d",
@@ -4113,5 +4503,6 @@ __all__ = [
     "rewrite_static_bigru_to_unrolled",
     "rewrite_stft_nodes_to_conv1d",
     "rewrite_webgpu_cpu_fallback_nodes",
+    "trim_static_pos_conv_embed",
     "try_build_boost_fused_runner",
 ]
