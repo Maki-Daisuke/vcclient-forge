@@ -3661,8 +3661,11 @@ class BoostFusedRunner:
         self._gpu_pitch_scale: ort.OrtValue | None = None
         self._gpu_pitchf: tuple[ort.OrtValue, ort.OrtValue] | None = None
         self._gpu_pitchf_dirty: bool = False
+        self._pitchf_zeroed: bool = True
         self._gpu_rng: tuple[ort.OrtValue, ort.OrtValue] | None = None
         self._gpu_retr: tuple[ort.OrtValue, ort.OrtValue] | None = None
+        self._gpu_retr_dirty: bool = False
+        self._retr_zeroed: bool = True
         self._gpu_valid_mask: ort.OrtValue | None = None
         self._gpu_index_ratio: ort.OrtValue | None = None
         self._gpu_index_tables: dict[str, ort.OrtValue] = {}
@@ -4036,6 +4039,9 @@ class BoostFusedRunner:
     def reset_buffers(self) -> None:
         self._slot = 0
         self._gpu_pitchf_dirty = False
+        self._pitchf_zeroed = True
+        self._gpu_retr_dirty = False
+        self._retr_zeroed = True
         if self._pitchf_bufs is not None:
             self._pitchf_bufs[0].fill(0.0)
             self._pitchf_bufs[1].fill(0.0)
@@ -4059,45 +4065,62 @@ class BoostFusedRunner:
     def advance_silence(self, hop_frames: int, query_len: int = 0) -> None:
         """Advance rolling F0 and retrieved-feature histories across a gated silence chunk."""
         slot = self._slot
-        if self._pitchf_bufs is not None and hop_frames > 0:
+        if self._pitchf_bufs is not None and hop_frames > 0 and not self._pitchf_zeroed:
             buf = self._pitchf_bufs[slot]
             scratch = self._pitchf_bufs[slot ^ 1]
             buf_len = buf.shape[1]
+            target_slot = 0 if self._fixed_gpu_iobinding else slot
             if hop_frames >= buf_len:
                 buf.fill(0.0)
+                if self._gpu_pitchf is not None:
+                    self._gpu_pitchf[target_slot].update_inplace(buf)
+                self._gpu_pitchf_dirty = False
+                self._pitchf_zeroed = True
             else:
                 if self._gpu_pitchf is not None and self._gpu_pitchf_dirty:
-                    target_slot = 0 if self._fixed_gpu_iobinding else slot
                     dst_ov = self._ov_pitchf[slot] if self._ov_pitchf is not None else None
                     self._copy_d2h(self._gpu_pitchf[target_slot], buf, dst_ov)
-                keep = buf_len - hop_frames
-                np.copyto(scratch[0, :keep], buf[0, hop_frames:])
-                scratch[0, keep:].fill(0.0)
-                np.copyto(buf, scratch)
-            if self._gpu_pitchf is not None:
-                target_slot = 0 if self._fixed_gpu_iobinding else slot
-                self._gpu_pitchf[target_slot].update_inplace(buf)
-            self._gpu_pitchf_dirty = False
+                    self._gpu_pitchf_dirty = False
+                if not np.any(buf):
+                    self._pitchf_zeroed = True
+                else:
+                    keep = buf_len - hop_frames
+                    np.copyto(scratch[0, :keep], buf[0, hop_frames:])
+                    scratch[0, keep:].fill(0.0)
+                    np.copyto(buf, scratch)
+                    if self._gpu_pitchf is not None:
+                        self._gpu_pitchf[target_slot].update_inplace(buf)
+                    if not np.any(buf):
+                        self._pitchf_zeroed = True
 
-        if self._retr_bufs is not None and query_len > 0:
+        if self._retr_bufs is not None and query_len > 0 and not self._retr_zeroed:
             buf = self._retr_bufs[slot]
             scratch = self._retr_bufs[slot ^ 1]
-            if query_len >= self.emb_out_frames:
+            target_slot = 0 if self._fixed_gpu_iobinding else slot
+            if query_len >= self.emb_out_frames or self._retr_valid_bits == 0:
                 self._retr_valid_bits = 0
                 buf.fill(0.0)
-            else:
                 if self._gpu_retr is not None:
-                    target_slot = 0 if self._fixed_gpu_iobinding else slot
+                    self._gpu_retr[target_slot].update_inplace(buf)
+                self._gpu_retr_dirty = False
+                self._retr_zeroed = True
+            else:
+                if self._gpu_retr is not None and self._gpu_retr_dirty:
                     dst_ov = self._ov_retr[slot] if self._ov_retr is not None else None
                     self._copy_d2h(self._gpu_retr[target_slot], buf, dst_ov)
-                keep = self.emb_out_frames - query_len
-                np.copyto(scratch[0, :keep], buf[0, query_len:])
-                scratch[0, keep:].fill(0.0)
-                np.copyto(buf, scratch)
+                    self._gpu_retr_dirty = False
                 self._retr_valid_bits >>= query_len
-            if self._gpu_retr is not None:
-                target_slot = 0 if self._fixed_gpu_iobinding else slot
-                self._gpu_retr[target_slot].update_inplace(buf)
+                if self._retr_valid_bits == 0:
+                    buf.fill(0.0)
+                else:
+                    keep = self.emb_out_frames - query_len
+                    np.copyto(scratch[0, :keep], buf[0, query_len:])
+                    scratch[0, keep:].fill(0.0)
+                    np.copyto(buf, scratch)
+                if self._gpu_retr is not None:
+                    self._gpu_retr[target_slot].update_inplace(buf)
+                if self._retr_valid_bits == 0:
+                    self._retr_zeroed = True
 
     def advance_pitch_history_silence(self, hop_frames: int) -> None:
         self.advance_silence(hop_frames, 0)
@@ -4131,6 +4154,11 @@ class BoostFusedRunner:
         if self.has_index:
             self._prepare_index_step(index_ratio)
 
+        if self._pitchf_bufs is not None:
+            self._pitchf_zeroed = False
+        if self._retr_bufs is not None:
+            self._retr_zeroed = False
+
         slot = self._slot
         io = self._io_bindings[slot]
         out_buf = self._out_bufs[slot]
@@ -4148,6 +4176,8 @@ class BoostFusedRunner:
             next_slot = slot ^ 1
             if self._gpu_pitchf is not None and self._pitchf_bufs is not None:
                 self._copy_d2h(self._gpu_pitchf[next_slot], self._pitchf_bufs[next_slot])
+            if self._gpu_retr is not None:
+                self._gpu_retr_dirty = True
             self._slot = next_slot
             return out_buf
 
@@ -4163,6 +4193,8 @@ class BoostFusedRunner:
             _copy_webgpu_tensors(self._wgpu_out_src, self._wgpu_out_dsts[slot])
             if self._gpu_pitchf is not None:
                 self._gpu_pitchf_dirty = True
+            if self._gpu_retr is not None:
+                self._gpu_retr_dirty = True
             self._slot = slot ^ 1
             return out_buf
 
@@ -4191,9 +4223,11 @@ class BoostFusedRunner:
                 retr_nbytes = int(self._retr_bufs[0].nbytes)
                 if self._cuda_memcpy_d2d is not None:
                     self._cuda_memcpy_d2d(int(retr_prev.data_ptr()), int(retr_next.data_ptr()), retr_nbytes)
+                    self._gpu_retr_dirty = True
                 else:
                     self._copy_d2h(retr_next, self._retr_bufs[next_slot])
                     retr_prev.update_inplace(self._retr_bufs[next_slot])
+                    self._gpu_retr_dirty = False
             self._slot = next_slot
             return out_buf
 

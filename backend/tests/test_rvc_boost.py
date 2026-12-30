@@ -3054,6 +3054,165 @@ def test_boost_fused_runner_gpu_index_iobinding_cuda_graph_and_fixed_gpu(
     np.testing.assert_array_equal(trt_runner._gpu_retr[0].arr[0, 2:], 0.0)
 
 
+@pytest.mark.parametrize("mode", ["cuda_graph", "fixed_gpu"])
+def test_boost_fused_runner_advance_silence_skips_gpu_transfers_when_zeroed(
+    mode: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ctypes
+    from unittest.mock import MagicMock
+
+    import onnxruntime as ort
+
+    from vcclient.device.providers import cuda as cuda_mod
+
+    class _FakeGpuValue:
+        def __init__(self, arr: np.ndarray, ptr: int) -> None:
+            self.arr = np.array(arr, copy=True)
+            self._ptr = ptr
+            self.update_count = 0
+
+        def data_ptr(self) -> int:
+            return self._ptr
+
+        def update_inplace(self, arr: np.ndarray) -> None:
+            self.update_count += 1
+            np.copyto(self.arr, arr)
+
+        def numpy(self) -> np.ndarray:
+            return self.arr.copy()
+
+    created: list[_FakeGpuValue] = []
+    next_ptr = [0x30000]
+    d2h_ptrs: list[int] = []
+
+    def _fake_alloc(shape: list[int], dtype: object, device_type: str, device_id: int) -> _FakeGpuValue:
+        assert device_type == "cuda" and device_id == 0
+        val = _FakeGpuValue(np.zeros(shape, dtype=dtype), next_ptr[0])
+        next_ptr[0] += 0x100
+        created.append(val)
+        return val
+
+    def _fake_from_numpy(arr: np.ndarray, device_type: str = "cpu", device_id: int = 0) -> _FakeGpuValue:
+        assert device_type == "cuda" and device_id == 0
+        val = _FakeGpuValue(arr, next_ptr[0])
+        next_ptr[0] += 0x100
+        created.append(val)
+        return val
+
+    def _fake_d2h(dst: int, src: int, nbytes: int) -> None:
+        d2h_ptrs.append(src)
+        src_ov = next(ov for ov in created if ov.data_ptr() == src)
+        ctypes.memmove(dst, src_ov.arr.ctypes.data, nbytes)
+
+    def _fake_d2d(dst: int, src: int, _nbytes: int) -> None:
+        src_ov = next(ov for ov in created if ov.data_ptr() == src)
+        dst_ov = next(ov for ov in created if ov.data_ptr() == dst)
+        np.copyto(dst_ov.arr, src_ov.arr)
+
+    monkeypatch.setattr(ort.OrtValue, "ortvalue_from_shape_and_type", staticmethod(_fake_alloc))
+    monkeypatch.setattr(ort.OrtValue, "ortvalue_from_numpy", staticmethod(_fake_from_numpy))
+    monkeypatch.setattr(cuda_mod, "get_cudart_memcpy_d2h", lambda: _fake_d2h)
+    monkeypatch.setattr(cuda_mod, "get_cudart_memcpy_d2d", lambda: _fake_d2d)
+
+    session = MagicMock()
+    session.io_binding.side_effect = lambda: MagicMock()
+
+    is_cg = mode == "cuda_graph"
+    runner = rvc_boost.BoostFusedRunner(
+        session=session,
+        providers_list=["CUDAExecutionProvider" if is_cg else "NvTensorRTRTXExecutionProvider"],
+        provider_options=[{}],
+        cache_path=Path(f"dummy_{mode}.onnx"),
+        convert_size=64,
+        enc_frames=8,
+        up_frames=8,
+        out_samples=16,
+        is_f0=True,
+        cuda_graph_enabled=is_cg,
+        fixed_gpu_iobinding=not is_cg,
+        emb_out_frames=4,
+        emb_channels=4,
+        has_index=True,
+        index_query_len=2,
+        index_arrays={"__idx_V": np.ones((5, 4), dtype=np.int8), "__idx_vscale": np.ones((4,), dtype=np.float32)},
+    )
+    assert runner._gpu_pitchf is not None and runner._gpu_retr is not None
+    pf_gpu = runner._gpu_pitchf
+    retr_gpu = runner._gpu_retr
+    audio = np.zeros(64, dtype=np.float32)
+
+    def _reset_counts() -> None:
+        d2h_ptrs.clear()
+        for ov in (*pf_gpu, *retr_gpu):
+            ov.update_count = 0
+
+    def _counts() -> tuple[int, int, int]:
+        return (
+            sum(ov.update_count for ov in pf_gpu),
+            sum(ov.update_count for ov in retr_gpu),
+            len(d2h_ptrs),
+        )
+
+    # Immediately after init and reset_buffers, silence must issue 0 GPU transfers.
+    _reset_counts()
+    runner.advance_silence(hop_frames=2, query_len=2)
+    assert _counts() == (0, 0, 0)
+    runner.reset_buffers()
+    _reset_counts()
+    runner.advance_silence(hop_frames=2, query_len=2)
+    assert _counts() == (0, 0, 0)
+
+    # Populate GPU outputs as if a voiced chunk ran.
+    out_slot = 1
+    pf_gpu[out_slot].arr[:] = np.array([[100.0, 200.0, 300.0, 400.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32)
+    retr_gpu[out_slot].arr[:] = np.arange(1, 17, dtype=np.float32).reshape(1, 4, 4)
+    runner.run(audio, 0, index_ratio=0.5)
+    target_slot = 0 if not is_cg else runner._slot
+
+    # First silent chunk: D2H retr once, upload shifted pitchf + retr.
+    _reset_counts()
+    runner.advance_silence(hop_frames=2, query_len=2)
+    assert _counts() == (1, 1, 1)
+    assert d2h_ptrs == [retr_gpu[target_slot].data_ptr()]
+    np.testing.assert_array_equal(
+        pf_gpu[target_slot].arr, np.array([[300.0, 400.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=np.float32)
+    )
+    np.testing.assert_array_equal(retr_gpu[target_slot].arr[0, 2:], 0.0)
+
+    # Second silent chunk drains both buffers to all zeros: no second D2H, final zero upload for each.
+    _reset_counts()
+    runner.advance_silence(hop_frames=2, query_len=2)
+    assert _counts() == (1, 1, 0)
+    assert not np.any(pf_gpu[target_slot].arr)
+    assert not np.any(retr_gpu[target_slot].arr)
+
+    # Subsequent silent chunks must issue 0 GPU transfers.
+    _reset_counts()
+    runner.advance_silence(hop_frames=2, query_len=2)
+    runner.advance_silence(hop_frames=2, query_len=2)
+    assert _counts() == (0, 0, 0)
+
+    # Speech resumes with unvoiced (all-zero) F0: pitchf skips upload immediately, retr still drains once.
+    pf_gpu[0].arr.fill(0.0)
+    pf_gpu[1].arr.fill(0.0)
+    retr_gpu[0].arr.fill(0.0)
+    retr_gpu[1].arr.fill(2.0)
+    runner.run(audio, 0, index_ratio=0.5)
+    target_slot = 0 if not is_cg else runner._slot
+    _reset_counts()
+    runner.advance_silence(hop_frames=2, query_len=4)
+    assert _counts() == (0, 1, 0)
+    assert runner._pitchf_zeroed is True
+    assert runner._retr_zeroed is True
+    assert not np.any(retr_gpu[target_slot].arr)
+
+    # Silence stays silent (0 transfers) until the next run().
+    _reset_counts()
+    runner.advance_silence(hop_frames=2, query_len=2)
+    assert _counts() == (0, 0, 0)
+
+
 def test_rewrite_webgpu_cpu_fallback_nodes_replaces_random_ops_with_gpu_prng() -> None:
     from onnx import numpy_helper
 
@@ -3201,10 +3360,30 @@ def test_boost_fused_runner_webgpu_graph_capture_ping_pong_and_lazy_silence_sync
     runner.advance_silence(hop_frames=2, query_len=2)
     assert len(copy_calls) == 2
     assert runner._gpu_pitchf_dirty is False
+    assert runner._gpu_retr_dirty is False
     np.testing.assert_array_equal(runner._gpu_pitchf[1].arr[0, :6], np.arange(2, 8, dtype=np.float32) + 100.0)
     np.testing.assert_array_equal(runner._gpu_pitchf[1].arr[0, 6:], 0.0)
     np.testing.assert_array_equal(runner._gpu_retr[1].arr[0, :2], np.arange(8, 16, dtype=np.float32).reshape(2, 4))
     np.testing.assert_array_equal(runner._gpu_retr[1].arr[0, 2:], 0.0)
+
+    # Draining to all zeros avoids repeated D2H copies and stops GPU uploads once zeroed.
+    copy_calls.clear()
+    pf_uploads_before = runner._gpu_pitchf[1].update_count
+    retr_uploads_before = runner._gpu_retr[1].update_count
+    runner.advance_silence(hop_frames=6, query_len=2)
+    assert copy_calls == []
+    assert runner._gpu_pitchf[1].update_count == pf_uploads_before + 1
+    assert runner._gpu_retr[1].update_count == retr_uploads_before + 1
+    assert runner._pitchf_zeroed is True
+    assert runner._retr_zeroed is True
+
+    pf_uploads_drained = runner._gpu_pitchf[1].update_count
+    retr_uploads_drained = runner._gpu_retr[1].update_count
+    runner.advance_silence(hop_frames=2, query_len=2)
+    runner.advance_silence(hop_frames=2, query_len=2)
+    assert copy_calls == []
+    assert runner._gpu_pitchf[1].update_count == pf_uploads_drained
+    assert runner._gpu_retr[1].update_count == retr_uploads_drained
 
     runner.close()
     assert fake_sess.release_captured_graph.call_args_list == [((0,),), ((1,),)]
