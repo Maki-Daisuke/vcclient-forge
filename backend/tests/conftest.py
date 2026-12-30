@@ -105,6 +105,36 @@ def build_synthetic_rmvpe_onnx(path: Path) -> Path:
     return path
 
 
+def build_synthetic_astraf0_onnx(path: Path) -> Path:
+    """Build a minimal AstraF0-compatible ONNX graph outputting 220 Hz on voiced frames and 0 Hz on silence."""
+    waveform = helper.make_tensor_value_info("waveform", TensorProto.FLOAT, [1, "samples"])
+    f0_hz = helper.make_tensor_value_info("f0_hz", TensorProto.FLOAT, [1, "frames"])
+
+    ax1 = helper.make_tensor("ax1", TensorProto.INT64, [1], [1])
+    amp_th = helper.make_tensor("amp_th", TensorProto.FLOAT, [1], [0.003])
+    f0_voiced = helper.make_tensor("f0_voiced", TensorProto.FLOAT, [1], [220.0])
+    f0_silent = helper.make_tensor("f0_silent", TensorProto.FLOAT, [1], [0.0])
+
+    nodes = [
+        helper.make_node("Abs", ["waveform"], ["abs_wave"]),
+        helper.make_node("Unsqueeze", ["abs_wave", "ax1"], ["wave_3d"]),
+        helper.make_node("AveragePool", ["wave_3d"], ["pooled"], kernel_shape=[160], strides=[160]),
+        helper.make_node("Squeeze", ["pooled", "ax1"], ["frame_amp"]),
+        helper.make_node("Greater", ["frame_amp", "amp_th"], ["voiced_mask"]),
+        helper.make_node("Where", ["voiced_mask", "f0_voiced", "f0_silent"], ["f0_hz"]),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        "synthetic_astraf0",
+        [waveform],
+        [f0_hz],
+        initializer=[ax1, amp_th, f0_voiced, f0_silent],
+    )
+    model = helper.make_model(graph, ir_version=9, opset_imports=[helper.make_opsetid("", 18)])
+    onnx.save(model, path)
+    return path
+
+
 def build_synthetic_fcpe_onnx(path: Path) -> Path:
     """Build a minimal FCPE-compatible ONNX graph outputting `[1, frames, 1]` Hz values."""
     audio = helper.make_tensor_value_info("audio", TensorProto.FLOAT, [1, "samples", 1])
@@ -228,6 +258,7 @@ class MinimalRvcOnnxModels:
     rinna_embedder: Path
     rmvpe: Path
     fcpe: Path
+    astraf0: Path
     rvc_f0_768: Path
     rvc_f0_256: Path
     rvc_nof0_768: Path
@@ -243,6 +274,7 @@ def minimal_rvc_onnx_models(tmp_path_factory: pytest.TempPathFactory) -> Minimal
         rinna_embedder=build_synthetic_embedder_onnx(root / "rinna_hubert_base-f.onnx"),
         rmvpe=build_synthetic_rmvpe_onnx(root / "rmvpe_20231006.onnx"),
         fcpe=build_synthetic_fcpe_onnx(root / "fcpe.onnx"),
+        astraf0=build_synthetic_astraf0_onnx(root / "astraf0.onnx"),
         rvc_f0_768=build_synthetic_rvc_onnx(root / "rvc_f0_768.onnx", is_f0=True, emb_channels=768),
         rvc_f0_256=build_synthetic_rvc_onnx(root / "rvc_f0_256.onnx", is_f0=True, emb_channels=256),
         rvc_nof0_768=build_synthetic_rvc_onnx(root / "rvc_nof0_768.onnx", is_f0=False, emb_channels=768),
@@ -287,6 +319,7 @@ def synthetic_rvc_modules(
     ]
     monkeypatch.setattr(module_manager_mod, "REGISTERED_MODULES", modules)
     monkeypatch.setattr(module_manager_mod, "_status_initialized", False)
+    monkeypatch.setattr(module_manager_mod, "get_bundled_astraf0_filepath", lambda: minimal_rvc_onnx_models.astraf0)
     return minimal_rvc_onnx_models
 
 

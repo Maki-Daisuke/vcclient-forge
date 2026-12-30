@@ -1,6 +1,6 @@
 ---
-title: "Pitch Estimation: RMVPE Default, FCPE, and AstraF0"
-date: "2026-10-15"
+title: "Pitch Estimation: AstraF0 Default, FCPE, and RMVPE"
+date: "2026-12-31"
 author: "VCClient Forge Team"
 category: "Architecture & Engineering Decisions"
 tags:
@@ -14,43 +14,45 @@ tags:
   - simplicity
 ---
 
-# Pitch Estimation: RMVPE Default, FCPE, and AstraF0
+# Pitch Estimation: AstraF0 Default, FCPE, and RMVPE
 
 ## Executive Summary
 
-VCClient Forge currently supports three fundamental-frequency ($f_0$) estimators: **RMVPE** (default), **FCPE**, and **AstraF0**, using ONNX Runtime for model inference and NumPy-based surrounding processing.
+VCClient Forge currently supports three fundamental-frequency ($f_0$) estimators: **AstraF0** (default), **FCPE**, and **RMVPE** (listed alphabetically in the UI), using ONNX Runtime for model inference and NumPy-based surrounding processing.
 
-The primary selection rationale is ecosystem compatibility: RMVPE is the de facto standard in the current RVC ecosystem, and many RVC models/workflows are trained or configured with RMVPE-derived pitch features. FCPE and AstraF0 remain available as lightweight alternatives. Unsupported legacy estimator settings are normalized to RMVPE; this preserves a usable configuration path but does not guarantee identical output quality for every older model.
+Forge promotes **AstraF0** to the default pitch estimator (and the fallback for missing or unsupported legacy estimator values) because its compact (~4.46 MiB) feed-forward graph is bundled directly with the application, avoids BiGRU compatibility hurdles, and clears the `80 ms` real-time chunk boundary on several older or lower-power PC configurations where RMVPE falls behind (see [Cross-Platform Execution Provider Benchmarks](./cross-platform-ep-benchmarks.md)). Existing models with `"pitch_estimator": "rmvpe"` or `"fcpe"` saved in `params.json` are preserved unchanged, and `RVC_REQUIRED_MODULES` continues to download `rmvpe_20231006.onnx` and `fcpe.onnx` on first start so existing workflows remain available without interruption.
 
 ---
 
 ## 1. Context & Modern Reality
 
-### RMVPE as the Ecosystem Default
+### AstraF0 as the Default for First-Launch Real-Time Experience
 
-Traditional estimators such as `harvest` (WORLD vocoder) and `dio` were used in older RVC workflows. Forge chooses RMVPE as its default because it is widely used in the current RVC ecosystem and is the compatibility-oriented choice for models trained/configured around RMVPE pitch extraction. This is an ecosystem-compatibility decision, not a claim that RMVPE wins every accuracy, robustness, or latency comparison against every alternative.
+Traditional estimators such as `harvest` (WORLD vocoder) and `dio` were used in older RVC workflows. Previously, Forge defaulted to **RMVPE** for compatibility with community RVC models trained around RMVPE pitch extraction. After cross-platform `80 ms` paced benchmarking ([Cross-Platform Execution Provider Benchmarks](./cross-platform-ep-benchmarks.md)), Forge switched the default for new models and unsupported legacy estimator fallbacks to **AstraF0**:
+
+`RMVPE` remains pre-downloaded and selectable for users who want strict compatibility with RMVPE-trained models or prefer its tracking for singing or specific voices. Note that existing `params.json` files with an explicit `"pitch_estimator"` value are never overwritten.
 
 ### Decompilation Finding
 
-During reverse-engineering of v2.0.78-beta, several legacy estimator classes (`harvest`, `dio`, and an older `fcpe` implementation) were reconstructed as empty stubs. Forge did not restore those implementations; it selected RMVPE as the ecosystem-compatible default and supports a separate ONNX FCPE implementation as an alternative.
+During reverse-engineering of v2.0.78-beta, several legacy estimator classes (`harvest`, `dio`, and an older `fcpe` implementation) were reconstructed as empty stubs. Forge did not restore those implementations and supports `AstraF0`, `FCPE`, and `RMVPE` through pure-ONNX implementations.
 
 ---
 
-## 2. Core Reasons for Focusing on RMVPE, FCPE, and AstraF0
+## 2. Core Reasons for Focusing on AstraF0, FCPE, and RMVPE
 
-The decision to support RMVPE as the default alongside FCPE and AstraF0 rests on these project-specific reasons:
+The decision to default to AstraF0 alongside FCPE and RMVPE rests on these project-specific reasons:
 
-### 1. RMVPE Compatibility
+### 1. AstraF0 as a Compact Bundled Default
 
-Many RVC models and workflows use RMVPE-derived pitch features. Making it the default therefore best matches common training and configuration assumptions in the model ecosystem.
+**AstraF0** (`v0.1.0`, MIT License, `1.080M` parameters) is a compact, low-latency feed-forward ONNX estimator. The `astraf0` package is locked in `backend/uv.lock` under the `build` dependency group (with `[tool.uv] override-dependencies` excluding `torchaudio` and `torchcodec`). Because the exported `astraf0.onnx` model is small (~4.46 MiB), Forge converts the installed wheel's weights offline at build time and bundles the ONNX file directly into the package (excluding the `astraf0` Python package from PyInstaller) rather than downloading it into `modules/` on first launch or shipping export logic inside the backend runtime. Making it the default reduces first-time audio dropouts and keeps initial device probing responsive.
 
-### 2. FCPE as an Alternative and NPU Offload Candidate
+### 2. FCPE as an Established Lightweight Fallback
 
-FCPE is retained as an alternative supported ONNX estimator. Beyond providing an accurate alternative to RMVPE, FCPE possesses a critical structural advantage: its **Lynx-Net** backbone is composed entirely of **Depthwise Separable 1D Convolutions** without recurrent feedback layers (no BiGRU). This pure feed-forward topology maps directly to the spatial systolic MAC arrays of client NPUs (Intel AI Boost, AMD XDNA), making FCPE the prime architectural candidate for low-power NPU pitch estimation. See [Modern Client Hardware Acceleration and Universal Distribution](./npu-cpu-hardware-acceleration-and-universal-distribution.md#211-structural-pitch-estimator-comparison-rmvpe-vs-fcpe-on-npus).
+Although AstraF0 matches or outperforms FCPE on most benchmarked hosts, AstraF0 (`v0.1.0`) is still relatively new. Retaining FCPE (`Lynx-Net`, pure feed-forward 1D depthwise separable convolutions without BiGRU) provides an established lightweight fallback when AstraF0 does not track a specific voice or model well. Keeping it also preserves compatibility for existing saved `params.json` configurations, pre-calibrated static `U8`/`S8` QDQ quantization on Intel `[OpenVINO] CPU (QDQ)`, and verified Intel AI Boost NPU 4000 measurements (`4.07 ms`; see [Modern Client Hardware Acceleration and Universal Distribution](./npu-cpu-hardware-acceleration-and-universal-distribution.md#211-structural-pitch-estimator-comparison-rmvpe-vs-fcpe-on-npus)). AstraF0 is also feed-forward without BiGRU, though it has not yet been benchmarked on NPU 4000.
 
-### 3. AstraF0 as a Compact Bundled Alternative
+### 3. RMVPE Compatibility
 
-**AstraF0** (`v0.1.0`, MIT License, `1.080M` parameters) is added as a compact, low-latency ONNX alternative. The `astraf0` package is locked in `backend/uv.lock` under the `build` dependency group (with `[tool.uv] override-dependencies` excluding `torchaudio` and `torchcodec`). Because the exported `astraf0.onnx` model is small (~4.46 MiB), Forge converts the installed wheel's weights offline at build time and bundles the ONNX file directly into the package (excluding the `astraf0` Python package from PyInstaller) rather than downloading it into `modules/` on first launch or shipping export logic inside the backend runtime.
+Many community RVC models and workflows use RMVPE-derived pitch features. Keeping RMVPE pre-downloaded (`RVC_REQUIRED_MODULES`) and selectable ensures existing users and singing/compatibility-sensitive workflows continue working seamlessly.
 
 ### 4. Focused Code Maintainability ("Less Code is Better")
 
@@ -58,7 +60,7 @@ Keeping the supported estimator set focused limits maintenance surface. Dependen
 
 ### 5. Fewer Choices, Less Decision Friction
 
-The user-facing goal is to keep the pitch-estimator list small and easy to compare. RMVPE is the compatibility-oriented default, while FCPE and AstraF0 provide lightweight alternatives. This is about reducing decision friction, not claiming other estimators are universally inferior.
+The user-facing goal is to keep the pitch-estimator list small and easy to compare, presented alphabetically (`AstraF0`, `FCPE`, `RMVPE`). AstraF0 provides a fast bundled default, while FCPE and RMVPE remain one click away when stopped.
 
 ---
 
@@ -76,7 +78,7 @@ All three supported estimators use ONNX Runtime for model inference, with NumPy-
 
 | Aspect                   | Legacy Approach                                     | Forge Modern Approach                                         |
 | :----------------------- | :-------------------------------------------------- | :------------------------------------------------------------ |
-| **Supported Estimators** | Historical estimator options vary by upstream version | **RMVPE** (default), **FCPE**, & **AstraF0** (bundled)        |
+| **Supported Estimators** | Historical estimator options vary by upstream version | **AstraF0** (default, bundled), **FCPE**, & **RMVPE**         |
 | **Runtime Dependency** | Mixed (PyWorld C extensions + PyTorch) | **ONNX Runtime + NumPy** (no PyTorch in runtime inference) |
-| **User Experience** | More estimator choices to compare | RMVPE default with FCPE and AstraF0 as lightweight alternatives |
+| **User Experience** | More estimator choices to compare | Fast bundled AstraF0 default with FCPE and RMVPE available |
 | **Code Surface** | High maintenance overhead | Minimal, clean, and easily auditable |

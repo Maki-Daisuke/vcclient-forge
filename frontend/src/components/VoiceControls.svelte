@@ -5,11 +5,11 @@
   import { useSession } from '../lib/session.svelte';
   import type { PitchEstimator } from '../lib/settings';
   const PITCH_ESTIMATOR_LABELS: Record<PitchEstimator, string> = {
-    rmvpe: 'RMVPE',
-    fcpe: 'FCPE',
     astraf0: 'AstraF0',
+    fcpe: 'FCPE',
+    rmvpe: 'RMVPE',
   };
-  const PITCH_ESTIMATORS: readonly PitchEstimator[] = ['rmvpe', 'fcpe', 'astraf0'];
+  const PITCH_ESTIMATORS: readonly PitchEstimator[] = ['astraf0', 'fcpe', 'rmvpe'];
   const ui = useUi();
   const session = useSession();
   const modelSettings = $derived(session.modelSettings);

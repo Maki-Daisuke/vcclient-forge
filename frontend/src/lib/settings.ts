@@ -1,7 +1,7 @@
 export type SessionStatus = 'stopped' | 'starting' | 'running';
 export type BoostIndexDisabledReason = 'zero_ratio' | 'too_large' | 'unsupported';
 export type InputMode = 'server' | 'client';
-export type PitchEstimator = 'rmvpe' | 'fcpe' | 'astraf0';
+export type PitchEstimator = 'astraf0' | 'fcpe' | 'rmvpe';
 export type EmbedderName = 'contentvec' | 'japanese-hubert-base';
 export type EmbedderSelection = 'auto' | EmbedderName;
 

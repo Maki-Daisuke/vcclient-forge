@@ -31,7 +31,7 @@ class StoredModelParams(BaseModel):
     embedder: EmbedderSelection = "auto"
     metadata_embedder: str | None = None
     emb_channels: int = 768
-    pitch_estimator: PitchEstimatorType = "rmvpe"
+    pitch_estimator: PitchEstimatorType = "astraf0"
     version: str = ""
     chunk_sec: float = 0.5
     input_pitch_shift: int = 0
@@ -90,7 +90,7 @@ class StoredModelParams(BaseModel):
     @classmethod
     def normalize_pitch_estimator(cls, value: str) -> str:
         if value not in ("rmvpe", "fcpe", "astraf0"):
-            return "rmvpe"
+            return "astraf0"
         return value
 
     @field_validator("inferencer_type", mode="before")

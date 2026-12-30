@@ -50,7 +50,7 @@ class RVCSlotInfo(SlotInfo):
     embedder: EmbedderSelection = "auto"
     metadata_embedder: str | None = None
     emb_channels: int = 768
-    pitch_estimator: PitchEstimatorType = "rmvpe"
+    pitch_estimator: PitchEstimatorType = "astraf0"
     version: str = ""
     chunk_sec: float = 0.5
     input_pitch_shift: int = 0
@@ -63,7 +63,7 @@ class RVCSlotInfo(SlotInfo):
     @classmethod
     def normalize_pitch_estimator(cls, v: str) -> str:
         if v not in ("rmvpe", "fcpe", "astraf0"):
-            return "rmvpe"
+            return "astraf0"
         return v
 
     @field_validator("inferencer_type", mode="before")

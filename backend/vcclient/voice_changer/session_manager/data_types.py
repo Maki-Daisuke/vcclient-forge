@@ -43,7 +43,7 @@ class SessionSnapshot(BaseModel):
     index_ratio: float = 0.0
     formant_shift: float = 0.0
     chunk_sec: float = 0.5
-    pitch_estimator: PitchEstimatorType = "rmvpe"
+    pitch_estimator: PitchEstimatorType = "astraf0"
     extra_frame_sec: float = 0.5
     boost_mode: bool = False
     compute_device_id: int = Field(

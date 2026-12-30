@@ -22,6 +22,7 @@ test('stages the selected model pitch estimator and applies it on start', async 
   state.modelGate = new Promise(resolve => { release = resolve; });
   await page.goto('/');
   await expect(page.locator('.voice-settings h3')).toHaveText(['ピッチ推定器', 'Index使用率', 'ピッチ調整', 'フォルマント調整']);
+  await expect(page.locator('.estimator-options label')).toHaveText(['AstraF0', 'FCPE', 'RMVPE']);
   await expect(page.getByText('ピッチ推定器は音声の停止中に変更できます。')).toHaveCount(0);
   const rmvpe = page.getByRole('radio', { name: 'RMVPE' });
   const fcpe = page.getByRole('radio', { name: 'FCPE' });

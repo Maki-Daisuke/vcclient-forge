@@ -18,7 +18,7 @@ flowchart TD
 ## Crackling, Dropouts, or High Delay
 
 - Check **Conversion time** vs. **Chunk frames (seconds)** in the left monitor panel. If **Conversion time** is close to or higher than **Chunk frames (seconds)**, increase **Chunk frames (seconds)** in **Inference Settings**.
-- Try switching **Pitch Estimator** from **RMVPE** to **FCPE** or **AstraF0** (while stopped) to reduce inference time.
+- If you switched **Pitch Estimator** to **RMVPE**, try switching back to **AstraF0** (default) or **FCPE** (while stopped) to reduce inference time.
 - Run **Auto-select** in **Inference Settings** to pick a faster compute device and recommended chunk size.
 - On laptops, confirm the PC is plugged into power and not throttled by battery-saver settings.
 

@@ -507,7 +507,7 @@ def _migrate_single_legacy_slot(
         embedder=embedder_val,
         metadata_embedder=metadata_embedder_val,
         emb_channels=emb_channels_val,
-        pitch_estimator=raw_params.get("pitch_estimator", "rmvpe"),
+        pitch_estimator=raw_params.get("pitch_estimator", "astraf0"),
         version=version_val,
         chunk_sec=float(raw_params.get("chunk_sec", 0.5)),
         input_pitch_shift=int(raw_params.get("input_pitch_shift", 0)),

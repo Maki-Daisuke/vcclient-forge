@@ -1574,3 +1574,72 @@ def test_settings_put_validates_default_chunk_sec_and_manages_device_key(
     assert auto_saved.status_code == 200
     assert auto_saved.json()["compute_device_key"] == "cuda:0|GPU"
     assert auto_saved.json()["default_chunk_sec"] == 0.2
+
+
+def test_default_and_migrated_pitch_estimator_behavior(
+    domain_env: tuple[TestClient, Path, Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, model_dir, _ = domain_env
+
+    # Newly imported models default to "astraf0" when using the real RVCSlotInfo default.
+    def fake_estimate_default(model_path: Path) -> RVCSlotInfo:
+        return RVCSlotInfo(
+            slot_index=-1,
+            voice_changer_type="RVC",
+            name="",
+            model_file=Path(model_path.name),
+            is_onnx=True,
+            inferencer_type="onnxRVC",
+            sample_rate=40000,
+            is_f0=True,
+            embedder="auto",
+            metadata_embedder="contentvec",
+            emb_channels=768,
+            version="v2",
+            chunk_sec=0.5,
+            pitch_shift=0,
+            index_ratio=0.0,
+        )
+
+    monkeypatch.setattr(model_catalog_manager, "estimate_rvc_model", fake_estimate_default)
+    uploaded = _upload_model(client, name="NewDefaultModel")
+    assert uploaded.status_code == 201
+    assert uploaded.json()["pitch_estimator"] == "astraf0"
+
+    # Existing params.json values are preserved, while missing or unsupported legacy values migrate to "astraf0".
+    cases = [
+        ("KeepRmvpe", "rmvpe_keep", {"pitch_estimator": "rmvpe"}, "rmvpe"),
+        ("KeepFcpe", "fcpe_keep", {"pitch_estimator": "fcpe"}, "fcpe"),
+        ("MissingPitch", "missing_pe", {}, "astraf0"),
+        ("LegacyHarvest", "legacy_hv", {"pitch_estimator": "harvest"}, "astraf0"),
+    ]
+    for dir_name, model_id, extra, expected in cases:
+        slot_dir = model_dir / f"{dir_name} - {model_id}"
+        slot_dir.mkdir()
+        (slot_dir / "voice.onnx").write_bytes(b"onnx-payload")
+        payload = {
+            "id": model_id,
+            "voice_changer_type": "RVC",
+            "name": dir_name,
+            "model_file": "voice.onnx",
+            "is_onnx": True,
+            "inferencer_type": "onnxRVC",
+            "sample_rate": 40000,
+            "is_f0": True,
+            "embedder": "auto",
+            "metadata_embedder": "contentvec",
+            "emb_channels": 768,
+            "version": "v2",
+            **extra,
+        }
+        (slot_dir / "params.json").write_text(json.dumps(payload), encoding="utf-8")
+
+    # Force catalog rescan from disk via GET /api/models.
+    models = {m["id"]: m for m in client.get("/api/models").json()}
+    for _dir_name, model_id, _extra, expected in cases:
+        assert models[model_id]["pitch_estimator"] == expected
+        saved_params = json.loads(
+            next((model_dir / f"{_dir_name} - {model_id}").glob("params.json")).read_text(encoding="utf-8")
+        )
+        assert saved_params["pitch_estimator"] == expected

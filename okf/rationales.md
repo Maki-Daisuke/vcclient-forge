@@ -79,7 +79,7 @@ Because audio I/O and neural inference stay in Python and UI renders inside the 
 
 ### Why Forge removed PyTorch from real-time inference
 
-Using ONNX Runtime and NumPy for real-time inference removes the need to ship CUDA PyTorch and helps keep standalone packages under the 2 GiB per-asset limit. CPU-only PyTorch remains available for exporting legacy RVC `.pth` models to ONNX during import and for exporting the bundled AstraF0 estimator to ONNX at build time (`scripts/export_astraf0.py`). Forge uses RMVPE by default for compatibility with existing RVC workflows and keeps FCPE and AstraF0 as lightweight alternatives.
+Using ONNX Runtime and NumPy for real-time inference removes the need to ship CUDA PyTorch and helps keep standalone packages under the 2 GiB per-asset limit. CPU-only PyTorch remains available for exporting legacy RVC `.pth` models to ONNX during import and for exporting the bundled AstraF0 estimator to ONNX at build time (`scripts/export_astraf0.py`). Forge uses bundled AstraF0 by default for low-latency real-time performance across CPUs and GPUs while keeping FCPE and RMVPE pre-downloaded and selectable for compatibility with existing RVC workflows.
 
 - Details:
   - [Core Packaging Breakthroughs](./sub-2gb-portable-distribution-and-packaging.md#2-core-architectural-breakthroughs-for-sub-2gb-packaging)

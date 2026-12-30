@@ -141,8 +141,9 @@ flowchart LR
    - Quantizing BiGRU hidden states and recurrent gate matrices to INT8 can introduce compounding numerical drift across time steps.
    - Feed-forward depthwise separable convolutions in FCPE follow standard convolutional quantization paths, presenting fewer temporal stability challenges.
 3. **Strategic Pitch Estimator Pairing in Forge**:
-   - **RMVPE**: Remains the default ecosystem-compatible estimator, exceptionally fast on modern high-end CPUs via AVX-512 MLAS assembly (**7.35 ms** on Ryzen 9 7950X) and client NPUs (**5.09 ms** on NPU 4000).
-   - **FCPE**: Serves as the primary feed-forward candidate for client NPU acceleration, validated on Intel AI Boost NPU 4000 (**4.07 ms**, Section 2.3).
+   - **AstraF0**: Forge's default compact feed-forward estimator (~4.46 MiB bundled, no BiGRU); not yet benchmarked on NPU 4000.
+   - **FCPE**: Feed-forward alternative empirically validated on Intel AI Boost NPU 4000 (**4.07 ms**, Section 2.3).
+   - **RMVPE**: Remains pre-downloaded and selectable for compatibility with RMVPE-trained models, validated on modern high-end CPUs via AVX-512 MLAS assembly (**7.35 ms** on Ryzen 9 7950X) and client NPUs (**5.09 ms** on NPU 4000).
 
 ### 2.2 Hardware Platforms and Associated Execution Providers
 

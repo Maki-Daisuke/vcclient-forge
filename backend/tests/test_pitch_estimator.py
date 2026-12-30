@@ -64,16 +64,32 @@ def echo_rmvpe_onnx(tmp_path_factory: pytest.TempPathFactory) -> Path:
         ("rmvpe", "rmvpe"),
         ("fcpe", "fcpe"),
         ("astraf0", "astraf0"),
-        ("harvest", "rmvpe"),
-        ("dio", "rmvpe"),
-        ("crepe", "rmvpe"),
-        ("pm", "rmvpe"),
-        ("rmvpe_onnx", "rmvpe"),
-        ("unknown_something", "rmvpe"),
+        ("harvest", "astraf0"),
+        ("dio", "astraf0"),
+        ("crepe", "astraf0"),
+        ("pm", "astraf0"),
+        ("rmvpe_onnx", "astraf0"),
+        ("unknown_something", "astraf0"),
     ],
 )
 def test_normalize_pitch_estimator_whitelist(raw_value: str, expected: str) -> None:
+    from vcclient.voice_changer.model_catalog.data_types import StoredModelParams
+
     assert RVCSlotInfo.normalize_pitch_estimator(raw_value) == expected
+    assert StoredModelParams.normalize_pitch_estimator(raw_value) == expected
+
+
+def test_pitch_estimator_manager_falls_back_to_astraf0(synthetic_rvc_modules: object) -> None:
+    from vcclient.voice_changer.voice_change_manager.pitch_estimator.pitch_estimator_manager import (
+        PitchEstimatorManager,
+    )
+
+    rmvpe = PitchEstimatorManager.load_pitch_estimator("rmvpe", device=0)
+    assert rmvpe.get_info().pitch_estimator_type == "rmvpe"
+    fcpe = PitchEstimatorManager.load_pitch_estimator("fcpe", device=0)
+    assert fcpe.get_info().pitch_estimator_type == "fcpe"
+    fallback = PitchEstimatorManager.load_pitch_estimator("harvest", device=0)  # type: ignore[arg-type]
+    assert fallback.get_info().pitch_estimator_type == "astraf0"
 
 
 def test_rmvpe_onnx_estimation_handles_short_audio() -> None:

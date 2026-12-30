@@ -45,7 +45,7 @@ Expand **Inference Settings** to tune the compute device and buffer sizes while 
 In the left-hand monitor panel, compare **Conversion time** against **Chunk frames (seconds)** (also shown as the horizontal reference line on the buffer chart):
 
 - For steady audio without dropouts, **Conversion time** should stay comfortably below **Chunk frames (seconds)** during continuous speech.
-- If **Conversion time** stays close to or exceeds **Chunk frames (seconds)**, the output buffer runs dry and audio crackles or cuts out. Increase **Chunk frames (seconds)**, switch to a faster **Preferred Device**, or try a lighter pitch estimator such as **FCPE** or **AstraF0**.
+- If **Conversion time** stays close to or exceeds **Chunk frames (seconds)**, the output buffer runs dry and audio crackles or cuts out. Increase **Chunk frames (seconds)**, switch to a faster **Preferred Device**, or try a lighter pitch estimator such as **AstraF0** (default) or **FCPE** if you are using **RMVPE**.
 
 <img width="360" alt="Buffer chart and Conversion time readout" src="https://github.com/user-attachments/assets/40c410b9-8d5a-4ba4-8ed2-49c1d46a37c9" />
 
@@ -63,13 +63,13 @@ If a brief GPU load spike or hiccup causes noticeable voice delay (visible as a 
 
 <img width="760" alt="Boost Mode toggle alongside Chunk frames and Extra frames sliders" src="https://github.com/user-attachments/assets/fd5855b0-3563-4bdc-822d-5e9fbe726d2c" />
 
-### Pitch Estimator (RMVPE, FCPE, AstraF0)
+### Pitch Estimator (AstraF0, FCPE, RMVPE)
 
 In the selected model's controls (changeable while stopped):
 
-- **RMVPE** (default): General-purpose pitch estimator often preferred for robustness against background sound and expressive pitch contours.
-- **FCPE**: Lighter alternative that can lower **Conversion time** on slower GPUs or CPUs while remaining responsive for speech.
-- **AstraF0**: Compact, lightweight pitch estimator bundled directly with Forge (no separate download required) that offers low **Conversion time** on both GPUs and CPUs.
+- **AstraF0** (default — everyday speech & low latency): Compact, bundled pitch estimator with low **Conversion time** across GPUs, integrated graphics, and CPUs. Start here for voice chat, streaming, or lower-power hardware.
+- **FCPE** (lightweight fallback): An established lightweight alternative with similar **Conversion time** to AstraF0. Because AstraF0 is relatively new, try **FCPE** if AstraF0 does not track a particular voice or model well while you still want to keep inference lightweight.
+- **RMVPE** (RVC ecosystem standard): Widely used to train community RVC models and originally designed for vocal pitch extraction in music. Heavier per chunk than AstraF0 or FCPE, so it works best when your device has enough **Conversion time** headroom (especially with **Boost Mode** and a larger **Extra frames (seconds)** setting, up to `2` s). Switch to **RMVPE** when you want the closest match to RMVPE-trained models or prefer its tracking for singing or specific voices.
 
 <img width="760" alt="Pitch Estimator selector (RMVPE and FCPE)" src="https://github.com/user-attachments/assets/b8e09495-0a1b-4fe8-b2fb-527d259149f8" />
 

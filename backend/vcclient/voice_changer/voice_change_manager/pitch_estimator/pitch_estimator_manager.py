@@ -32,23 +32,23 @@ class PitchEstimatorManager:
         device_id: DeviceConfig | int | None = None,
     ) -> PitchEstimator:
         target = device if device is not None else (device_id if device_id is not None else 0)
+        if pitch_estimator_type == "rmvpe":
+            from .onnxrmvpe_pitch_estimator import RMVPEOnnxPitchEstimator
+
+            path = get_module_filepath("rmvpe_20231006.onnx")
+            return RMVPEOnnxPitchEstimator("rmvpe", path, target)
+
         if pitch_estimator_type == "fcpe":
             from .onnxfcpe_pitch_estimator import FCPEOnnxPitchEstimator
 
             path = get_module_filepath("fcpe.onnx")
             return FCPEOnnxPitchEstimator("fcpe", path, target)
 
-        if pitch_estimator_type == "astraf0":
-            from .onnxastraf0_pitch_estimator import AstraF0OnnxPitchEstimator
-
-            path = get_module_filepath("astraf0.onnx")
-            return AstraF0OnnxPitchEstimator("astraf0", path, target)
-
-        if pitch_estimator_type != "rmvpe":
+        if pitch_estimator_type != "astraf0":
             logger.warning(
-                "Pitch estimator '%s' is unimplemented or deprecated. Falling back to 'rmvpe'.", pitch_estimator_type
+                "Pitch estimator '%s' is unimplemented or deprecated. Falling back to 'astraf0'.", pitch_estimator_type
             )
-        from .onnxrmvpe_pitch_estimator import RMVPEOnnxPitchEstimator
+        from .onnxastraf0_pitch_estimator import AstraF0OnnxPitchEstimator
 
-        path = get_module_filepath("rmvpe_20231006.onnx")
-        return RMVPEOnnxPitchEstimator("rmvpe", path, target)
+        path = get_module_filepath("astraf0.onnx")
+        return AstraF0OnnxPitchEstimator("astraf0", path, target)
