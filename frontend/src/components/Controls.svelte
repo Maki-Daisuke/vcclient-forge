@@ -59,8 +59,11 @@
   let clientOutputBuffer = $state<number | null>(null);
   let clientOutputHistory = $state<BufferPoint[]>([]);
   const settings = $derived(session.settings);
-  const computeDevice = $derived(computeDeviceLabel(settings?.gpuDevice ?? null, catalog.computeDeviceState,
-    (key, options) => ui.t(key, options)));
+  const computeDevice = $derived(computeDeviceLabel(
+    session.missingComputeDevice ? null : (settings?.gpuDevice ?? null),
+    catalog.computeDeviceState,
+    (key, options) => ui.t(key, options),
+  ));
   const outputBuffer = $derived(settings?.inputMode === 'client' ? clientOutputBuffer : meters.outputBuffer);
   const modelSettings = $derived(session.modelSettings);
   const showStop = $derived(session.active === true || (session.active === null && session.statusError));

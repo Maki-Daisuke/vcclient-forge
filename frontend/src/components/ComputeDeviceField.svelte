@@ -8,7 +8,8 @@
   const catalog = useCatalog();
   const session = useSession();
   const ui = useUi();
-  const id = $derived(session.settings?.gpuDevice ?? null);
+  const id = $derived(session.missingComputeDevice ? null : (session.settings?.gpuDevice ?? null));
+  const hasSelection = $derived(session.settings?.gpuDevice != null);
   const state = $derived(catalog.computeDeviceState);
   const devices = $derived(state.status === 'ready' ? state.devices : []);
   const canProbe = $derived(catalog.models.some(model => model.status === 'ready'));
@@ -19,7 +20,7 @@
   <label class="select-field">
     <span>{ui.t('forge.preferred_device')} {#if !session.error && session.draft.gpuDevice !== undefined}<PendingIndicator />{/if}</span>
     <select value={id === null ? '' : String(id)} title={session.active === true ? undefined : value}
-      disabled={!session.canConfigure || !session.settings?.inputMode || id === null || state.status !== 'ready'}
+      disabled={!session.canConfigure || !session.settings?.inputMode || !hasSelection || state.status !== 'ready'}
       onchange={event => session.selectComputeDevice(Number(event.currentTarget.value))}>
       {#if id === null}<option value="" disabled>—</option>{/if}
       {#if id !== null && !devices.some(device => device.id === id)}<option value={String(id)} disabled>{value}</option>{/if}

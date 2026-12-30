@@ -88,6 +88,10 @@ export class ModelCatalogState {
     this.deviceState = { status: 'error' };
   }
 
+  applyComputeDevices(devices: ComputeDevice[]) {
+    this.computeDeviceState = { status: 'ready', devices };
+  }
+
   async reload() {
     this.request?.abort();
     const request = new AbortController();

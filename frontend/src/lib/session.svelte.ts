@@ -3,6 +3,7 @@ import {
   autoSelectComputeDevice,
   deleteModel,
   loadAudioDevices,
+  loadComputeDevices,
   organizeModels,
   putSession,
   readModel,
@@ -12,6 +13,7 @@ import {
   updateModelSettings,
   updateSettings,
   validateFilterParameters,
+  type ComputeDevice,
 } from './api';
 import { ClientAudio } from './client-audio.svelte';
 import { ApiError } from './api-error';
@@ -198,10 +200,12 @@ export class NativeSession {
   deviceRescanError = $state(false);
   computeSelecting = $state(false);
   computeSelectError = $state<ApiError | null>(null);
+  missingComputeDevice = $state<ComputeDevice | null>(null);
   devicesNeedingSelection = $state<DeviceKey[]>([]);
   private timer: ReturnType<typeof setTimeout> | undefined;
   private poll: ReturnType<typeof setTimeout> | undefined;
   private flight: Promise<void> | null = null;
+  private computeDeviceSync: Promise<void> | null = null;
   private requests = new Set<AbortController>();
   private lastStarted = -Infinity;
   private nextWrite: PendingWrite['kind'] = 'configuration';
@@ -554,6 +558,7 @@ export class NativeSession {
     this.saved = false;
     this.error = null;
     this.operationError = null;
+    this.missingComputeDevice = null;
     this.active = null;
     await Promise.all([this.catalog.reload(), this.refreshActive()]);
     if (!this.disposed && this.sessionState?.status === 'starting') {
@@ -714,7 +719,8 @@ export class NativeSession {
     const devices = this.catalog.computeDeviceState;
     if (!this.canConfigure || !this.settings?.inputMode || this.settings.gpuDevice === null
       || devices.status !== 'ready' || !Number.isSafeInteger(id) || !devices.devices.some(device => device.id === id)
-      || id === this.settings.gpuDevice) return;
+      || (id === this.settings.gpuDevice && !this.missingComputeDevice)) return;
+    this.missingComputeDevice = null;
     this.edit({ gpuDevice: id, defaultChunkSeconds: null }, true);
   }
 
@@ -727,6 +733,7 @@ export class NativeSession {
       if (this.disposed) return;
       const state = this.catalog.computeDeviceState;
       if (state.status !== 'ready' || !state.devices.some(item => item.id === device.id)) throw new ApiError('invalid_response');
+      this.missingComputeDevice = null;
       this.edit({ gpuDevice: device.id, defaultChunkSeconds: device.recommendedChunkSeconds }, true);
       if (this.currentModel?.status === 'ready' && this.currentModel.settings) {
         this.stageModel(this.currentModel.id, { chunkSeconds: device.recommendedChunkSeconds });
@@ -1186,6 +1193,9 @@ export class NativeSession {
         if (latestSession.session.status === 'starting') throw new ApiError('starting');
         if (latestSession.session.status === 'running') throw new ApiError('active');
 
+        await this.syncComputeDevices(true);
+        if (this.disposed) return;
+
         const effectiveMode = this.settings?.inputMode;
         if (effectiveMode === 'client') {
           await this.clientAudio.prepareCapture(clientAudioSampleRate);
@@ -1314,12 +1324,63 @@ export class NativeSession {
     }
   }
 
+  private async syncComputeDevices(failOnMissing: boolean): Promise<void> {
+    if (this.computeDeviceSync) {
+      if (!failOnMissing) return;
+      await this.computeDeviceSync;
+      if (this.disposed) return;
+    }
+    const sync = (async () => {
+      const prevDevices = this.catalog.computeDeviceState.status === 'ready'
+        ? this.catalog.computeDeviceState.devices
+        : [];
+      const effectiveId = this.stagedConfiguration.gpuDevice ?? this.catalog.settings?.gpuDevice ?? null;
+      const target = this.missingComputeDevice
+        ?? (effectiveId !== null ? prevDevices.find(device => device.id === effectiveId) : undefined);
+      let freshDevices: ComputeDevice[];
+      try {
+        freshDevices = await this.request(loadComputeDevices, 8_000);
+      } catch {
+        return;
+      }
+      if (this.disposed) return;
+      this.catalog.applyComputeDevices(freshDevices);
+      if (this.active === true || !target) return;
+      const matched = (target.canonicalId
+        ? freshDevices.find(device => device.canonicalId === target.canonicalId)
+        : undefined)
+        ?? freshDevices.find(device => device.name === target.name);
+      if (matched) {
+        this.missingComputeDevice = null;
+        if (matched.id !== effectiveId) {
+          if (matched.id === this.catalog.settings?.gpuDevice) {
+            const { gpuDevice: _discarded, ...rest } = this.stagedConfiguration;
+            this.stagedConfiguration = rest;
+          } else {
+            this.stagedConfiguration = { ...this.stagedConfiguration, gpuDevice: matched.id };
+          }
+        }
+      } else {
+        this.missingComputeDevice = target;
+        if (failOnMissing) throw new ApiError('invalid_compute_device');
+      }
+    })();
+    this.computeDeviceSync = sync;
+    try {
+      await sync;
+    } finally {
+      if (this.computeDeviceSync === sync) this.computeDeviceSync = null;
+    }
+  }
+
   private async refreshActive() {
     const version = ++this.statusVersion;
     try {
       const confirmed = await this.request(readSessionState, 8_000);
       if (!this.disposed && version === this.statusVersion) {
+        const wasDisconnected = this.statusError;
         this.applySessionConfirmed(confirmed);
+        if (wasDisconnected && !this.operation) void this.syncComputeDevices(false);
       }
     } catch {
       if (!this.disposed && version === this.statusVersion) {

@@ -134,3 +134,92 @@ test('reports an invalid compute device rejected by the session endpoint', async
   await expect(page.getByRole('alert')).toContainText('利用できません');
   expect(state.config.compute_device_id).toBe(1);
 });
+
+test('remaps a shifted compute device ID by canonical_id on start', async ({ page }) => {
+  const state = await mockSession(page);
+  state.config.compute_device_id = 2;
+  let devices = [
+    { id: 0, canonical_id: 'cpu', name: 'CPU' },
+    { id: 1, canonical_id: 'openvino:cpu:0', name: '[OpenVINO] CPU' },
+    { id: 2, canonical_id: 'webgpu:0', name: '[WebGPU] RX 9060 XT' },
+  ];
+  await page.route('**/api/devices/compute', route => route.fulfill({ json: devices }));
+  const select = await openInference(page);
+  await expect(select).toHaveValue('2');
+
+  devices = [
+    { id: 0, canonical_id: 'cpu', name: 'CPU' },
+    { id: 1, canonical_id: 'openvino:gpu:0', name: '[OpenVINO] GPU' },
+    { id: 2, canonical_id: 'openvino:cpu:0', name: '[OpenVINO] CPU' },
+    { id: 3, canonical_id: 'webgpu:0', name: '[WebGPU] RX 9060 XT' },
+  ];
+  await page.getByRole('button', { name: '開始', exact: true }).click();
+  await expect.poll(() => state.sessionWrites.length).toBe(1);
+  expect(state.writes[0].compute_device_id).toBe(3);
+  expect(state.sessionWrites[0].compute_device_id).toBe(3);
+  await expect(select).toHaveValue('3');
+});
+
+test('aborts start when the previously selected compute device disappears', async ({ page }) => {
+  const state = await mockSession(page);
+  state.config.compute_device_id = 2;
+  let devices = [
+    { id: 0, canonical_id: 'cpu', name: 'CPU' },
+    { id: 1, canonical_id: 'openvino:cpu:0', name: '[OpenVINO] CPU' },
+    { id: 2, canonical_id: 'webgpu:0', name: '[WebGPU] RX 9060 XT' },
+  ];
+  await page.route('**/api/devices/compute', route => route.fulfill({ json: devices }));
+  const select = await openInference(page);
+  await expect(select).toHaveValue('2');
+
+  devices = [
+    { id: 0, canonical_id: 'cpu', name: 'CPU' },
+    { id: 1, canonical_id: 'openvino:gpu:0', name: '[OpenVINO] GPU' },
+    { id: 2, canonical_id: 'openvino:cpu:0', name: '[OpenVINO] CPU' },
+  ];
+  await page.getByRole('button', { name: '開始', exact: true }).click();
+  await expect(page.getByRole('alert')).toContainText('利用できません');
+  expect(state.writes).toHaveLength(0);
+  expect(state.sessionWrites).toHaveLength(0);
+  await expect(select).toBeEnabled();
+  await expect(select).toHaveValue('');
+  await expect(select.locator('option')).toHaveText(['—', 'CPU', '[OpenVINO] GPU', '[OpenVINO] CPU']);
+
+  await select.selectOption('2');
+  await page.getByRole('button', { name: '開始', exact: true }).click();
+  await expect.poll(() => state.sessionWrites.length).toBe(1);
+  expect(state.sessionWrites[0].compute_device_id).toBe(2);
+});
+
+test('refreshes compute devices automatically after backend reconnect', async ({ page }) => {
+  const state = await mockSession(page);
+  state.config.compute_device_id = 2;
+  let devices = [
+    { id: 0, canonical_id: 'cpu', name: 'CPU' },
+    { id: 1, canonical_id: 'openvino:cpu:0', name: '[OpenVINO] CPU' },
+    { id: 2, canonical_id: 'webgpu:0', name: '[WebGPU] RX 9060 XT' },
+  ];
+  await page.route('**/api/devices/compute', route => route.fulfill({ json: devices }));
+  const select = await openInference(page);
+  await expect(select).toHaveValue('2');
+
+  const disconnected = page.waitForResponse(res => new URL(res.url()).pathname === '/api/session' && res.status() === 503);
+  state.infoFail = true;
+  await disconnected;
+
+  devices = [
+    { id: 0, canonical_id: 'cpu', name: 'CPU' },
+    { id: 1, canonical_id: 'openvino:gpu:0', name: '[OpenVINO] GPU' },
+    { id: 2, canonical_id: 'openvino:cpu:0', name: '[OpenVINO] CPU' },
+    { id: 3, canonical_id: 'webgpu:0', name: '[WebGPU] RX 9060 XT' },
+  ];
+  state.infoFail = false;
+
+  await expect(select.locator('option')).toHaveText([
+    'CPU',
+    '[OpenVINO] GPU',
+    '[OpenVINO] CPU',
+    '[WebGPU] RX 9060 XT',
+  ]);
+  await expect(select).toHaveValue('3');
+});
