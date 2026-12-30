@@ -4295,7 +4295,14 @@ def try_build_boost_fused_runner(
     rewrite_rvc_enc_flow_im2col = is_mlx
     rewrite_rvc_dec_im2col = is_mlx and trim_plan.dec_frames <= _MLX_DEC_IM2COL_MAX_FRAMES
     rewrite_rmvpe_im2col = is_mlx and is_f0 and pitch_estimator_type == "rmvpe"
-    unroll_bigru = is_webgpu and is_f0 and pitch_estimator_type == "rmvpe"
+    ov_gpu_lacks_gru = False
+    if apply_ov and is_f0 and pitch_estimator_type == "rmvpe":
+        ov_dev = device.metadata.get("ov_device")
+        if ov_dev:
+            from .providers.openvino import supports_openvino_gpu_gru
+
+            ov_gpu_lacks_gru = not supports_openvino_gpu_gru(str(ov_dev).upper())
+    unroll_bigru = is_f0 and pitch_estimator_type == "rmvpe" and (is_webgpu or ov_gpu_lacks_gru)
     apply_fp16 = apply_ov or device.provider in ("cuda", "tensorrt_rtx", "directml", "mlx", "webgpu")
     apply_cpu_embedder_quant = device.provider == "cpu"
     external_index_inputs = (boost_index is not None) and device.provider in ("cuda", "tensorrt_rtx")

@@ -3767,3 +3767,90 @@ def test_promote_1d_conv_islands_to_2d_skips_external_initializers() -> None:
     assert init_map["ext_tbl"].data_location == TensorProto.EXTERNAL
     conv_node = next(n for n in model.graph.node if n.op_type == "Conv")
     assert len(init_map[conv_node.input[1]].dims) == 4
+
+
+@pytest.mark.parametrize("gru_supported", [False, True])
+def test_boost_openvino_gpu_unrolls_rmvpe_bigru_when_unsupported(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    gru_supported: bool,
+) -> None:
+    from typing import Any
+    from unittest.mock import MagicMock
+
+    from vcclient.device.data_types import DeviceConfig
+    from vcclient.device.providers import openvino
+    from vcclient.device.rvc_trim_patch import calculate_rvc_trim_plan
+
+    seen_keys: list[dict[str, Any]] = []
+
+    def _fake_resolve(key_payload: dict[str, Any], _builder: Any, **_kwargs: Any) -> Path:
+        seen_keys.append(dict(key_payload))
+        fake_path = tmp_path / "fused.onnx"
+        fake_path.write_bytes(b"fake")
+        return fake_path
+
+    fake_sess = MagicMock()
+    fake_sess.get_providers.return_value = ["OpenVINOExecutionProvider", "CPUExecutionProvider"]
+    fake_out = MagicMock()
+    fake_out.shape = [5600]
+    fake_sess.get_outputs.return_value = [fake_out]
+    fake_pf_in = MagicMock()
+    fake_pf_in.name = "prev_pitchf"
+    fake_pf_in.shape = [1, 52]
+    fake_sess.get_inputs.return_value = [fake_pf_in]
+
+    dev = DeviceConfig(
+        id=1,
+        canonical_id="openvino:gpu:0",
+        provider="openvino",
+        device_index=0,
+        device_type="GPU",
+        name="[OpenVINO] Mock GPU",
+        metadata={"ov_device": "GPU"},
+    )
+    monkeypatch.setattr(openvino, "supports_openvino_gpu_gru", lambda _ov_dev: gru_supported)
+    monkeypatch.setattr(rvc_boost, "resolve_or_build_cached_onnx", _fake_resolve)
+    monkeypatch.setattr(
+        DeviceConfig,
+        "create_session",
+        lambda *_args, **_kwargs: (fake_sess, ["OpenVINOExecutionProvider", "CPUExecutionProvider"], [{}, {}]),
+    )
+
+    dummy_file = tmp_path / "m.onnx"
+    tiny_model = helper.make_model(
+        helper.make_graph(
+            [helper.make_node("Identity", ["feats"], ["audio"])],
+            "tiny_rvc",
+            [
+                helper.make_tensor_value_info("feats", TensorProto.FLOAT, [1, "T", 768]),
+                helper.make_tensor_value_info("p_len", TensorProto.INT64, [1]),
+                helper.make_tensor_value_info("pitch", TensorProto.INT64, [1, "T"]),
+                helper.make_tensor_value_info("pitchf", TensorProto.FLOAT, [1, "T"]),
+                helper.make_tensor_value_info("sid", TensorProto.INT64, [1]),
+            ],
+            [helper.make_tensor_value_info("audio", TensorProto.FLOAT, [1, 1, "T"])],
+        ),
+        ir_version=9,
+        opset_imports=[helper.make_opsetid("", 18)],
+    )
+    onnx.save(tiny_model, dummy_file)
+    runner = rvc_boost.try_build_boost_fused_runner(
+        device=dev,
+        embedder_path=dummy_file,
+        embedder_output_name="unit12",
+        emb_channels=768,
+        pitch_path=dummy_file,
+        pitch_estimator_type="rmvpe",
+        rvc_path=dummy_file,
+        is_f0=True,
+        convert_size=8480,
+        hop_frames=8,
+        extra_frame_sec=0.40,
+        sample_rate=40000,
+        trim_plan=calculate_rvc_trim_plan(0.08, 0.40, max_formant_shift=0.0),
+        formant_shift=0.0,
+    )
+    assert runner is not None
+    assert len(seen_keys) == 1
+    assert seen_keys[0]["unroll_bigru"] is (not gru_supported)

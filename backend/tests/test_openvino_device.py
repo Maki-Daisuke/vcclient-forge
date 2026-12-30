@@ -97,6 +97,79 @@ def test_patch_rmvpe_model_for_openvino_supplies_min_bound():
     assert prepare(npu, model_bytes, "rmvpe")[1] == patched_bytes
 
 
+def test_openvino_gpu_gru_probe_and_rmvpe_cpu_fallback(monkeypatch: pytest.MonkeyPatch):
+    import json
+    from types import SimpleNamespace
+
+    from vcclient.device.providers import openvino
+
+    gpu_ep = SimpleNamespace(
+        ep_name="OpenVINOExecutionProvider",
+        device=SimpleNamespace(type="GPU"),
+        ep_metadata={"ov_device": "GPU"},
+    )
+    gpu_dev = DeviceConfig(
+        id=1,
+        canonical_id="openvino:gpu:0",
+        provider="openvino",
+        device_type="GPU",
+        metadata={"ov_device": "GPU"},
+    )
+    captured: dict[str, Any] = {}
+
+    class FakeSessionOptions:
+        def __init__(self):
+            self.graph_optimization_level = None
+            self.log_severity_level = 0
+            self.entries: dict[str, str] = {}
+
+        def add_session_config_entry(self, key: str, value: str):
+            self.entries[key] = value
+
+        def add_provider_for_devices(self, devs, opts):
+            captured["devs"] = devs
+            captured["opts"] = opts
+
+    def make_session(exc: Exception | None = None):
+        class FakeSession:
+            def __init__(self, payload, sess_options):
+                if exc is not None:
+                    raise exc
+                captured["options"] = sess_options
+
+        return FakeSession
+
+    try:
+        monkeypatch.setattr(ort, "SessionOptions", FakeSessionOptions)
+        monkeypatch.setattr(openvino, "find_openvino_ep_device", lambda preferred_ov_device=None: gpu_ep)
+
+        openvino.supports_openvino_gpu_gru.cache_clear()
+        monkeypatch.setattr(ort, "InferenceSession", make_session())
+        assert openvino.supports_openvino_gpu_gru("GPU") is True
+        cfg = json.loads(captured["opts"]["load_config"])
+        assert set(cfg.keys()) == {"GPU"}
+        assert "CACHE_DIR" not in cfg["GPU"]
+        assert captured["options"].entries["session.disable_cpu_ep_fallback"] == "1"
+        target, payload = openvino.prepare_openvino_model(gpu_dev, b"raw", "rmvpe")
+        assert target is gpu_dev and payload == b"raw"
+
+        openvino.supports_openvino_gpu_gru.cache_clear()
+        monkeypatch.setattr(
+            ort,
+            "InferenceSession",
+            make_session(RuntimeError("No layout format available for grusequence")),
+        )
+        assert openvino.supports_openvino_gpu_gru("GPU") is False
+        target_fb, payload_fb = openvino.prepare_openvino_model(gpu_dev, b"raw", "rmvpe")
+        assert target_fb.is_cpu() and not target_fb.is_openvino_cpu() and payload_fb == b"raw"
+
+        openvino.supports_openvino_gpu_gru.cache_clear()
+        monkeypatch.setattr(openvino, "find_openvino_ep_device", lambda preferred_ov_device=None: None)
+        assert openvino.supports_openvino_gpu_gru("GPU") is True
+    finally:
+        openvino.supports_openvino_gpu_gru.cache_clear()
+
+
 def test_device_manager_openvino_provider_configuration(monkeypatch: pytest.MonkeyPatch):
     dev_ov = DeviceConfig(
         id=1,
