@@ -77,7 +77,7 @@ from .tensorrt_rtx_patch import _convert_rmvpe_resunet_to_fp16
 
 BoostOnnxCacheDir = Path(tempfile.gettempdir()) / "vcclient" / "boost_onnx_cache"
 BOOST_CACHE_MAX_ENTRIES = 2
-BOOST_RECIPE_VERSION = "v22"
+BOOST_RECIPE_VERSION = "v23"
 
 _RMVPE_HOP_SAMPLES = 160
 _RMVPE_BLOCK_FRAMES = 32
@@ -659,9 +659,11 @@ def _append_sanitize_f0_hz_nodes(
     output_name: str,
     prefix: str,
 ) -> None:
-    """Clamp non-finite (`NaN`, `+/-Inf`) and non-positive F0 Hz values to `0.0` without `IsNaN`.
+    """Clamp non-finite (`NaN`, `+/-Inf`) and non-positive F0 Hz values to `0.0`.
 
-    Avoids an OpenVINO CPU (`2026.5.1`) bug where `Where -> IsNaN -> Where` zeroes out all frames.
+    Uses `Less(x, FLT_MAX) -> Where -> Relu` instead of `IsNaN` or `Greater`:
+    - Avoids OpenVINO CPU (`2026.5.1`) AVX2 bug where `Where -> IsNaN -> Where` zeroes out all frames.
+    - Avoids OpenVINO CPU (`2026.5.1`) AVX-512 bug where `Greater` evaluates `True` on `NaN`.
     """
     flt_max = float(np.finfo(np.float32).max)
     inits.extend(
@@ -672,15 +674,14 @@ def _append_sanitize_f0_hz_nodes(
     )
     nodes.extend(
         [
-            helper.make_node("Greater", [raw_f0_name, f"{prefix}_zero"], [f"{prefix}_gt0"], name=f"{prefix}_gt0"),
-            helper.make_node("Greater", [f"{prefix}_fmax", raw_f0_name], [f"{prefix}_fin"], name=f"{prefix}_fin"),
-            helper.make_node("And", [f"{prefix}_gt0", f"{prefix}_fin"], [f"{prefix}_ok"], name=f"{prefix}_ok"),
+            helper.make_node("Less", [raw_f0_name, f"{prefix}_fmax"], [f"{prefix}_lt_max"], name=f"{prefix}_lt_max"),
             helper.make_node(
                 "Where",
-                [f"{prefix}_ok", raw_f0_name, f"{prefix}_zero"],
-                [output_name],
-                name=f"{prefix}_sanitize",
+                [f"{prefix}_lt_max", raw_f0_name, f"{prefix}_zero"],
+                [f"{prefix}_upper_ok"],
+                name=f"{prefix}_sanitize_upper",
             ),
+            helper.make_node("Relu", [f"{prefix}_upper_ok"], [output_name], name=f"{prefix}_sanitize"),
         ]
     )
 

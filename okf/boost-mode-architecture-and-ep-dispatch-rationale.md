@@ -61,7 +61,7 @@ Measured through `RVCPipeline(..., boost_mode=False|True)` (`10` warmups + `60` 
 
 ### `CUDA` Selective FP16 & CUDA Graph Measurements (RTX 4090 `P0` / `P2`)
 
-With `backend/vcclient/device/fp16_patch.py` (`FP16_PATCH_VERSION = "v2"`, introduced in `BOOST_RECIPE_VERSION = "v10"`, currently `"v22"`), canonical `.onnx` assets remain FP32 while derived Boost caches convert:
+With `backend/vcclient/device/fp16_patch.py` (`FP16_PATCH_VERSION = "v2"`, introduced in `BOOST_RECIPE_VERSION = "v10"`, currently `"v23"`), canonical `.onnx` assets remain FP32 while derived Boost caches convert:
 
 - **Embedders (`ContentVec`, `rinna_hubert_base`)**: Transformer layers to `FLOAT16`, keeping `feature_extractor` and `InstanceNormalization` in `FLOAT32`.
 - **`RMVPE`**: ResU-Net subgraph to `FLOAT16` (reusing `_convert_rmvpe_resunet_to_fp16`), keeping `STFT` / Mel extraction, integer `Shape`/`Pad` math, and `BiGRU`/decode in `FLOAT32`/`INT64`.
@@ -307,7 +307,7 @@ When `boost_mode=False`, `TensorRT-RTX` continues to benefit from:
 
 Cached derived Boost graphs live under `<tempdir>/vcclient/boost_onnx_cache/` (`BoostOnnxCacheDir`):
 
-- Content-addressed SHA-256 keys (24 hex chars) include `kind` (`"fused"`), `BOOST_RECIPE_VERSION` (`"v22"`), `ort.__version__`, provider/device type, source model fingerprints (size + mtime + path), `embedder_out`, `emb_channels`, `convert_size`, `hop_frames`, `extra_frame_sec`, `trim_plan` (`enc_frames`, `flow_frames`, `dec_frames`), rounded `formant_shift`, `ov_patch`, `cuda_cg`, `webgpu_cg`, `bake_p_len`, `rewrite_stft`, `promote_ct2d`, `rvc_enc_flow_im2col`, `rvc_dec_im2col`, `rmvpe_im2col`, `unroll_bigru`, `fp16`, `cpu_emb_q8`, `index_key`, `index_q`, and `index_ext_in`.
+- Content-addressed SHA-256 keys (24 hex chars) include `kind` (`"fused"`), `BOOST_RECIPE_VERSION` (`"v23"`), `ort.__version__`, provider/device type, source model fingerprints (size + mtime + path), `embedder_out`, `emb_channels`, `convert_size`, `hop_frames`, `extra_frame_sec`, `trim_plan` (`enc_frames`, `flow_frames`, `dec_frames`), rounded `formant_shift`, `ov_patch`, `cuda_cg`, `webgpu_cg`, `bake_p_len`, `rewrite_stft`, `promote_ct2d`, `rvc_enc_flow_im2col`, `rvc_dec_im2col`, `rmvpe_im2col`, `unroll_bigru`, `fp16`, `cpu_emb_q8`, `index_key`, `index_q`, and `index_ext_in`.
 - Writes go to a temporary `.tmp` file, pass `onnx.checker.check_model(str(tmp_path))`, and commit via `os.replace()`.
 - Strict LRU eviction keeps at most `BOOST_CACHE_MAX_ENTRIES = 2` derived `.onnx` files and `BOOST_INDEX_CACHE_MAX_ENTRIES = 2` shared `index_sq8_<hash>.bin` (+ `.meta.json`) files; tiny `.idxref` sidecars track `.onnx -> .bin` references so LRU eviction never deletes a `.bin` referenced by any surviving `.onnx`.
 - Static `[out_samples]` dimensions on `audio_out` allow cache hits to read `out_samples` directly from session metadata without re-probing.

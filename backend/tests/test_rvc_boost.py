@@ -3731,6 +3731,7 @@ def test_boost_f0_sanitizer_zeros_nonfinite_and_negative_after_where(
     )
     fused = onnx.load(str(out_path))
     assert not any(n.op_type == "IsNaN" for n in fused.graph.node)
+    assert not any(n.op_type == "Greater" and n.name.startswith("__f0_astra_") for n in fused.graph.node)
 
     feeds = {
         "audio": np.zeros((1, convert_size), dtype=np.float32),
