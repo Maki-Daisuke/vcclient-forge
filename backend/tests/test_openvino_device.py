@@ -170,6 +170,41 @@ def test_openvino_gpu_gru_probe_and_rmvpe_cpu_fallback(monkeypatch: pytest.Monke
         openvino.supports_openvino_gpu_gru.cache_clear()
 
 
+def test_verify_device_sessions_allows_openvino_gpu_rmvpe_cpu_fallback(monkeypatch: pytest.MonkeyPatch):
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from vcclient.device.device_selector import _verify_device_sessions
+    from vcclient.device.providers import openvino
+
+    gpu_dev = DeviceConfig(
+        id=1,
+        canonical_id="openvino:gpu:0",
+        provider="openvino",
+        device_type="GPU",
+        metadata={"ov_device": "GPU"},
+    )
+    ov_sess = MagicMock()
+    ov_sess.get_providers.return_value = ["OpenVINOExecutionProvider", "CPUExecutionProvider"]
+    cpu_pitch_sess = MagicMock()
+    cpu_pitch_sess.get_providers.return_value = ["CPUExecutionProvider"]
+    pipeline = SimpleNamespace(
+        _boost_fused_runner=None,
+        pitch_estimator_type="rmvpe",
+        pitch_estimator=SimpleNamespace(onnx_session=cpu_pitch_sess),
+        get_onnx_sessions=lambda: [ov_sess, cpu_pitch_sess],
+    )
+
+    monkeypatch.setattr(openvino, "supports_openvino_gpu_gru", lambda _ov_dev: False)
+    _verify_device_sessions(pipeline, gpu_dev)  # type: ignore[arg-type]
+    ov_sess.disable_fallback.assert_called_once()
+    cpu_pitch_sess.disable_fallback.assert_called_once()
+
+    monkeypatch.setattr(openvino, "supports_openvino_gpu_gru", lambda _ov_dev: True)
+    with pytest.raises(RuntimeError, match="Expected OpenVINOExecutionProvider"):
+        _verify_device_sessions(pipeline, gpu_dev)  # type: ignore[arg-type]
+
+
 def test_device_manager_openvino_provider_configuration(monkeypatch: pytest.MonkeyPatch):
     dev_ov = DeviceConfig(
         id=1,
